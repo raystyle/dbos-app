@@ -19,6 +19,8 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
 pub struct CrawlOutcome {
     /// 发现的文件 URL（确定性排序，幂等重放一致）
     pub file_urls: Vec<Url>,
+    /// 爬过的页面本体（url, HTML）——页面也是产物
+    pub page_bodies: Vec<(String, String)>,
     /// 爬过的页面数（llms 模式=1）
     pub pages: usize,
 }
@@ -52,7 +54,7 @@ pub async fn crawl_llms_txt(
         .take(max_links)
         .filter_map(|s| Url::parse(&s).ok())
         .collect();
-    Ok(CrawlOutcome { file_urls, pages: 1 })
+    Ok(CrawlOutcome { file_urls, page_bodies: Vec::new(), pages: 1 })
 }
 
 /// spider 爬取 + 模式提取。`same_domain=false` 时 spider 的跨域放行由
@@ -85,8 +87,10 @@ pub async fn crawl(
     let collector = tokio::spawn(async move {
         let mut pages = 0usize;
         let mut files: BTreeSet<String> = BTreeSet::new();
+        let mut page_bodies: Vec<(String, String)> = Vec::new();
         while let Ok(page) = rx.recv().await {
             pages += 1;
+            page_bodies.push((page.get_url().to_owned(), page.get_html()));
             let base = match Url::parse(page.get_url()) {
                 Ok(u) => u,
                 Err(_) => continue,
@@ -109,15 +113,16 @@ pub async fn crawl(
                 }
             }
         }
-        (files, pages)
+        (files, pages, page_bodies)
     });
 
     website.crawl().await;
     website.unsubscribe();
-    let (files, pages) = collector.await?;
+    let (files, pages, page_bodies) = collector.await?;
 
     Ok(CrawlOutcome {
         file_urls: files.into_iter().filter_map(|s| Url::parse(&s).ok()).collect(),
+        page_bodies,
         pages,
     })
 }

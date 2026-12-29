@@ -94,6 +94,9 @@ struct FetchItem {
     /// 来源种子（血缘）
     #[serde(default)]
     seed: Option<String>,
+    /// 页面本体（已在内存：跳过下载，直传 R2——流式判例）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<Vec<u8>>,
 }
 
 /// jobs → 待下载文件条目。
@@ -124,6 +127,7 @@ async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, Downloade
                     key: format!("{prefix}/{name}"),
                     sha256: None,
                     seed: Some(job.url.clone()),
+                    content: None,
                 });
             }
             continue;
@@ -136,6 +140,7 @@ async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, Downloade
                 key,
                 sha256: job.sha256.clone(),
                 seed: None,
+                content: None,
             });
             continue;
         }
@@ -148,6 +153,17 @@ async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, Downloade
             .await
             .map_err(|e| DownloaderError::Download(format!("crawl {}: {e}", job.url)))?;
         tracing::info!(seed = %job.url, pages = outcome.pages, files = outcome.file_urls.len(), "crawled");
+        // 网页本体也是产物：直传 R2（无临时文件）
+        for (url, html) in &outcome.page_bodies {
+            items.push(FetchItem {
+                url: url.clone(),
+                key: format!("{prefix}/pages/{}", llms_filename(url)),
+                sha256: None,
+                seed: Some(job.url.clone()),
+                content: Some(html.clone().into_bytes()),
+            });
+        }
+        // 文件产物
         for f in outcome.file_urls {
             let name = url_filename(f.as_str());
             items.push(FetchItem {
@@ -155,6 +171,7 @@ async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, Downloade
                 key: format!("{prefix}/{name}"),
                 sha256: None,
                 seed: Some(job.url.clone()),
+                content: None,
             });
         }
     }
@@ -361,6 +378,11 @@ fn download_on_dedicated_rt(
             .build()?;
         rt.block_on(downloader.download(&downloads))
     };
+    // 有内存本体的条目（页面）不需要下载——合成 (item, path) 占位（upload 走 content 分支）
+    let (dl_items, mem_items): (Vec<FetchItem>, Vec<FetchItem>) = items
+        .into_iter()
+        .partition(|it| it.content.is_none());
+
     // Summary 按输入顺序对应（trauma 保持顺序）；失败 URL 集
     let failed_urls: std::collections::BTreeSet<String> = summaries
         .iter()
@@ -376,7 +398,7 @@ fn download_on_dedicated_rt(
     // 以落盘为准：在且非空 = 成功；否则进 failures
     let mut ok = Vec::new();
     let mut failures = Vec::new();
-    for (it, filename) in items.iter().zip(filenames.iter()) {
+    for (it, filename) in dl_items.iter().zip(filenames.iter()) {
         let path = tmp_base.join(filename);
         match std::fs::metadata(&path) {
             Ok(m) if m.len() > 0 => ok.push((it.clone(), path)),
@@ -405,6 +427,18 @@ async fn upload_to_r2(
     for (it, path) in local {
         let key = sanitize_key(&it.key);
         let location = object_store::path::Path::from(format!("{R2_PREFIX}/{key}").as_str());
+
+        // 页面本体：内存直传（流式判例——不落临时文件）
+        if let Some(content) = it.content.clone() {
+            store
+                .put(&location, content.clone().into())
+                .await
+                .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+            use sha2::Digest;
+            let sha256 = hex(&sha2::Sha256::digest(&content));
+            out.push((it, key, content.len() as u64, sha256, None));
+            continue;
+        }
 
         // R2 判例：multipart 分片（除末片）必须 ≥5MB，小文件唯一分片会被
         // EntityTooSmall 拒——小于 CHUNK 的文件走单次原子 PUT，大文件才 multipart
