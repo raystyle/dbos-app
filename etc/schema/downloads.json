@@ -11,7 +11,12 @@
       "properties": {
         "url": {"type": "string", "minLength": 8},
         "key": {"type": "string"},
-        "sha256": {"type": "string"}
+        "sha256": {"type": "string"},
+        "mode": {"type": "string", "enum": ["spider", "direct"]},
+        "max_pages": {"type": "integer", "minimum": 1, "maximum": 500},
+        "same_domain": {"type": "boolean"},
+        "patterns": {"type": "array", "items": {"type": "string"}},
+        "key_prefix": {"type": "string"}
       },
       "required": ["url"]
     }

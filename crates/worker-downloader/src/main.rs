@@ -23,6 +23,8 @@ use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::publish::produce_json;
 use worker_core::r2::{build_store, presign_get};
 
+mod crawl;
+
 const APP_NAME: &str = "worker-downloader";
 const INPUT_TOPIC: &str = "downloads";
 const OUTPUT_TOPIC: &str = "downloads-done";
@@ -52,18 +54,100 @@ pub enum DownloaderError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DownloadJob {
+    /// 种子 URL：spider 模式=起始页；direct 模式=直接下载该文件
     url: String,
-    /// R2 目标 key（相对 downloads/ 前缀）；默认从 URL 文件名派生
+    /// R2 目标 key（direct 模式；spider 模式用 key_prefix）
     #[serde(default)]
     key: Option<String>,
-    /// 期望 sha256（hex，64 位）；提供则校验，不符即失败重试
+    /// 期望 sha256（hex，64 位）；提供则校验，不符即失败重试（direct 模式）
     #[serde(default)]
     sha256: Option<String>,
+    /// spider=爬取种子页收集文件（默认）；direct=直接下载 url
+    #[serde(default)]
+    mode: Option<String>,
+    /// spider：最多爬多少页（默认 10）
+    #[serde(default)]
+    max_pages: Option<usize>,
+    /// spider：文件扩展名过滤（默认常见文档/媒体/压缩包）
+    #[serde(default)]
+    patterns: Option<Vec<String>>,
+    /// spider：R2 key 前缀（默认从种子域名派生）
+    #[serde(default)]
+    key_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BatchInput {
     jobs: Vec<DownloadJob>,
+}
+
+/// 展开后的待取条目（spider 一个任务可展开多个文件）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FetchItem {
+    /// 文件 URL
+    url: String,
+    /// R2 key（相对 downloads/ 前缀）
+    key: String,
+    /// 期望 sha256（direct 模式可带）
+    #[serde(default)]
+    sha256: Option<String>,
+    /// 来源种子（血缘）
+    #[serde(default)]
+    seed: Option<String>,
+}
+
+/// jobs → 待下载文件条目。
+/// spider（默认）：爬种子页收集匹配文件；direct：原样直下。
+async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, DownloaderError> {
+    let mut items: Vec<FetchItem> = Vec::new();
+    for job in jobs {
+        let spider_mode = job.mode.as_deref().unwrap_or("spider") != "direct";
+        if !spider_mode {
+            let key = job.key.clone().unwrap_or_else(|| url_filename(&job.url));
+            items.push(FetchItem {
+                url: job.url.clone(),
+                key,
+                sha256: job.sha256.clone(),
+                seed: None,
+            });
+            continue;
+        }
+        let max_pages = job.max_pages.unwrap_or(10).clamp(1, 500);
+        let prefix = job
+            .key_prefix
+            .clone()
+            .unwrap_or_else(|| seed_prefix(&job.url));
+        let outcome = crawl::crawl(&job.url, max_pages, job.patterns.clone())
+            .await
+            .map_err(|e| DownloaderError::Download(format!("crawl {}: {e}", job.url)))?;
+        tracing::info!(seed = %job.url, pages = outcome.pages, files = outcome.file_urls.len(), "crawled");
+        for f in outcome.file_urls {
+            let name = url_filename(f.as_str());
+            items.push(FetchItem {
+                url: f.to_string(),
+                key: format!("{prefix}/{name}"),
+                sha256: None,
+                seed: Some(job.url.clone()),
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// 种子 URL → key 前缀（域名段）
+fn seed_prefix(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_owned()))
+        .unwrap_or_else(|| "site".to_owned())
+        .split('.')
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,11 +162,16 @@ struct DownloadReceipt {
     workflow_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     sha256_mismatch: Option<bool>,
+    /// 单文件失败原因（批次不因单文件失败而失败）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BatchOutput {
     receipts: Vec<DownloadReceipt>,
+    /// 单文件失败数
+    failed: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -94,15 +183,25 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
     let wf_id = dbos::workflow_id().unwrap_or_default();
     let tmp_base = tmp_base(&wf_id);
 
+    // step 0: 蜘蛛爬取（spider 模式扩展为文件清单；direct 原样直下）
+    // spider 逐请求走 CRAWL_PROXIES 代理列表轮换（部署级配置）
+    let jobs0 = input.jobs.clone();
+    let items: Vec<FetchItem> =
+        dbos::step::<Vec<FetchItem>, DownloaderError, _, _>("crawl", move || {
+            let jobs = jobs0.clone();
+            async move { expand_jobs(jobs).await.map_err(dbos::Error::Application) }
+        })
+        .await?;
+
     // step 1: 下载（专用线程 + 独立 runtime，见模块注释判例）
-    let jobs1 = input.jobs.clone();
+    let items1 = items.clone();
     let tmp1 = tmp_base.clone();
-    let local: Vec<(DownloadJob, PathBuf)> =
-        dbos::step::<Vec<(DownloadJob, PathBuf)>, DownloaderError, _, _>("fetch", move || {
-            let jobs = jobs1.clone();
+    let (ok_items, failures): FetchOutcome =
+        dbos::step::<FetchOutcome, DownloaderError, _, _>("fetch", move || {
+            let items = items1.clone();
             let tmp = tmp1.clone();
             async move {
-                run_blocking(move || download_on_dedicated_rt(jobs, tmp))
+                run_blocking(move || download_on_dedicated_rt(items, tmp))
                     .await
                     .map_err(|e| {
                         dbos::Error::Application(DownloaderError::Download(e.to_string()))
@@ -110,11 +209,15 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
             }
         })
         .await?;
+    let local = ok_items;
+    for (it, why) in &failures {
+        tracing::warn!(url = %it.url, %why, "单文件下载失败（进回执，不废批次）");
+    }
 
     // step 2: 直写 R2（二进制例外：downloads/ 前缀，分片流式不进内存）
     let local2 = local.clone();
-    let uploaded: Vec<(DownloadJob, String, u64, String, Option<String>)> = dbos::step::<
-        Vec<(DownloadJob, String, u64, String, Option<String>)>,
+    let uploaded: Vec<(FetchItem, String, u64, String, Option<String>)> = dbos::step::<
+        Vec<(FetchItem, String, u64, String, Option<String>)>,
         DownloaderError,
         _,
         _,
@@ -127,19 +230,36 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
     // step 3: 回执（presigned 共享链接 7 天）
     let receipts: Vec<DownloadReceipt> = uploaded
         .iter()
-        .map(|(job, key, bytes, sha256, etag)| DownloadReceipt {
-            url: job.url.clone(),
+        .map(|(it, key, bytes, sha256, etag)| DownloadReceipt {
+            url: it.url.clone(),
             key: key.clone(),
             bytes: *bytes,
             sha256: sha256.clone(),
             etag: etag.clone(),
             presigned_url: String::new(),
             workflow_id: wf_id.clone(),
-            sha256_mismatch: job.sha256.as_ref().map(|expect| expect != sha256),
+            sha256_mismatch: it.sha256.as_ref().map(|expect| expect != sha256),
+            error: None,
         })
         .collect();
 
     // 回执步骤返回填充了 presigned 链接的回执（workflow 输出与 topic 同源）
+    // 失败文件也进回执（error 字段），产物链路完整可查
+    let mut receipts = receipts;
+    for (it, why) in &failures {
+        receipts.push(DownloadReceipt {
+            url: it.url.clone(),
+            key: it.key.clone(),
+            bytes: 0,
+            sha256: String::new(),
+            etag: None,
+            presigned_url: String::new(),
+            workflow_id: wf_id.clone(),
+            sha256_mismatch: None,
+            error: Some(why.clone()),
+        });
+    }
+
     let to_publish = receipts.clone();
     let published: Vec<DownloadReceipt> =
         dbos::step::<Vec<DownloadReceipt>, DownloaderError, _, _>("receipt", move || {
@@ -151,28 +271,31 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
     // 清理临时目录（best-effort）
     let _ = std::fs::remove_dir_all(&tmp_base);
 
-    Ok(BatchOutput { receipts: published })
+    Ok(BatchOutput { receipts: published, failed: failures.len() })
 }
 
 // ---------------------------------------------------------------------------
 // step 体实现
 // ---------------------------------------------------------------------------
 
-/// 在专用线程的独立 runtime 中执行下载（同步入口，供 spawn_blocking 调用）
+/// 在专用线程的独立 runtime 中执行下载（同步入口，供 spawn_blocking 调用）。
+/// 单文件失败进 failures（毒丸容忍：批次不因个别 404/断链失败）。
+type FetchOutcome = (Vec<(FetchItem, PathBuf)>, Vec<(FetchItem, String)>);
+
 fn download_on_dedicated_rt(
-    jobs: Vec<DownloadJob>,
+    items: Vec<FetchItem>,
     tmp_base: PathBuf,
-) -> anyhow::Result<Vec<(DownloadJob, PathBuf)>> {
+) -> anyhow::Result<FetchOutcome> {
     std::fs::create_dir_all(&tmp_base)?;
 
-    // filename_override 保证落盘文件名 = 派生 key（确定性，避开 URL 文件名歧义）
-    let mut filenames = Vec::with_capacity(jobs.len());
-    let mut downloads = Vec::with_capacity(jobs.len());
-    for job in &jobs {
-        let filename = sanitize(&job.key.clone().unwrap_or_else(|| url_filename(&job.url)));
+    // filename_override = 确定性派生 key（避免 URL 文件名歧义/重复）
+    let mut filenames = Vec::with_capacity(items.len());
+    let mut downloads = Vec::with_capacity(items.len());
+    for it in &items {
+        let filename = sanitize(&it.key);
         let dl = trauma::download::Download::builder()
-            .url(job.url.as_str())
-            .map_err(|e| anyhow::anyhow!("bad url {}: {e}", job.url))?
+            .url(it.url.as_str())
+            .map_err(|e| anyhow::anyhow!("bad url {}: {e}", it.url))?
             .filename_override(filename.clone())
             .build();
         filenames.push(filename);
@@ -193,7 +316,8 @@ fn download_on_dedicated_rt(
             .build()?;
         rt.block_on(downloader.download(&downloads))
     };
-    let failed: Vec<String> = summaries
+    // Summary 按输入顺序对应（trauma 保持顺序）；失败 URL 集
+    let failed_urls: std::collections::BTreeSet<String> = summaries
         .iter()
         .filter(|s| {
             !matches!(
@@ -201,66 +325,85 @@ fn download_on_dedicated_rt(
                 trauma::download::Status::Success | trauma::download::Status::Skipped(_)
             )
         })
-        .map(|s| format!("{:?}", s))
+        .filter_map(|s| s.download().url_as_str().to_owned().into())
         .collect();
-    anyhow::ensure!(failed.is_empty(), "下载失败: {}", failed.join("; "));
 
-    // 以落盘为准（文件在且非空 = 成功）
-    let mut out = Vec::new();
-    for (job, filename) in jobs.iter().zip(filenames.iter()) {
+    // 以落盘为准：在且非空 = 成功；否则进 failures
+    let mut ok = Vec::new();
+    let mut failures = Vec::new();
+    for (it, filename) in items.iter().zip(filenames.iter()) {
         let path = tmp_base.join(filename);
-        let meta = std::fs::metadata(&path).map_err(|e| anyhow::anyhow!("{}: {e}", job.url))?;
-        anyhow::ensure!(meta.len() > 0, "{}: 空文件", job.url);
-        out.push((job.clone(), path));
+        match std::fs::metadata(&path) {
+            Ok(m) if m.len() > 0 => ok.push((it.clone(), path)),
+            _ => failures.push((
+                it.clone(),
+                if failed_urls.contains(it.url.as_str()) {
+                    format!("下载失败（见日志 Summary）")
+                } else {
+                    "文件未落盘".to_owned()
+                },
+            )),
+        }
     }
-    Ok(out)
+    Ok((ok, failures))
 }
 
 async fn upload_to_r2(
-    local: Vec<(DownloadJob, PathBuf)>,
-) -> Result<Vec<(DownloadJob, String, u64, String, Option<String>)>, DownloaderError> {
+    local: Vec<(FetchItem, PathBuf)>,
+) -> Result<Vec<(FetchItem, String, u64, String, Option<String>)>, DownloaderError> {
     use object_store::{ObjectStore, ObjectStoreExt};
 
     let cfg = R2Config::from_env().map_err(|e| DownloaderError::Io(e.to_string()))?;
     let store = build_store(&cfg).map_err(|e| DownloaderError::Upload(e.to_string()))?;
     let mut out = Vec::new();
 
-    for (job, path) in local {
-        let key = sanitize_key(&job.key.clone().unwrap_or_else(|| url_filename(&job.url)));
+    for (it, path) in local {
+        let key = sanitize_key(&it.key);
         let location = object_store::path::Path::from(format!("{R2_PREFIX}/{key}").as_str());
 
-        // 分片流式上传（GB 级不进内存；BufWriter 是 futures AsyncWrite 与 tokio 文件流
-        // 不兼容，故手动分片 put_multipart）
+        // R2 判例：multipart 分片（除末片）必须 ≥5MB，小文件唯一分片会被
+        // EntityTooSmall 拒——小于 CHUNK 的文件走单次原子 PUT，大文件才 multipart
         let bytes = tokio::fs::metadata(&path)
             .await
             .map_err(|e| DownloaderError::Io(e.to_string()))?
             .len();
-        let mut upload = store
-            .put_multipart(&location)
-            .await
-            .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+        use tokio::io::AsyncReadExt;
         let mut file = tokio::fs::File::open(&path)
             .await
             .map_err(|e| DownloaderError::Io(e.to_string()))?;
-        use tokio::io::AsyncReadExt;
         let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = file
-                .read(&mut buf)
+        if bytes < CHUNK as u64 {
+            let mut data = Vec::with_capacity(bytes as usize);
+            file.read_to_end(&mut data)
                 .await
                 .map_err(|e| DownloaderError::Io(e.to_string()))?;
-            if n == 0 {
-                break;
+            store
+                .put(&location, data.into())
+                .await
+                .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+        } else {
+            let mut upload = store
+                .put_multipart(&location)
+                .await
+                .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| DownloaderError::Io(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                if let Err(e) = upload.put_part(buf[..n].to_vec().into()).await {
+                    let _ = upload.abort().await;
+                    return Err(DownloaderError::Upload(e.to_string()));
+                }
             }
-            if let Err(e) = upload.put_part(buf[..n].to_vec().into()).await {
-                let _ = upload.abort().await;
-                return Err(DownloaderError::Upload(e.to_string()));
-            }
+            upload
+                .complete()
+                .await
+                .map_err(|e| DownloaderError::Upload(e.to_string()))?;
         }
-        upload
-            .complete()
-            .await
-            .map_err(|e| DownloaderError::Upload(e.to_string()))?;
 
         // sha256（流式重读）
         use sha2::Digest;
@@ -284,16 +427,16 @@ async fn upload_to_r2(
         let etag = store.head(&location).await.ok().and_then(|m| m.e_tag);
 
         // 期望校验和不符 = 失败（step 重试）
-        if let Some(expect) = &job.sha256 {
+        if let Some(expect) = &it.sha256 {
             if expect.to_lowercase() != sha256 {
                 return Err(DownloaderError::Upload(format!(
                     "sha256 mismatch: expect {expect} got {sha256} ({})",
-                    job.url
+                    it.url
                 )));
             }
         }
 
-        out.push((job, key, bytes, sha256, etag));
+        out.push((it, key, bytes, sha256, etag));
     }
     Ok(out)
 }

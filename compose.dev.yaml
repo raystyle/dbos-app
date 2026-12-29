@@ -49,5 +49,8 @@ services:
       postgres:
         condition: service_healthy
 
+# VPN 出口池（gluetun×N, NordVPN）：仅 pi-server 生产部署（deploy/compose.pi.yaml），
+# 本地开发与 ccoe k8s 不跑 VPN（用户裁定 2026-12-29）
+
 volumes:
   pgdata_dev:
