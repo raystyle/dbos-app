@@ -66,7 +66,10 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "control serving (REST /api/v1 + MCP /mcp + SSE /api/v1/events)");
-    axum::serve(listener, router)
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown({
             let ct = ct.clone();
             async move {
@@ -88,13 +91,32 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// bearer 鉴权中间件（CONTROL_API_TOKEN 未设=放行，dev 形态）
+/// bearer + IP ACL 中间件（CONTROL_API_TOKEN 未设=放行；CONTROL_ALLOWED_IPS 未设=放行，均 dev 形态）
 async fn auth_mw(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     mut req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
+    // IP ACL（生产必设：只允许我们的出口）
+    if let Some(allowed) = &state.allowed_ips {
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string())
+            .or_else(|| {
+                req.headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim().to_owned())
+            })
+            .unwrap_or_default();
+        if !allowed.iter().any(|a| a == &peer) {
+            tracing::warn!(%peer, "IP 拒绝（不在 allowlist）");
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let provided = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

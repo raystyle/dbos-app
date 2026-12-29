@@ -19,6 +19,8 @@ pub struct AppState {
     pub kafka_broker: String,
     /// Bearer 鉴权；None = dev 无鉴权
     pub token: Option<String>,
+    /// IP ACL（生产必设：只允许我们的出口）；None = dev 不限
+    pub allowed_ips: Option<Vec<String>>,
     /// 已注册 worker（恢复代理）
     pub workers: Vec<WorkerEntry>,
     /// HTTP 客户端（admin 代理 + 未来扩展）
@@ -55,6 +57,10 @@ impl AppState {
             client,
             kafka_broker,
             token: std::env::var("CONTROL_API_TOKEN").ok().filter(|t| !t.is_empty()),
+            allowed_ips: std::env::var("CONTROL_ALLOWED_IPS")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.split(',').map(|ip| ip.trim().to_owned()).collect()),
             workers,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
