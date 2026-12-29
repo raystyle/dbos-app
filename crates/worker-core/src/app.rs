@@ -1,0 +1,99 @@
+//! worker 应用引导：launch → poller 后台 → admin 恢复路由 → 优雅关停。
+//!
+//! 新 worker 的 main 只需：构造 Config → DBOS::new → register_workflow → run_app。
+//! admin 路由是 control 恢复协调的入口（recover_workflows 只能点名已停 executor）。
+
+use std::net::SocketAddr;
+
+use dbos::{DBOS, WorkflowRef};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::poller::{self, PollerConfig, ParseBatch};
+
+#[derive(Deserialize)]
+struct RecoverRequest {
+    executor_ids: Vec<String>,
+}
+
+/// 启动一个 DBOS worker 应用（阻塞至关停信号）。
+///
+/// - `app_name`：DBOS 应用名（与注册名一致，3-256 小写字母/数字/中划线/下划线）
+/// - `admin_port`：admin/health 路由端口（control 恢复协调入口）
+/// - `dbos`/`workflow`：已注册（本函数内 launch，注册必须在调用前完成）
+/// - `id_prefix`：poller 派生的幂等 workflow_id 前缀
+pub async fn run_app<P, R, E>(
+    app_name: &str,
+    admin_port: u16,
+    dbos: DBOS,
+    workflow: WorkflowRef<P, R, E>,
+    poller_cfg: PollerConfig,
+    id_prefix: String,
+    parse: ParseBatch<P>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    P: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    R: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    E: serde::Serialize + DeserializeOwned + Clone + Send + Sync + std::error::Error + 'static,
+{
+    dbos.launch().await?;
+    tracing::info!(app = app_name, version = env!("CARGO_PKG_VERSION"), "dbos launched");
+
+    tokio::spawn(poller::run(poller_cfg, workflow, id_prefix, parse));
+
+    let dbos_api = dbos.clone();
+    let app = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/admin/recover-workflows",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<RecoverRequest>| async move {
+                    let ids: Vec<&str> = req.executor_ids.iter().map(|s| s.as_str()).collect();
+                    match dbos_api.recover_workflows(&ids).await {
+                        Ok(recovered) => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "recovered": recovered })),
+                        ),
+                        Err(e) => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e.to_string() })),
+                        ),
+                    }
+                },
+            ),
+        );
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], admin_port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "admin route listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+            #[cfg(unix)]
+            let term = async {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler")
+                    .recv()
+                    .await;
+            };
+            #[cfg(not(unix))]
+            let term = std::future::pending::<()>();
+            tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+        })
+        .await?;
+
+    // 优雅关停：运行中的 workflow 不失败，下次 launch 恢复
+    dbos.shutdown().await;
+    Ok(())
+}
+
+/// main 的公共前置：dotenvy + tracing（RUST_LOG，默认 info）。
+/// 注意 tracing 默认写 stdout；容器部署若要 stderr 需自行调整。
+pub fn init_logging() {
+    dotenvy::dotenv().ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+}

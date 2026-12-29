@@ -7207,30 +7207,15 @@ name = "worker-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "futures",
- "http",
- "object_store 0.14.3",
- "polars",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "worker-metrics"
-version = "0.1.0"
-dependencies = [
- "anyhow",
  "axum",
  "bytes",
  "dbos",
  "dotenvy",
  "futures",
+ "http",
  "nisshi-client",
  "nisshi-sans-io",
+ "object_store 0.14.3",
  "polars",
  "serde",
  "serde_json",
@@ -7239,6 +7224,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "worker-metrics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dbos",
+ "polars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
  "worker-core",
 ]
 

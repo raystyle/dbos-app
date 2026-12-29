@@ -1,6 +1,6 @@
 [package]
 name = "worker-core"
-description = "共享数据面：R2(object_store) 客户端、引用传递契约、Polars 云扫描、异步计算隔离"
+description = "共享数据面+worker 框架：R2(object_store)、引用传递、Polars 云扫描、计算隔离、Kafka poller、produce、应用引导"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,15 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dotenvy = { workspace = true }
 futures = { workspace = true }
 http = "1"
 url = "2"
+
+# DBOS 与 Kafka 客户端（版本钉点唯一处：全 worker 经本 crate 继承同版）
+dbos = "=0.7.0"
+nisshi-client = { git = "https://github.com/nisshi-io/solace-nisshi", rev = "da59d3b5a4c202e6d578bc17aa905cfa41c6b051" }
+nisshi-sans-io = { git = "https://github.com/nisshi-io/solace-nisshi", rev = "da59d3b5a4c202e6d578bc17aa905cfa41c6b051" }
+axum = "0.8"
+bytes = "1"
