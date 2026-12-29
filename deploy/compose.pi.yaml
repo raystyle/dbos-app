@@ -122,6 +122,7 @@ services:
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       CONTROL_HTTP_PORT: "8800"
       CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
+      CONTROL_MCP_ALLOWED_HOSTS: ${CONTROL_MCP_ALLOWED_HOSTS:-}
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}

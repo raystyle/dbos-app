@@ -30,11 +30,22 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
     let state_for_mw = state.clone();
     let state_for_mcp = state.clone();
     let ct = tokio_util::sync::CancellationToken::new();
+    let mcp_allowed_hosts: Vec<String> = std::env::var("CONTROL_MCP_ALLOWED_HOSTS")
+        .map(|s| s.split(',').map(|h| h.trim().to_owned()).collect())
+        .unwrap_or_else(|_| {
+            vec![
+                "localhost".into(),
+                "127.0.0.1".into(),
+                "::1".into(),
+                "0.0.0.0".into(),
+            ]
+        });
     let mcp_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
         move || Ok(mcp::ControlTools::new(state_for_mcp.clone())),
         rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()
             .into(),
         rmcp::transport::StreamableHttpServerConfig::default()
+            .with_allowed_hosts(mcp_allowed_hosts)
             .with_cancellation_token(ct.child_token()),
     );
     let router = Router::new()
