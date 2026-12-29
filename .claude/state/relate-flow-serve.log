@@ -1,0 +1,8 @@
+2026-12-29T07:46:29.440Z serve spawned pid=85420 port=17728
+2026-12-29T07:46:29.494Z [serve:err] auth: none (no credentials checked — publish ports only on trusted networks)
+
+2026-12-29T07:46:29.494Z [serve:err] hint: agent feedback is not enabled — ask the person to run 'relate feedback enable' before drafting a report
+
+2026-12-29T07:46:29.499Z [serve:err] HTTP enabled on 127.0.0.1:17728.
+
+2026-12-29T07:46:29.645Z serve ready

@@ -1,0 +1,334 @@
+{
+  "codec": "markdown",
+  "checkpoint_lsn": 21,
+  "commit_ts": 21,
+  "value_encoding": 4,
+  "next_node_id": 37,
+  "next_rel_id": 34,
+  "indexes": [],
+  "constraints": [],
+  "theater": {
+    "databases": {
+      "neo4j": [
+        25,
+        false
+      ],
+      "system": [
+        25,
+        false
+      ],
+      "system_ontologies": [
+        25,
+        false
+      ]
+    },
+    "index_details": {},
+    "index_options": {},
+    "graph_types": {},
+    "current_graph_type": {
+      "node_types": [],
+      "edge_types": [],
+      "constraints": [],
+      "drop_constraint_names": []
+    },
+    "derived_constraints": {}
+  },
+  "read_only": false,
+  "learned": {
+    "keys": {
+      "File": "name",
+      "Repo": "name",
+      "Requirement": "name"
+    },
+    "rel_types": [
+      "EXPOSES",
+      "FOUND_IN"
+    ],
+    "folded_keys": []
+  },
+  "bodies": {
+    "default": [
+      "text",
+      "定位",
+      "贡献",
+      "裁定"
+    ],
+    "per_label": {
+      "File": [
+        "text",
+        "机制",
+        "角色"
+      ],
+      "Pitfall": [
+        "text",
+        "根因",
+        "fix",
+        "复发"
+      ],
+      "Requirement": [
+        "text",
+        "背景",
+        "方法",
+        "构成",
+        "裁决"
+      ]
+    }
+  },
+  "embeddings": {},
+  "guards_store_files": true,
+  "files": {
+    "File/BUNDLING.md.md": {
+      "len": 449,
+      "crc": 514895101,
+      "mtime": 1798534350493430799
+    },
+    "File/README.md.md": {
+      "len": 742,
+      "crc": 739855164,
+      "mtime": 1798534350501359317
+    },
+    "File/_.github/workflows/release.yml.md": {
+      "len": 604,
+      "crc": 228232153,
+      "mtime": 1798534350514457358
+    },
+    "File/crates/rmcp/Cargo.toml.md": {
+      "len": 591,
+      "crc": 498293721,
+      "mtime": 1798534350529552852
+    },
+    "File/crates/rmcp/src/model/tool.rs.md": {
+      "len": 455,
+      "crc": 339140661,
+      "mtime": 1798534350542472977
+    },
+    "File/docs/OAUTH_SUPPORT.md.md": {
+      "len": 496,
+      "crc": 4103884508,
+      "mtime": 1798534350554440356
+    },
+    "File/examples/servers/Cargo.toml.md": {
+      "len": 548,
+      "crc": 3372462525,
+      "mtime": 1798534350569439100
+    },
+    "File/examples/servers/src/counter_streamhttp.rs.md": {
+      "len": 505,
+      "crc": 544677829,
+      "mtime": 1798534350581223062
+    },
+    "File/examples/servers/src/elicitation_stdio.rs.md": {
+      "len": 450,
+      "crc": 3090531313,
+      "mtime": 1798534350589293620
+    },
+    "File/examples/servers/src/progress_demo.rs.md": {
+      "len": 687,
+      "crc": 816010399,
+      "mtime": 1798534350597137595
+    },
+    "File/examples/servers/src/simple_auth_streamhttp.rs.md": {
+      "len": 404,
+      "crc": 546487504,
+      "mtime": 1798534350604250239
+    },
+    "File/package.json.md": {
+      "len": 400,
+      "crc": 233964264,
+      "mtime": 1798534350619401774
+    },
+    "File/scripts/build-bundle.sh.md": {
+      "len": 398,
+      "crc": 1538853347,
+      "mtime": 1798534350630429781
+    },
+    "File/scripts/build-kernel.sh.md": {
+      "len": 537,
+      "crc": 467694418,
+      "mtime": 1798534350637542133
+    },
+    "File/scripts/npm-shim.js.md": {
+      "len": 725,
+      "crc": 3959127574,
+      "mtime": 1798534350645394150
+    },
+    "File/scripts/pack-npm.sh.md": {
+      "len": 501,
+      "crc": 1871803033,
+      "mtime": 1798534350651456422
+    },
+    "Repo/allan2/dotenvy.md": {
+      "len": 273,
+      "crc": 407993927,
+      "mtime": 1798534350662426471
+    },
+    "Repo/apache/arrow-rs-object-store.md": {
+      "len": 464,
+      "crc": 3377639768,
+      "mtime": 1798534350672520938
+    },
+    "Repo/awslabs/aws-sdk-rust.md": {
+      "len": 572,
+      "crc": 3866217655,
+      "mtime": 1798534350683401154
+    },
+    "Repo/axodotdev/cargo-dist.md": {
+      "len": 412,
+      "crc": 468158521,
+      "mtime": 1798534350694437327
+    },
+    "Repo/clap-rs/clap.md": {
+      "len": 256,
+      "crc": 2991486762,
+      "mtime": 1798534350705364167
+    },
+    "Repo/cloudflare/cloudflare-docs.md": {
+      "len": 411,
+      "crc": 3421872669,
+      "mtime": 1798534350715446802
+    },
+    "Repo/colbymchenry/codegraph.md": {
+      "len": 691,
+      "crc": 1476342343,
+      "mtime": 1798534350724480440
+    },
+    "Repo/dbos-inc/dbos-transact-rust.md": {
+      "len": 422,
+      "crc": 3474046723,
+      "mtime": 1798534350735413946
+    },
+    "Repo/dtolnay/anyhow.md": {
+      "len": 236,
+      "crc": 3465906036,
+      "mtime": 1798534350746459286
+    },
+    "Repo/dtolnay/thiserror.md": {
+      "len": 216,
+      "crc": 4211926402,
+      "mtime": 1798534350754433428
+    },
+    "Repo/google/argh.md": {
+      "len": 240,
+      "crc": 2270699295,
+      "mtime": 1798534350765540600
+    },
+    "Repo/modelcontextprotocol/rust-sdk.md": {
+      "len": 898,
+      "crc": 3789600294,
+      "mtime": 1798534350783478960
+    },
+    "Repo/pacak/bpaf.md": {
+      "len": 267,
+      "crc": 265855721,
+      "mtime": 1798534350794516133
+    },
+    "Repo/pola-rs/polars.md": {
+      "len": 437,
+      "crc": 408089868,
+      "mtime": 1798534350805627181
+    },
+    "Repo/probe/probe.md": {
+      "len": 37,
+      "crc": 2899734542,
+      "mtime": 1798534290359895947
+    },
+    "Repo/probe/probe3.md": {
+      "len": 38,
+      "crc": 1603463920,
+      "mtime": 1798534350813406073
+    },
+    "Repo/rust-cli/config-rs.md": {
+      "len": 340,
+      "crc": 3065812163,
+      "mtime": 1798534350824590288
+    },
+    "Repo/softprops/envy.md": {
+      "len": 224,
+      "crc": 2306733730,
+      "mtime": 1798534350835700877
+    },
+    "Repo/tokio-rs/tracing.md": {
+      "len": 231,
+      "crc": 3477187406,
+      "mtime": 1798534350846635217
+    },
+    "Requirement/dbos-open-control-plane.md": {
+      "len": 9676,
+      "crc": 2913716446,
+      "mtime": 1798534891670050134
+    }
+  },
+  "node_ids": {
+    "File/BUNDLING.md": 35,
+    "File/README.md": 21,
+    "File/_.github/workflows/release.yml": 34,
+    "File/crates/rmcp/Cargo.toml": 22,
+    "File/crates/rmcp/src/model/tool.rs": 27,
+    "File/docs/OAUTH_SUPPORT.md": 28,
+    "File/examples/servers/Cargo.toml": 29,
+    "File/examples/servers/src/counter_streamhttp.rs": 24,
+    "File/examples/servers/src/elicitation_stdio.rs": 26,
+    "File/examples/servers/src/progress_demo.rs": 23,
+    "File/examples/servers/src/simple_auth_streamhttp.rs": 25,
+    "File/package.json": 36,
+    "File/scripts/build-bundle.sh": 33,
+    "File/scripts/build-kernel.sh": 32,
+    "File/scripts/npm-shim.js": 30,
+    "File/scripts/pack-npm.sh": 31,
+    "Repo/allan2/dotenvy": 13,
+    "Repo/apache/arrow-rs-object-store": 7,
+    "Repo/awslabs/aws-sdk-rust": 12,
+    "Repo/axodotdev/cargo-dist": 15,
+    "Repo/clap-rs/clap": 9,
+    "Repo/cloudflare/cloudflare-docs": 20,
+    "Repo/colbymchenry/codegraph": 5,
+    "Repo/dbos-inc/dbos-transact-rust": 6,
+    "Repo/dtolnay/anyhow": 17,
+    "Repo/dtolnay/thiserror": 16,
+    "Repo/google/argh": 11,
+    "Repo/modelcontextprotocol/rust-sdk": 4,
+    "Repo/pacak/bpaf": 10,
+    "Repo/pola-rs/polars": 8,
+    "Repo/probe/probe": 2,
+    "Repo/probe/probe3": 3,
+    "Repo/rust-cli/config-rs": 14,
+    "Repo/softprops/envy": 18,
+    "Repo/tokio-rs/tracing": 19,
+    "Requirement/dbos-open-control-plane": 1
+  },
+  "rel_ids": {
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/BUNDLING.md\",0]": 32,
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/_.github/workflows/release.yml\",0]": 31,
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/package.json\",0]": 33,
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/scripts/build-bundle.sh\",0]": 30,
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/scripts/build-kernel.sh\",0]": 29,
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/scripts/npm-shim.js\",0]": 27,
+    "[\"Repo/colbymchenry/codegraph\",\"EXPOSES\",\"File/scripts/pack-npm.sh\",0]": 28,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/README.md\",0]": 18,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/crates/rmcp/Cargo.toml\",0]": 19,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/crates/rmcp/src/model/tool.rs\",0]": 24,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/docs/OAUTH_SUPPORT.md\",0]": 25,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/examples/servers/Cargo.toml\",0]": 26,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/examples/servers/src/counter_streamhttp.rs\",0]": 21,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/examples/servers/src/elicitation_stdio.rs\",0]": 23,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/examples/servers/src/progress_demo.rs\",0]": 20,
+    "[\"Repo/modelcontextprotocol/rust-sdk\",\"EXPOSES\",\"File/examples/servers/src/simple_auth_streamhttp.rs\",0]": 22,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/allan2/dotenvy\",0]": 10,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/apache/arrow-rs-object-store\",0]": 4,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/awslabs/aws-sdk-rust\",0]": 9,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/axodotdev/cargo-dist\",0]": 12,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/clap-rs/clap\",0]": 6,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/cloudflare/cloudflare-docs\",0]": 17,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/colbymchenry/codegraph\",0]": 2,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/dbos-inc/dbos-transact-rust\",0]": 3,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/dtolnay/anyhow\",0]": 14,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/dtolnay/thiserror\",0]": 13,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/google/argh\",0]": 8,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/modelcontextprotocol/rust-sdk\",0]": 1,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/pacak/bpaf\",0]": 7,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/pola-rs/polars\",0]": 5,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/rust-cli/config-rs\",0]": 11,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/softprops/envy\",0]": 15,
+    "[\"Requirement/dbos-open-control-plane\",\"FOUND_IN\",\"Repo/tokio-rs/tracing\",0]": 16
+  }
+}

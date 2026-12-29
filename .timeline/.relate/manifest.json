@@ -1,0 +1,30 @@
+{
+  "codec": "markdown",
+  "checkpoint_lsn": 0,
+  "commit_ts": 0,
+  "value_encoding": null,
+  "next_node_id": 1,
+  "next_rel_id": 1,
+  "indexes": [],
+  "constraints": [],
+  "read_only": false,
+  "learned": {
+    "keys": {},
+    "rel_types": [],
+    "folded_keys": []
+  },
+  "bodies": {
+    "default": [
+      "text",
+      "经过",
+      "产出",
+      "trace_refs"
+    ],
+    "per_label": {}
+  },
+  "embeddings": {},
+  "guards_store_files": true,
+  "files": {},
+  "node_ids": {},
+  "rel_ids": {}
+}

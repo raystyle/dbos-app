@@ -1,0 +1,53 @@
+# 本地开发栈：postgres（DBOS system db + Nisshi 存储）+ Nisshi（PG 引擎 + parquet 湖写 R2）
+# 用法：docker compose -f compose.dev.yaml up -d --wait
+# 凭据从 .env 读取（compose 自动加载）
+name: dbos-app-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: dbos-dev-postgres
+    environment:
+      POSTGRES_USER: dbos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
+      POSTGRES_DB: dbos
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata_dev:/var/lib/postgresql/data
+      - ./deploy/pg-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dbos"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nisshi:
+    image: ghcr.io/nisshi-io/nisshi:0.9.2
+    container_name: dbos-dev-nisshi
+    # 裁定配置：PG 引擎（生产级）+ parquet 湖 writer 直写 R2
+    # pitfall：s3:// location 忽略路径只用 bucket（docs/data-lake.md）
+    command:
+      - broker
+      - --storage-engine
+      - postgres://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/nisshi
+      - --schema-registry
+      - file:///schema
+      - parquet
+      - --location
+      - s3://${R2_BUCKET:-dbos-app-data}
+    environment:
+      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      AWS_REGION: auto
+    ports:
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - ./etc/schema:/schema:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata_dev:

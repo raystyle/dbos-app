@@ -1,0 +1,27 @@
+[package]
+name = "worker-metrics"
+description = "首个 DBOS worker：Kafka poller 消费 metrics → 持久化聚合 workflow → 产出 metrics-summary topic（落 R2）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+# nisshi-client 0.9.2 (crates.io) 无 Consumer API——Consumer 在未发布的 main；
+# 钉 researcher 克隆核验过的 rev，client 与 sans-io 必须同 rev（同 workspace）
+nisshi-client = { git = "https://github.com/nisshi-io/solace-nisshi", rev = "da59d3b5a4c202e6d578bc17aa905cfa41c6b051" }
+nisshi-sans-io = { git = "https://github.com/nisshi-io/solace-nisshi", rev = "da59d3b5a4c202e6d578bc17aa905cfa41c6b051" }
+polars = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+futures = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dotenvy = { workspace = true }
+axum = "0.8"
+bytes = "1"
+url = "2"

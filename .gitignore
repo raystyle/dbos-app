@@ -1,0 +1,14 @@
+# 密钥与环境（.env.example 也含真实 token，一律忽略）
+.env
+.env.*
+
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock
+
+# 图库运行态
+.flow/
+
+# macOS
+.DS_Store

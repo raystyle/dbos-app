@@ -1,0 +1,19 @@
+[package]
+name = "worker-core"
+description = "共享数据面：R2(object_store) 客户端、引用传递契约、Polars 云扫描、异步计算隔离"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+object_store = { workspace = true }
+polars = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+futures = { workspace = true }
+http = "1"
+url = "2"

@@ -1,0 +1,33 @@
+{
+  "title": "MetricsSummary",
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "value": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "avg_score": {
+          "type": "number"
+        },
+        "max_score": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_workflow_id": {
+          "type": "string"
+        }
+      },
+      "required": ["event", "count", "avg_score", "max_score", "source_workflow_id"]
+    }
+  }
+}

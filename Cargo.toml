@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/worker-core", "crates/worker-quickstats", "crates/worker-metrics"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# 数据面（版本依据 .research/dbos-open-control-plane 裁定，锁死不漂移）
+object_store = { version = "=0.14.3", features = ["aws"] } # 与 polars 0.55.x 共享 0.14 系列，勿单独升 0.15；aws feature 同时解锁 aws 模块与 Signer
+polars = { version = "=0.55.2", features = ["lazy", "parquet", "csv", "json", "aws"] }
+
+# 通用
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+futures = "0.3"
+
+[profile.release]
+opt-level = 2
+lto = false
