@@ -9,6 +9,7 @@
 
 # 图库运行态
 .flow/
+.claude/state/
 
 # macOS
 .DS_Store
