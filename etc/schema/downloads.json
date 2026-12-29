@@ -1,0 +1,19 @@
+{
+  "title": "DownloadJob",
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._/-]*$"
+    },
+    "value": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string", "minLength": 8},
+        "key": {"type": "string"},
+        "sha256": {"type": "string"}
+      },
+      "required": ["url"]
+    }
+  }
+}

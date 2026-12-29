@@ -1,0 +1,23 @@
+{
+  "title": "DownloadReceipt",
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._/-]*$"
+    },
+    "value": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string"},
+        "key": {"type": "string"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"type": "string"},
+        "etag": {"type": "string"},
+        "presigned_url": {"type": "string"},
+        "workflow_id": {"type": "string"}
+      },
+      "required": ["url", "key", "bytes", "sha256", "presigned_url", "workflow_id"]
+    }
+  }
+}

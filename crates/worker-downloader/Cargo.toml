@@ -1,0 +1,20 @@
+[package]
+name = "worker-downloader"
+description = "下载器 worker：trauma 断点续传下载 → 直写 R2（二进制例外裁定）→ 回执含 presigned web 共享链接"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+object_store = { workspace = true }
+trauma = "3"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.10"
+futures = { workspace = true }

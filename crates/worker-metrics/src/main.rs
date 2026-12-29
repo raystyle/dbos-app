@@ -3,7 +3,7 @@
 //! 三件套：①输入/输出类型 ②workflow 函数（step 化：compute→publish）
 //!        ③parse 回调（消费批 → workflow 输入）+ main 装配。
 
-use dbos::{Config, DBOS};
+use dbos::DBOS;
 use serde::{Deserialize, Serialize};
 use worker_core::app::run_app;
 use worker_core::compute::run_blocking;
@@ -166,10 +166,7 @@ fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     worker_core::app::init_logging();
 
-    let config = Config {
-        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        ..Config::from_env(APP_NAME)
-    };
+    let config = worker_core::app::worker_config(APP_NAME);
     let dbos = DBOS::new(config);
     let workflow = dbos.register_workflow("summarize_metrics", summarize_metrics)?;
 

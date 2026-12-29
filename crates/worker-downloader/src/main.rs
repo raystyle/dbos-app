@@ -1,0 +1,396 @@
+//! worker-downloader：第一个业务 worker。
+//!
+//! 链路：topic `downloads`（任务记录）→ trauma 断点续传下载（本地临时目录）
+//!   → **直写 R2** `downloads/` 前缀（二进制例外裁定：文件是 blob 非记录，绕过 Nisshi）
+//!   → 回执记录到 topic `downloads-done`（含 sha256/etag/**presigned web 共享链接** 7 天）
+//!
+//! 幂等：workflow_id 由 poller 从 topic:partition:offset 派生；重试重新下载并
+//! 覆盖同 key（确定性命名 + filename_override），at-least-once 安全。
+//!
+//! 关键判例（trauma 3.0 × rustc 1.101）：download future 无法证明 Send
+//! （编译器表现为 HRTB "FnOnce is not general enough"）——下载整体放在
+//! spawn_blocking 专用线程的独立 current-thread runtime 里，future 不跨线程。
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use dbos::DBOS;
+use serde::{Deserialize, Serialize};
+use worker_core::app::run_app;
+use worker_core::compute::run_blocking;
+use worker_core::config::R2Config;
+use worker_core::poller::{ConsumedRecord, PollerConfig};
+use worker_core::publish::produce_json;
+use worker_core::r2::{build_store, presign_get};
+
+const APP_NAME: &str = "worker-downloader";
+const INPUT_TOPIC: &str = "downloads";
+const OUTPUT_TOPIC: &str = "downloads-done";
+const ID_PREFIX: &str = "download";
+const R2_PREFIX: &str = "downloads";
+/// 共享链接有效期
+const SHARE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// 分片上传块大小
+const CHUNK: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum DownloaderError {
+    #[error("download: {0}")]
+    Download(String),
+    #[error("upload: {0}")]
+    Upload(String),
+    #[error("kafka: {0}")]
+    Kafka(String),
+    #[error("io: {0}")]
+    Io(String),
+}
+
+// ---------------------------------------------------------------------------
+// 类型
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DownloadJob {
+    url: String,
+    /// R2 目标 key（相对 downloads/ 前缀）；默认从 URL 文件名派生
+    #[serde(default)]
+    key: Option<String>,
+    /// 期望 sha256（hex，64 位）；提供则校验，不符即失败重试
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchInput {
+    jobs: Vec<DownloadJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DownloadReceipt {
+    url: String,
+    key: String,
+    bytes: u64,
+    sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    presigned_url: String,
+    workflow_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256_mismatch: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchOutput {
+    receipts: Vec<DownloadReceipt>,
+}
+
+// ---------------------------------------------------------------------------
+// workflow：fetch（专用线程下载）→ upload（R2 直写）→ receipt（回执+共享链接）
+// step 体解析为 Result<T, dbos::Error<E>>（应用错误经 Application 装入）
+// ---------------------------------------------------------------------------
+
+async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, DownloaderError> {
+    let wf_id = dbos::workflow_id().unwrap_or_default();
+    let tmp_base = tmp_base(&wf_id);
+
+    // step 1: 下载（专用线程 + 独立 runtime，见模块注释判例）
+    let jobs1 = input.jobs.clone();
+    let tmp1 = tmp_base.clone();
+    let local: Vec<(DownloadJob, PathBuf)> =
+        dbos::step::<Vec<(DownloadJob, PathBuf)>, DownloaderError, _, _>("fetch", move || {
+            let jobs = jobs1.clone();
+            let tmp = tmp1.clone();
+            async move {
+                run_blocking(move || download_on_dedicated_rt(jobs, tmp))
+                    .await
+                    .map_err(|e| {
+                        dbos::Error::Application(DownloaderError::Download(e.to_string()))
+                    })
+            }
+        })
+        .await?;
+
+    // step 2: 直写 R2（二进制例外：downloads/ 前缀，分片流式不进内存）
+    let local2 = local.clone();
+    let uploaded: Vec<(DownloadJob, String, u64, String, Option<String>)> = dbos::step::<
+        Vec<(DownloadJob, String, u64, String, Option<String>)>,
+        DownloaderError,
+        _,
+        _,
+    >("upload", move || {
+        let local = local2.clone();
+        async move { upload_to_r2(local).await.map_err(dbos::Error::Application) }
+    })
+    .await?;
+
+    // step 3: 回执（presigned 共享链接 7 天）
+    let receipts: Vec<DownloadReceipt> = uploaded
+        .iter()
+        .map(|(job, key, bytes, sha256, etag)| DownloadReceipt {
+            url: job.url.clone(),
+            key: key.clone(),
+            bytes: *bytes,
+            sha256: sha256.clone(),
+            etag: etag.clone(),
+            presigned_url: String::new(),
+            workflow_id: wf_id.clone(),
+            sha256_mismatch: job.sha256.as_ref().map(|expect| expect != sha256),
+        })
+        .collect();
+
+    // 回执步骤返回填充了 presigned 链接的回执（workflow 输出与 topic 同源）
+    let to_publish = receipts.clone();
+    let published: Vec<DownloadReceipt> =
+        dbos::step::<Vec<DownloadReceipt>, DownloaderError, _, _>("receipt", move || {
+            let receipts = to_publish.clone();
+            async move { publish_receipts(receipts).await.map_err(dbos::Error::Application) }
+        })
+        .await?;
+
+    // 清理临时目录（best-effort）
+    let _ = std::fs::remove_dir_all(&tmp_base);
+
+    Ok(BatchOutput { receipts: published })
+}
+
+// ---------------------------------------------------------------------------
+// step 体实现
+// ---------------------------------------------------------------------------
+
+/// 在专用线程的独立 runtime 中执行下载（同步入口，供 spawn_blocking 调用）
+fn download_on_dedicated_rt(
+    jobs: Vec<DownloadJob>,
+    tmp_base: PathBuf,
+) -> anyhow::Result<Vec<(DownloadJob, PathBuf)>> {
+    std::fs::create_dir_all(&tmp_base)?;
+
+    // filename_override 保证落盘文件名 = 派生 key（确定性，避开 URL 文件名歧义）
+    let mut filenames = Vec::with_capacity(jobs.len());
+    let mut downloads = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+        let filename = sanitize(&job.key.clone().unwrap_or_else(|| url_filename(&job.url)));
+        let dl = trauma::download::Download::builder()
+            .url(job.url.as_str())
+            .map_err(|e| anyhow::anyhow!("bad url {}: {e}", job.url))?
+            .filename_override(filename.clone())
+            .build();
+        filenames.push(filename);
+        downloads.push(dl);
+    }
+
+    let downloader = trauma::downloader::Downloader::builder()
+        .directory(tmp_base.clone())
+        .retries(3)
+        .concurrent_downloads(4)
+        .resumable(true)
+        .style_options(trauma::downloader::StyleOptions::hidden())
+        .build();
+
+    let summaries = {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(downloader.download(&downloads))
+    };
+    let failed: Vec<String> = summaries
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s.status(),
+                trauma::download::Status::Success | trauma::download::Status::Skipped(_)
+            )
+        })
+        .map(|s| format!("{:?}", s))
+        .collect();
+    anyhow::ensure!(failed.is_empty(), "下载失败: {}", failed.join("; "));
+
+    // 以落盘为准（文件在且非空 = 成功）
+    let mut out = Vec::new();
+    for (job, filename) in jobs.iter().zip(filenames.iter()) {
+        let path = tmp_base.join(filename);
+        let meta = std::fs::metadata(&path).map_err(|e| anyhow::anyhow!("{}: {e}", job.url))?;
+        anyhow::ensure!(meta.len() > 0, "{}: 空文件", job.url);
+        out.push((job.clone(), path));
+    }
+    Ok(out)
+}
+
+async fn upload_to_r2(
+    local: Vec<(DownloadJob, PathBuf)>,
+) -> Result<Vec<(DownloadJob, String, u64, String, Option<String>)>, DownloaderError> {
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let cfg = R2Config::from_env().map_err(|e| DownloaderError::Io(e.to_string()))?;
+    let store = build_store(&cfg).map_err(|e| DownloaderError::Upload(e.to_string()))?;
+    let mut out = Vec::new();
+
+    for (job, path) in local {
+        let key = sanitize_key(&job.key.clone().unwrap_or_else(|| url_filename(&job.url)));
+        let location = object_store::path::Path::from(format!("{R2_PREFIX}/{key}").as_str());
+
+        // 分片流式上传（GB 级不进内存；BufWriter 是 futures AsyncWrite 与 tokio 文件流
+        // 不兼容，故手动分片 put_multipart）
+        let bytes = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| DownloaderError::Io(e.to_string()))?
+            .len();
+        let mut upload = store
+            .put_multipart(&location)
+            .await
+            .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| DownloaderError::Io(e.to_string()))?;
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| DownloaderError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if let Err(e) = upload.put_part(buf[..n].to_vec().into()).await {
+                let _ = upload.abort().await;
+                return Err(DownloaderError::Upload(e.to_string()));
+            }
+        }
+        upload
+            .complete()
+            .await
+            .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+
+        // sha256（流式重读）
+        use sha2::Digest;
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| DownloaderError::Io(e.to_string()))?;
+        let mut hasher = sha2::Sha256::new();
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| DownloaderError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let sha256 = hex(&hasher.finalize());
+
+        // etag（best-effort）
+        let etag = store.head(&location).await.ok().and_then(|m| m.e_tag);
+
+        // 期望校验和不符 = 失败（step 重试）
+        if let Some(expect) = &job.sha256 {
+            if expect.to_lowercase() != sha256 {
+                return Err(DownloaderError::Upload(format!(
+                    "sha256 mismatch: expect {expect} got {sha256} ({})",
+                    job.url
+                )));
+            }
+        }
+
+        out.push((job, key, bytes, sha256, etag));
+    }
+    Ok(out)
+}
+
+async fn publish_receipts(
+    receipts: Vec<DownloadReceipt>,
+) -> Result<Vec<DownloadReceipt>, DownloaderError> {
+    let cfg = R2Config::from_env().map_err(|e| DownloaderError::Io(e.to_string()))?;
+    let store = build_store(&cfg).map_err(|e| DownloaderError::Upload(e.to_string()))?;
+    let broker =
+        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://127.0.0.1:9092".into());
+
+    let mut out = Vec::with_capacity(receipts.len());
+    let mut published = Vec::with_capacity(receipts.len());
+    for r in &receipts {
+        let link = presign_get(&store, &format!("{R2_PREFIX}/{}", r.key), SHARE_TTL)
+            .await
+            .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+        let mut rec = r.clone();
+        rec.presigned_url = link.to_string();
+        out.push((Some(rec.key.clone()), serde_json::to_value(&rec).unwrap()));
+        published.push(rec);
+    }
+    produce_json(&broker, OUTPUT_TOPIC, 0, out)
+        .await
+        .map_err(|e| DownloaderError::Kafka(e.to_string()))?;
+    Ok(published)
+}
+
+// ---------------------------------------------------------------------------
+// 工具
+// ---------------------------------------------------------------------------
+
+fn tmp_base(wf_id: &str) -> PathBuf {
+    let base = std::env::var("WORKER_TMP_DIR").unwrap_or_else(|_| "/tmp/dbos-downloader".into());
+    PathBuf::from(base).join(sanitize(wf_id))
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect()
+}
+
+fn url_filename(url: &str) -> String {
+    let name = url.rsplit('/').next().unwrap_or("file");
+    let name = name.split('?').next().unwrap_or("file");
+    let name = if name.is_empty() { "file" } else { name };
+    sanitize(name)
+}
+
+fn sanitize_key(k: &str) -> String {
+    k.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/') { c } else { '_' }
+        })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// parse + main
+// ---------------------------------------------------------------------------
+
+fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
+    let mut jobs = Vec::with_capacity(batch.len());
+    for r in &batch {
+        let v = r.value.as_deref().ok_or("record without value")?;
+        let j: DownloadJob =
+            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+        jobs.push(j);
+    }
+    Ok(BatchInput { jobs })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    worker_core::app::init_logging();
+
+    let config = worker_core::app::worker_config(APP_NAME);
+    let dbos = DBOS::new(config);
+    let workflow = dbos.register_workflow("download_files", download_files)?;
+
+    run_app(
+        APP_NAME,
+        std::env::var("WORKER_ADMIN_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(3002),
+        dbos,
+        workflow,
+        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
+        ID_PREFIX.to_owned(),
+        parse_batch,
+    )
+    .await
+}

@@ -97,3 +97,13 @@ pub fn init_logging() {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
 }
+
+/// worker 的 DBOS Config（共用 main 必须用这个构造）。
+/// 判例：共享 system database 下 `application_version` 全局唯一——两个 worker
+/// 都用裸 CARGO_PKG_VERSION 会 RegisteredByAnother 启动即崩。app_name 前缀隔离。
+pub fn worker_config(app_name: &str) -> dbos::Config {
+    dbos::Config {
+        app_version: Some(format!("{app_name}-{}", env!("CARGO_PKG_VERSION"))),
+        ..dbos::Config::from_env(app_name)
+    }
+}

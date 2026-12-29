@@ -1,9 +1,10 @@
 //! Kafka produce（Nisshi）：JSON 记录发布。
 //!
-//! 实测坑：多记录必须**一记录一批**——broker 校验 `last_offset_delta + 1 == record_count`，
-//! 单批多记录的构建会被 INVALID_RECORD(87) 拒绝（error_message: "last_offset_delta + 1
-//! does not equal record_count"）。本模块固化正确形态。
-//! 另：响应的分区级 error_code 必须检查（连接层成功≠broker 接受）。
+//! 实测坑（INVALID_RECORD 87 两副面孔，本模块固化正确形态）：
+//! - 每分区**恰一批**（多批→"a produce request must contain exactly one record batch per partition"）
+//! - 批内多记录时 `last_offset_delta` 必须**手动设为 count-1**（builder 默认 0 不自动算，
+//!   否则→"last_offset_delta + 1 does not equal record_count"）
+//! - 响应的分区级 error_code 必须检查（连接层成功≠broker 接受）
 
 use nisshi_sans_io::produce_response::ProduceResponse;
 use nisshi_sans_io::{
@@ -50,23 +51,30 @@ pub async fn produce_json(
         .map(nisshi_client::Client::new)
         .map_err(|e| PublishError::Kafka(e.to_string()))?;
 
-    // 一记录一批（见模块注释）
-    let mut batches = Vec::with_capacity(records.len());
-    for (key, value) in &records {
-        let batch = inflated::Batch::builder()
-            .record(
-                Record::builder()
-                    .key(key.as_ref().map(|k| bytes::Bytes::from(k.clone().into_bytes())))
-                    .value(Some(bytes::Bytes::from(value.to_string().into_bytes()))),
-            )
-            .build()
-            .map_err(|e| PublishError::Encode(e.to_string()))?;
-        batches.push(batch);
+    // 每分区恰一批；批头 last_offset_delta=count-1 且每条 Record 各设 offset_delta=i
+    // （两者 builder 都不自动算——对照 nisshi-cat produce.rs 的 add_to_batch）
+    // 关键判例：key/value 都是 **JSON 文档**——key 必须发 serde_json 编码形
+    // （"login" 带引号），裸字节会被 schema 校验以 "expected value" 拒掉（87）
+    let mut batch_builder = inflated::Batch::builder();
+    for (i, (key, value)) in records.iter().enumerate() {
+        let key_bytes = key
+            .as_ref()
+            .and_then(|k| serde_json::to_vec(k).ok())
+            .map(bytes::Bytes::from);
+        batch_builder = batch_builder.record(
+            Record::builder()
+                .key(key_bytes)
+                .value(Some(bytes::Bytes::from(value.to_string().into_bytes())))
+                .offset_delta(i as i32),
+        );
     }
-    let frame: nisshi_sans_io::record::deflated::Frame =
-        inflated::Frame { batches }
-            .try_into()
-            .map_err(|e: nisshi_sans_io::Error| PublishError::Encode(e.to_string()))?;
+    batch_builder.last_offset_delta = (records.len() - 1) as i32;
+    let batch = batch_builder
+        .build()
+        .map_err(|e| PublishError::Encode(e.to_string()))?;
+    let frame: nisshi_sans_io::record::deflated::Frame = inflated::Frame { batches: vec![batch] }
+        .try_into()
+        .map_err(|e: nisshi_sans_io::Error| PublishError::Encode(e.to_string()))?;
 
     let resp: ProduceResponse = origin
         .call(
