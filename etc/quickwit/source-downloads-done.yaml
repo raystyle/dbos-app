@@ -1,0 +1,11 @@
+# Quickwit Kafka source：消费 Nisshi 的下载回执 topic，实时索引到 crawl-receipts
+# Quickwit 自管 checkpoint（enable.auto.commit=false 内置强制），
+# 新分区首次消费从 Beginning 开始 → 历史回执全部入索引。
+version: 0.9
+source_id: kafka-downloads-done
+source_type: kafka
+params:
+  topic: downloads-done
+  client_params:
+    bootstrap.servers: nisshi:9092
+    auto.offset.reset: earliest
