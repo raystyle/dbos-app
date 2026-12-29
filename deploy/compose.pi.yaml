@@ -43,18 +43,18 @@ services:
       DBOS_PG_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      # 客户端被广告到的自地址（默认 127.0.0.1 → 容器各自 localhost 拒连）
+      ADVERTISED_LISTENER_URL: tcp://nisshi:9092
       AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       AWS_REGION: auto
     volumes:
       - ./etc/schema:/schema:ro
     depends_on:
       postgres: {condition: service_healthy}
-    healthcheck:
-      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/127.0.0.1/9092'"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
+    # nisshi 是 distroless（无 shell），exec 型健康检查不可用；
+    # 就绪极快（~340ms），worker 依赖 service_started + 自带重连
     deploy: {resources: {limits: {memory: 2g}}}
 
   worker-metrics:
@@ -63,12 +63,12 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-metrics"]
     environment:
-      DBOS_PG_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
-      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:$(DBOS_PG_PASSWORD)@postgres:5432/dbos
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
-      AWS_ENDPOINT: https://$(R2_ACCOUNT_ID).r2.cloudflarestorage.com
-      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       DBOS__VMID: pi-worker-metrics-1
       KAFKA_BOOTSTRAP: nisshi:9092
       KAFKA_BROKER_URL: tcp://nisshi:9092
@@ -76,7 +76,7 @@ services:
       WORKER_ADMIN_PORT: "3001"
     depends_on:
       postgres: {condition: service_healthy}
-      nisshi: {condition: service_healthy}
+      nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g}}}
 
   worker-downloader:
@@ -85,27 +85,25 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-downloader"]
     environment:
-      DBOS_PG_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
-      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:$(DBOS_PG_PASSWORD)@postgres:5432/dbos
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
-      AWS_ENDPOINT: https://$(R2_ACCOUNT_ID).r2.cloudflarestorage.com
-      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       DBOS__VMID: pi-worker-downloader-1
       KAFKA_BOOTSTRAP: nisshi:9092
       KAFKA_BROKER_URL: tcp://nisshi:9092
       WORKER_ADMIN_PORT: "3002"
       WORKER_TMP_DIR: /tmp/dl
-      # VPN 出口池逐请求轮换（gluetun 内网代理口；本地/k8s 不配——用户裁定）
-      CRAWL_PROXIES: http://gluetun-1:8888,http://gluetun-2:8888,http://gluetun-3:8888
+      # 单一代理池入口（HAProxy 连接级轮换 gluetun 出口；本地/k8s 不配——用户裁定）
+      CRAWL_PROXIES: http://proxy-pool:8888
     volumes:
       - dltmp:/tmp/dl
     depends_on:
       postgres: {condition: service_healthy}
-      nisshi: {condition: service_healthy}
-      gluetun-1: {condition: service_healthy}
-      gluetun-2: {condition: service_healthy}
-      gluetun-3: {condition: service_healthy}
+      nisshi: {condition: service_started}
+      proxy-pool: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g}}}
 
   # ---- gluetun VPN 出口池（NordVPN 服务凭据）----
@@ -124,6 +122,17 @@ services:
       HTTPPROXY: "on"
       # 镜像自带内置 healthcheck（控制面就绪探测），不重复定义
     deploy: {resources: {limits: {memory: 128m}}}
+
+  # 单一代理池入口（gost）：HTTP :8888 + SOCKS5 :1080 双协议，连接级轮换 VPN 出口
+  proxy-pool:
+    image: gogost/gost
+    container_name: dbos-proxy-pool
+    restart: unless-stopped
+    command: ["-C", "/etc/gost/gost.yml"]
+    volumes:
+      - ./deploy/gost.yml:/etc/gost/gost.yml:ro
+    depends_on: [gluetun-1, gluetun-2, gluetun-3]
+    deploy: {resources: {limits: {memory: 64m}}}
 
   gluetun-2:
     <<: *gluetun

@@ -1,0 +1,42 @@
+# VPN 出口代理池（gost v3）：双协议单入口，连接级轮换 gluetun 出口
+# - HTTP  入口 :8888（spider CRAWL_PROXIES 用这个）
+# - SOCKS5 入口 :1080（其他客户端用）
+# strategy=round 每连接轮换出口；maxFails 剔除故障隧道
+services:
+- name: http-in
+  addr: ":8888"
+  handler:
+    type: http
+    chain: pool
+  listener:
+    type: tcp
+
+- name: socks-in
+  addr: ":1080"
+  handler:
+    type: socks5
+    chain: pool
+  listener:
+    type: tcp
+
+chains:
+- name: pool
+  hops:
+  - name: vpn-exits
+    nodes:
+    - name: exit1
+      addr: gluetun-1:8888
+      connector: {type: http}
+      dialer: {type: tcp}
+    - name: exit2
+      addr: gluetun-2:8888
+      connector: {type: http}
+      dialer: {type: tcp}
+    - name: exit3
+      addr: gluetun-3:8888
+      connector: {type: http}
+      dialer: {type: tcp}
+    selector:
+      strategy: round
+      maxFails: 3
+      failTimeout: 30s

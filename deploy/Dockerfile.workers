@@ -3,7 +3,7 @@
 #   docker buildx build --platform linux/amd64 -f deploy/Dockerfile.workers -t dbos-app-workers:0.1.0 .
 # 导出传输（无 registry）：
 #   docker save dbos-app-workers:0.1.0 | gzip | ssh ubuntu@pi-server 'gunzip | docker load'
-FROM rust:1.101 AS builder
+FROM rust:1.101-trixie AS builder
 WORKDIR /app
 
 # 先拷 manifest 单独层，依赖缓存友好
@@ -11,22 +11,25 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/worker-core/Cargo.toml crates/worker-core/Cargo.toml
 COPY crates/worker-quickstats/Cargo.toml crates/worker-quickstats/Cargo.toml
 COPY crates/worker-metrics/Cargo.toml crates/worker-metrics/Cargo.toml
+COPY crates/worker-downloader/Cargo.toml crates/worker-downloader/Cargo.toml
 # 占位 src 让依赖层可独立编译（真实 src 下一步覆盖）
-RUN mkdir -p crates/worker-core/src crates/worker-quickstats/src crates/worker-metrics/src \
+RUN mkdir -p crates/worker-core/src crates/worker-quickstats/src crates/worker-metrics/src crates/worker-downloader/src \
  && echo 'pub fn _placeholder() {}' > crates/worker-core/src/lib.rs \
  && echo 'fn main() {}' > crates/worker-quickstats/src/main.rs \
  && echo 'fn main() {}' > crates/worker-metrics/src/main.rs \
- && cargo build --release -p worker-metrics -p worker-quickstats 2>/dev/null || true
+ && echo 'fn main() {}' > crates/worker-downloader/src/main.rs \
+ && cargo build --release -p worker-metrics -p worker-quickstats -p worker-downloader 2>/dev/null || true
 
 COPY crates ./crates
-RUN touch crates/worker-core/src/lib.rs crates/worker-quickstats/src/main.rs crates/worker-metrics/src/main.rs \
- && cargo build --release -p worker-metrics -p worker-quickstats
+RUN touch crates/worker-core/src/lib.rs crates/worker-quickstats/src/main.rs crates/worker-metrics/src/main.rs crates/worker-downloader/src/main.rs \
+ && cargo build --release -p worker-metrics -p worker-quickstats -p worker-downloader
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/worker-metrics /usr/local/bin/worker-metrics
 COPY --from=builder /app/target/release/worker-quickstats /usr/local/bin/worker-quickstats
+COPY --from=builder /app/target/release/worker-downloader /usr/local/bin/worker-downloader
 # 运行时约定（.research 裁定）：DBOS__VMID 必设（防 local 撞名）、POLARS_MAX_THREADS=4、
 # mem_limit 由 compose 管、RUST_LOG=info
 ENV RUST_LOG=info POLARS_MAX_THREADS=4
-ENTRYPOINT ["worker-metrics"]
+# entrypoint 由 compose 指定（worker-metrics / worker-downloader / worker-quickstats）

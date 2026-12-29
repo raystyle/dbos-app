@@ -35,7 +35,8 @@ services:
       - file:///schema
       - parquet
       - --location
-      - s3://${R2_BUCKET:-dbos-app-data}
+      # 环境分桶判例：dev 与 prod 共桶会撞 nisshi 条件写（412）——dev 钉死 dev 桶
+      - s3://dbos-app-dev
     environment:
       AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
