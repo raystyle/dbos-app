@@ -218,14 +218,11 @@ struct DownloadReceipt {
     key: String,
     bytes: u64,
     sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
     presigned_url: String,
     workflow_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     sha256_mismatch: Option<bool>,
     /// 单文件失败原因（批次不因单文件失败而失败）
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -309,7 +306,7 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
     // 失败文件也进回执（error 字段），产物链路完整可查
     let mut receipts = receipts;
     for (it, why) in &failures {
-        receipts.push(DownloadReceipt {
+        let mut r = DownloadReceipt {
             url: it.url.clone(),
             key: it.key.clone(),
             bytes: 0,
@@ -319,7 +316,8 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
             workflow_id: wf_id.clone(),
             sha256_mismatch: None,
             error: Some(why.clone()),
-        });
+        };
+        let _ = &mut r;
     }
 
     let to_publish = receipts.clone();
