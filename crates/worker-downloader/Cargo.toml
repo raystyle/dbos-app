@@ -12,6 +12,7 @@ object_store = { workspace = true }
 trauma = "3"
 spider = { version = "2", default-features = false, features = ["basic"] } # basic=TLS/客户端/同步基件；不要 io_uring/numa/cloud
 scraper = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

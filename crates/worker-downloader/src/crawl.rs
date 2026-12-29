@@ -19,8 +19,40 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
 pub struct CrawlOutcome {
     /// 发现的文件 URL（确定性排序，幂等重放一致）
     pub file_urls: Vec<Url>,
-    /// 爬过的页面数
+    /// 爬过的页面数（llms 模式=1）
     pub pages: usize,
+}
+
+/// llms.txt 专用：拉取 llms.txt 索引，提取 markdown 链接 `[text](url)`，
+/// 返回全部 http(s) 目标（通常是 .md 文档语料）。max 限制链接数。
+pub async fn crawl_llms_txt(
+    client: &reqwest::Client,
+    seed: &str,
+    max_links: usize,
+) -> anyhow::Result<CrawlOutcome> {
+    let body = client.get(seed).send().await?.error_for_status()?.text().await?;
+    let base = Url::parse(seed)?;
+    let mut seen = std::collections::BTreeSet::new();
+    // markdown 链接 [x](url) —— 不解析 HTML
+    for cap in body.split(']').filter_map(|seg| seg.split('(').nth(1)) {
+        let url = cap.split(')').next().unwrap_or("").trim();
+        if url.is_empty() {
+            continue;
+        }
+        if let Ok(abs) = base.join(url) {
+            if abs.scheme() == "http" || abs.scheme() == "https" {
+                let mut clean = abs;
+                clean.set_fragment(None);
+                seen.insert(clean.to_string());
+            }
+        }
+    }
+    let file_urls: Vec<Url> = seen
+        .into_iter()
+        .take(max_links)
+        .filter_map(|s| Url::parse(&s).ok())
+        .collect();
+    Ok(CrawlOutcome { file_urls, pages: 1 })
 }
 
 /// spider 爬取 + 模式提取。`same_domain=false` 时 spider 的跨域放行由

@@ -106,6 +106,27 @@ services:
       proxy-pool: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g}}}
 
+  control:
+    image: dbos-app-workers:latest
+    container_name: dbos-control
+    restart: unless-stopped
+    entrypoint: ["control"]
+    command: ["serve"]
+    ports:
+      - "8800:8800"   # 唯一对外端口（REST/MCP/SSE）
+    environment:
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+      CONTROL_HTTP_PORT: "8800"
+      CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m}}}
+
   # ---- gluetun VPN 出口池（NordVPN 服务凭据）----
   # 无 SERVER_COUNTRIES = 每次连接全球随机；重启容器 = 洗牌出口
   gluetun-1: &gluetun

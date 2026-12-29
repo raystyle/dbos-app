@@ -101,7 +101,34 @@ struct FetchItem {
 async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, DownloaderError> {
     let mut items: Vec<FetchItem> = Vec::new();
     for job in jobs {
-        let spider_mode = job.mode.as_deref().unwrap_or("spider") != "direct";
+        let mode = job.mode.as_deref().unwrap_or("spider");
+        if mode == "llms" {
+            // llms.txt 专用：拉索引提 markdown 链接，全量直下（.md 语料）
+            let prefix = job
+                .key_prefix
+                .clone()
+                .unwrap_or_else(|| seed_prefix(&job.url));
+            let max = job.max_pages.unwrap_or(100).clamp(1, 500);
+            let http = reqwest::Client::builder()
+                .user_agent("dbos-app-llms-crawler/0.1")
+                .build()
+                .map_err(|e| DownloaderError::Io(e.to_string()))?;
+            let outcome = crawl::crawl_llms_txt(&http, &job.url, max)
+                .await
+                .map_err(|e| DownloaderError::Download(format!("llms.txt {}: {e}", job.url)))?;
+            tracing::info!(seed = %job.url, links = outcome.file_urls.len(), "llms.txt parsed");
+            for f in outcome.file_urls {
+                let name = llms_filename(f.as_str());
+                items.push(FetchItem {
+                    url: f.to_string(),
+                    key: format!("{prefix}/{name}"),
+                    sha256: None,
+                    seed: Some(job.url.clone()),
+                });
+            }
+            continue;
+        }
+        let spider_mode = mode != "direct";
         if !spider_mode {
             let key = job.key.clone().unwrap_or_else(|| url_filename(&job.url));
             items.push(FetchItem {
@@ -132,6 +159,24 @@ async fn expand_jobs(jobs: Vec<DownloadJob>) -> Result<Vec<FetchItem>, Downloade
         }
     }
     Ok(items)
+}
+
+/// llms 链接 → R2 文件名（保路径结构的 slug，md 保留扩展名）
+fn llms_filename(url: &str) -> String {
+    let u = url::Url::parse(url).ok();
+    let path = u.as_ref().map(|x| x.path().to_owned()).unwrap_or_default();
+    let path = path.trim_matches('/').replace('/', "-");
+    let mut name = if path.is_empty() {
+        "index.md".to_owned()
+    } else if !path.contains('.') {
+        format!("{path}.md")
+    } else {
+        path
+    };
+    if name.len() > 180 {
+        name.truncate(180);
+    }
+    sanitize(&name)
 }
 
 /// 种子 URL → key 前缀（域名段）

@@ -1,0 +1,245 @@
+//! REST 面：/api/v1/*（bearer 鉴权，web-ready）+ /mcp 挂载 + /api/v1/events SSE。
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use dbos::{WorkflowFilter, WorkflowState};
+use futures::stream::Stream;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::mcp;
+use crate::sse;
+use crate::state::AppState;
+
+pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
+    let port: u16 = std::env::var("CONTROL_HTTP_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8800);
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+
+    let state = app;
+    let state_for_mw = state.clone();
+    let state_for_mcp = state.clone();
+    let ct = tokio_util::sync::CancellationToken::new();
+    let mcp_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        move || Ok(mcp::ControlTools::new(state_for_mcp.clone())),
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()
+            .into(),
+        rmcp::transport::StreamableHttpServerConfig::default()
+            .with_cancellation_token(ct.child_token()),
+    );
+    let router = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        // MCP（Streamable HTTP）
+        .route_service("/mcp", mcp_service)
+        // REST
+        .route("/api/v1/workflows", get(list_workflows))
+        .route("/api/v1/workflows/{id}", get(get_workflow))
+        .route("/api/v1/workflows/{id}/cancel", post(cancel_workflow))
+        .route("/api/v1/workflows/{id}/resume", post(resume_workflow))
+        .route("/api/v1/artifacts/presign", get(presign))
+        .route("/api/v1/admin/recover", post(recover))
+        // SSE
+        .route("/api/v1/events", get(events))
+        .layer(axum::middleware::from_fn_with_state(state_for_mw, auth_mw))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "control serving (REST /api/v1 + MCP /mcp + SSE /api/v1/events)");
+    axum::serve(listener, router)
+        .with_graceful_shutdown({
+            let ct = ct.clone();
+            async move {
+            let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+            #[cfg(unix)]
+            let term = async {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM")
+                    .recv()
+                    .await;
+            };
+            #[cfg(not(unix))]
+            let term = std::future::pending::<()>();
+            tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+            ct.cancel();
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// bearer 鉴权中间件（CONTROL_API_TOKEN 未设=放行，dev 形态）
+async fn auth_mw(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    let provided = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "));
+    if state.check_token(provided) {
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct WfQuery {
+    app: Option<String>,
+    name: Option<String>,
+    status: Option<String>,
+    prefix: Option<String>,
+    limit: Option<usize>,
+}
+
+fn parse_status(s: &str) -> Option<WorkflowState> {
+    Some(match s.to_lowercase().as_str() {
+        "pending" => WorkflowState::Pending,
+        "enqueued" => WorkflowState::Enqueued,
+        "success" => WorkflowState::Success,
+        "error" => WorkflowState::Error,
+        "cancelled" => WorkflowState::Cancelled,
+        _ => return None,
+    })
+}
+
+async fn list_workflows(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<WfQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let status: Vec<WorkflowState> =
+        q.status.as_deref().and_then(parse_status).into_iter().collect();
+    let filter = WorkflowFilter {
+        names: q.name.as_deref().into_iter().collect(),
+        workflow_id_prefixes: q.prefix.as_deref().into_iter().collect(),
+        app_scope: q.app.as_deref().map(|a| dbos::sysdb::types::AppScope::Named(vec![a])).unwrap_or_default(),
+        status,
+        limit: Some(q.limit.unwrap_or(50) as i64),
+        sort_desc: true,
+        ..WorkflowFilter::default()
+    };
+    let rows = state
+        .client
+        .list_workflows(&filter)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "workflows": rows, "count": rows.len() })))
+}
+
+async fn get_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let filter = WorkflowFilter {
+        workflow_ids: vec![id.as_str()],
+        ..WorkflowFilter::default()
+    };
+    let mut rows = state
+        .client
+        .list_workflows(&filter)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match rows.pop() {
+        Some(row) => Ok(Json(json!(row))),
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn cancel_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state
+        .client
+        .cancel(id.as_str())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "cancelled": id })))
+}
+
+async fn resume_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state
+        .client
+        .resume::<serde_json::Value, dbos::EngineOnly>(id.as_str())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "resumed": id })))
+}
+
+#[derive(Deserialize)]
+struct PresignQuery {
+    key: String,
+    #[serde(default = "default_ttl")]
+    ttl_secs: u64,
+}
+fn default_ttl() -> u64 {
+    3600
+}
+
+async fn presign(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PresignQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    // dev 形态无鉴权时也要防滥用：仅 dev；生产必设 CONTROL_API_TOKEN
+    if state.token.is_none() {
+        tracing::warn!("presign 在无鉴权模式下被调用（dev）");
+    }
+    let cfg = worker_core::config::R2Config::from_env()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let store = worker_core::r2::build_store(&cfg)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let url = worker_core::r2::presign_get(&store, &q.key, Duration::from_secs(q.ttl_secs))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "url": url, "ttl_secs": q.ttl_secs })))
+}
+
+#[derive(Deserialize)]
+struct RecoverReq {
+    app: String,
+    executor_ids: Vec<String>,
+}
+
+async fn recover(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RecoverReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let base = state
+        .admin_url(&req.app)
+        .ok_or((StatusCode::NOT_FOUND, format!("未注册的 worker 应用: {}", req.app)))?
+        .to_owned();
+    let resp = state
+        .http
+        .post(format!("{base}/admin/recover-workflows"))
+        .json(&json!({ "executor_ids": req.executor_ids }))
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or(json!({}));
+    Ok(Json(json!({ "worker": req.app, "status": status.as_u16(), "result": body })))
+}
+
+async fn events(State(state): State<Arc<AppState>>) -> Sse<impl Stream<Item = Result<Event, String>>> {
+    let stream = sse::workflow_events(state);
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// BTreeMap 引用防未用告警（events 后续扩展用）
+#[allow(dead_code)]
+type _Ev = BTreeMap<String, String>;
