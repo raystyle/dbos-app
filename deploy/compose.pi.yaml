@@ -123,10 +123,34 @@ services:
       CONTROL_HTTP_PORT: "8800"
       CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
       CONTROL_MCP_ALLOWED_HOSTS: ${CONTROL_MCP_ALLOWED_HOSTS:-}
+      CONTROL_ALLOWED_IPS: ${CONTROL_ALLOWED_IPS:-}
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m}}}
+
+  quickwit:
+    image: quickwit-jieba:0.9.3
+    container_name: dbos-quickwit
+    restart: unless-stopped
+    command: ["run"]
+    environment:
+      QW_DATA_DIR: /data
+      QW_S3_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      QW_S3_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      QW_S3_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      QW_S3_REGION: auto
+      QW_DISABLE_USAGE_TELEMETRY: "true"
+      # Kafka source 连 Nisshi
+      QW_KAFKA_BOOTSTRAP_SERVERS: nisshi:9092
+      QW_KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+    ports:
+      - "7280:7280"
+    volumes:
+      - qwdata:/data
+    depends_on:
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 2g}}}
 
   # ---- gluetun VPN 出口池（NordVPN 服务凭据）----
   # 无 SERVER_COUNTRIES = 每次连接全球随机；重启容器 = 洗牌出口
@@ -167,3 +191,4 @@ services:
 volumes:
   pgdata:
   dltmp:
+  qwdata:
