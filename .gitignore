@@ -5,7 +5,7 @@
 # Rust
 /target
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock 提交（应用仓锁死依赖，生产镜像可复现构建）
 
 # 图库运行态
 .flow/

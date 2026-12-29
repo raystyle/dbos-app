@@ -199,7 +199,7 @@ async fn publish_groups(groups: Vec<GroupSummary>) -> Result<(), WorkerError> {
         .and_then(deflated::Frame::try_from)
         .map_err(|e| WorkerError::Kafka(e.to_string()))?;
 
-    origin
+    let resp = origin
         .call(
             ProduceRequest::default()
                 .timeout_ms(30_000) // pitfall：Nisshi 湖写 R2 首批延迟，放宽 deadline
@@ -218,7 +218,8 @@ async fn publish_groups(groups: Vec<GroupSummary>) -> Result<(), WorkerError> {
         )
         .await
         .map_err(|e: nisshi_client::Error| WorkerError::Kafka(e.to_string()))?;
-    tracing::info!("produced {} summary groups", groups.len());
+    // 分区级错误在响应体里（如 topic 不存在）——Debug 全量记录便于排查
+    tracing::info!(?resp, groups = groups.len(), "produced");
     Ok(())
 }
 
@@ -234,6 +235,8 @@ async fn run_poller(dbos: DBOS, workflow: WorkflowRef<BatchInput, BatchOutput, W
         ("client.id", APP_NAME.to_owned()),
         // 新消费组从最早开始（默认 latest 会漏掉启动前投的记录）
         ("auto.offset.reset", "earliest".to_owned()),
+        // 关自动提交：只在 workflow 派发成功后手动 commit（裁定模式）
+        ("enable.auto.commit", "false".to_owned()),
     ]) {
         Ok(c) => c,
         Err(e) => {
