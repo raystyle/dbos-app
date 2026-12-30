@@ -183,7 +183,14 @@ async fn scan_chunk_stream(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| ScanError::Io(e.to_string()))?;
-    let id = format!("{}-{}", std::process::id(), dbos::step_id().unwrap_or(0));
+    // 文件名掺 workflow_id：{pid}-{step_id} 跨工作流撞车判例（两工作流
+    // 并发跑同容器，一个块 remove_file 时另一 httpx 正要读=No input）
+    let id = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        wf_id.replace(':', "_"),
+        dbos::step_id().unwrap_or(0)
+    );
     let list = dir.join(format!("{id}-targets.txt"));
     tokio::fs::write(&list, targets.join("\n"))
         .await
