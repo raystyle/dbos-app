@@ -9,7 +9,7 @@
 //! 耦合（step 重放时会话可能早已超时）；页面级幂等的设计里每次 step
 //! 自带完整语义，不依赖连接存活。
 
-use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig, ProtocolVersion};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ServiceExt;
@@ -19,6 +19,11 @@ use rmcp::ServiceExt;
 pub struct BrowseMcp {
     pub url: String,
 }
+
+/// 握手协议版本：bcm-fork 的 rust-mcp-sdk 1.1.0 对 2026-07-28（rmcp 3.17
+/// 缺省 LATEST）的 initialize 静默吞响应（200+SSE 零事件，raw probe 实证）；
+/// 钉 2025-06-18（fork server 回答的版本）握手即通。
+const HANDSHAKE_VERSION: ProtocolVersion = ProtocolVersion::V_2025_06_18;
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -38,10 +43,11 @@ impl BrowseMcp {
         }
     }
 
-    /// 建立一次 MCP 会话（initialize + initialized）。
-    pub async fn connect(&self) -> Result<RunningService<RoleClient, ()>, McpError> {
+    /// 建立一次 MCP 会话（initialize + initialized，协议版本钉 HANDSHAKE_VERSION）。
+    pub async fn connect(&self) -> Result<RunningService<RoleClient, ClientConfig>, McpError> {
         let transport = StreamableHttpClientTransport::from_uri(self.url.clone());
-        ()
+        let client = ClientConfig::default().with_protocol_version(HANDSHAKE_VERSION);
+        client
             .serve(transport)
             .await
             .map_err(|e| McpError::Connect { url: self.url.clone(), message: e.to_string() })
@@ -51,7 +57,7 @@ impl BrowseMcp {
 /// 调一个工具并取文本内容（bcm-fork 全部工具走 text_content JSON 形）。
 /// is_error=true → Err（工具层失败带原始消息，step 据此重试/终态）。
 pub async fn call_tool_text(
-    client: &RunningService<RoleClient, ()>,
+    client: &RunningService<RoleClient, ClientConfig>,
     tool: &str,
     args: serde_json::Value,
 ) -> Result<String, McpError> {
