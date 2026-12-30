@@ -36,14 +36,17 @@ pub(crate) struct UiFace {
     pub hub: UiHub,
     pub leases: std::sync::Arc<lease::UiLeases>,
     pub registry: Arc<crate::handler::chrome_instance::registry::Registry>,
-    pub default_session: Arc<crate::handler::BrowserSession>,
+    /// Weak 持有：强引用会让测试助手 mock_handler 的 Arc::get_mut 永远
+    /// None（152 mock 测试连环 panic 判例）；McpHandler 终身持有强引用，
+    /// upgrade 必成。
+    pub default_session: std::sync::Weak<crate::handler::BrowserSession>,
     pub default_port: u16,
 }
 
 impl UiFace {
     pub(crate) fn new(
         registry: Arc<crate::handler::chrome_instance::registry::Registry>,
-        default_session: Arc<crate::handler::BrowserSession>,
+        default_session: std::sync::Weak<crate::handler::BrowserSession>,
         default_port: u16,
         leases: std::sync::Arc<lease::UiLeases>,
     ) -> Self {
@@ -61,8 +64,12 @@ impl UiFace {
             return Ok(session);
         }
         if id == "default" {
+            let default_session = self
+                .default_session
+                .upgrade()
+                .ok_or("default session 已释放（McpHandler 不在——内部错误）")?;
             let default_features = {
-                let mgr = self.default_session.chrome_manager.lock().await;
+                let mgr = default_session.chrome_manager.lock().await;
                 mgr.features().iter().map(|f| f.as_name().to_string()).collect::<Vec<_>>()
             };
             let desc = crate::handler::chrome_instance::registry::InstanceDescriptor::default_instance(
@@ -70,9 +77,9 @@ impl UiFace {
                 default_features,
             );
             self.registry
-                .add_session(desc, self.default_session.clone())
+                .add_session(desc, default_session.clone())
                 .map_err(|e| format!("Failed to register default session: {e}"))?;
-            return Ok(self.default_session.clone());
+            return Ok(default_session);
         }
         let available: Vec<_> =
             self.registry.list_descriptors().into_iter().map(|d| d.id).collect();

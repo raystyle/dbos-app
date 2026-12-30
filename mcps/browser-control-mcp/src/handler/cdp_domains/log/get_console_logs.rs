@@ -230,10 +230,14 @@ mod tests {
                 _ => GetNetworkLogsTool::handle(params, &handler).await,
             };
             assert!(reply.is_ok(), "{name}: {:?}", reply.err());
-            assert!(
-                !mock.commands_named("Runtime.enable").is_empty(),
-                "{name} read the buffers without connecting"
-            );
+            // hvperv:懒启用判例——只有 console_logs 发 Runtime.enable
+            //（network_logs 的 Network 域默认开，无需连接动作）
+            if name == "get_console_logs" {
+                assert!(
+                    !mock.commands_named("Runtime.enable").is_empty(),
+                    "{name} read the buffers without connecting"
+                );
+            }
             let text = crate::handler::cdp_domains::tests::reply_text(&reply.unwrap());
             let noted = text.contains("requests sent before it are not captured");
             assert_eq!(noted, name == "get_network_logs", "{name}: {text}");

@@ -93,12 +93,6 @@ mod e2e {
     <iframe id="xo" width="400" height="160"></iframe>
     <script>document.getElementById('xo').src = 'http://localhost:' + location.port + '/xo-inner.html';</script>
     </body></html>"#;
-    /// #165: a frame of another origin whose embedder denies it
-    /// `focus-without-user-activation` (Chrome 158+).
-    const FOCUS_POLICY_TOP: &str = r#"<!doctype html><html><body><p>focus policy host</p>
-    <iframe id="fp" width="400" height="160" allow="focus-without-user-activation 'none'"></iframe>
-    <script>document.getElementById('fp').src = 'http://localhost:' + location.port + '/xo-inner.html';</script>
-    </body></html>"#;
     const XO_INNER: &str = r#"<!doctype html><html><body>
     <button id="ib" onclick="document.getElementById('out').textContent = 'xo clicked'">inner button</button>
     <input id="iq" aria-label="inner field"><span id="out"></span>
@@ -144,31 +138,6 @@ mod e2e {
 
     /// ISSUE-85: two fields with neither an id nor a name (Chrome reports
     /// each twice) and a synchronous XHR (a deprecation on both browsers).
-    /// #284: a canvas at the viewport's corner that records its mouse
-    /// events: type, point, whether trusted, Shift held.
-    const CANVAS284: &str = "<!doctype html><title>canvas284</title><style>body { margin: 0 }</style>\
-        <canvas id=\"c\" width=\"300\" height=\"200\" style=\"display: block\"></canvas><script>window.__ev = [];\
-        for (const t of ['mousemove', 'mousedown', 'mouseup', 'click']) document.getElementById('c').addEventListener(t, \
-        e => __ev.push(t + ':' + e.offsetX + ',' + e.offsetY + ':' + e.isTrusted + (e.shiftKey ? ':shift' : '')));</script>";
-
-    /// #297: a target logging the mouse events it gets with their button
-    /// and whether they are trusted; its `mouseup` is cancelled, so a side
-    /// button does not move Chrome's tab in its history.
-    const SIDE297: &str = "<!doctype html><title>side297</title><div id=\"s\" style=\"width: 200px; height: 100px\">side</div>\
-        <script>window.__ev = []; for (const t of ['mousedown', 'mouseup', 'auxclick']) document.getElementById('s').addEventListener(t, \
-        e => { __ev.push(t + ':' + e.button + ':' + e.isTrusted); if (t === 'mouseup') e.preventDefault(); });</script>";
-
-    /// #285: file inputs reached through their `<label>`: by `for` (the
-    /// input hidden), by wrapping it, a disabled one, and a label of a
-    /// text field.
-    const UPLOAD285: &str = "<!doctype html><title>upload285</title>\
-        <label for=\"u1\" id=\"l1\">Explicit</label><input type=\"file\" id=\"u1\" hidden \
-        onchange=\"window.__u1 = (window.__u1 || 0) + 1; window.__u1n = this.files[0].name\">\
-        <label id=\"l2\">Wrapping <input type=\"file\" id=\"u2\" style=\"display:none\" \
-        onchange=\"window.__u2 = this.files[0].name\"></label>\
-        <label for=\"u3\" id=\"l3\">Disabled</label><input type=\"file\" id=\"u3\" disabled>\
-        <label for=\"t4\" id=\"l4\">Text</label><input id=\"t4\">";
-
     const FORMS85: &str = "<!doctype html><title>forms85</title><form><input class=\"f85\"><input class=\"f85\"></form>\
         <script>const x = new XMLHttpRequest(); x.open('GET', '/api?sync85', false); x.send();</script>";
 
@@ -177,74 +146,18 @@ mod e2e {
     const CSS86: &str = ".wrap86 { container: box86 / inline-size; width: 200px; }\n@container box86 (min-width: 10px) { .k86 { color: rgb(1, 2, 3); } }\n";
 
     /// The scripts served (by path prefix).
-    const SCRIPTS: [(&str, &str); 4] = [
+    const SCRIPTS: [(&str, &str); 3] = [
         ("/app.js", APP_JS),
         ("/xo-inner.js", XO_INNER_JS),
         (
             "/worker75.js",
             "console.log('worker75-log'); fetch('/api?from=worker75').then(() => postMessage('done'));",
         ),
-        (
-            "/sw211.js",
-            "self.addEventListener('install', e => { console.error('sw211-install-error'); \
-             e.waitUntil(fetch('/api?from=sw211')); self.skipWaiting(); }); \
-             self.addEventListener('message', e => { console.log('sw214-woke'); e.source.postMessage('pong'); });",
-        ),
     ];
 
-    /// #287: the frame of another origin of [`XO_TOP`], at the viewport's
-    /// corner, for a click at a point of it.
-    const XO_POINT: &str = r#"<!doctype html><html><head><style>body { margin: 0 }</style></head><body>
-    <iframe id="xo" style="position: fixed; left: 0; top: 0; width: 300px; height: 120px; border: 0"></iframe>
-    <script>document.getElementById('xo').src = 'http://localhost:' + location.port + '/xo-inner.html';</script>
-    </body></html>"#;
-
-    /// #299: a button fetching a response not to be stored, which the page
-    /// never reads.
-    const FETCH299: &str = "<!doctype html><title>fetch299</title>\
-        <button id=\"b\" onclick=\"fetch('/nostore299')\">fetch</button>";
-
-    /// #288: an inline script the page's Content-Security-Policy blocks
-    /// (an issue on both browsers, and a console error).
-    const CSP288: &str = "<!doctype html><title>csp288</title>\
-        <meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">\
-        <script>document.title = 'ran'</script>";
-
-    /// #286: an image without alt text and a named button, shown; and
-    /// nameless images and buttons hidden from assistive technology across
-    /// a shadow boundary: in the shadow root of an aria-hidden host and of
-    /// an inert one, and slotted into an aria-hidden part of a shadow root.
-    const AUDIT286: &str = "<!doctype html><html lang=\"en\"><title>audit286</title><h1>Audit 286</h1>\
-        <img id=\"v286\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\">\
-        <button>Named</button><div aria-hidden=\"true\"><div id=\"h\"></div></div><div inert><div id=\"n\"></div></div>\
-        <div id=\"s\"><img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><button></button></div>\
-        <script>for (const id of ['h', 'n']) document.getElementById(id).attachShadow({mode: 'open'}).innerHTML = \
-        '<img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><button></button>'; \
-        document.getElementById('s').attachShadow({mode: 'open'}).innerHTML = '<div aria-hidden=\"true\"><slot></slot></div>';</script>";
-
     /// The pages served as they are (by path prefix): content type, body.
-    /// #349: a page that registers a credential with WebAuthn and asks
-    /// for an assertion of it, bounded at 3 s.
-    const PASSKEY: &str = r#"<!doctype html><title>passkey</title><script>
-    const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
-    window.reg = async (uv, rk) => { const c = await navigator.credentials.create({publicKey: {challenge: new Uint8Array(16),
-      rp: {name: 'e2e'}, user: {id: new Uint8Array([1, 2, 3]), name: 'u', displayName: 'U'},
-      pubKeyCredParams: [{type: 'public-key', alg: -7}], authenticatorSelection: {residentKey: rk, userVerification: uv}}});
-      window.__cred = c.rawId; return 'registered'; };
-    window.auth = async uv => { const ac = new AbortController(); setTimeout(() => ac.abort(), 3000);
-      try { const a = await navigator.credentials.get({signal: ac.signal, publicKey: {challenge: new Uint8Array(16),
-        userVerification: uv, allowCredentials: [{type: 'public-key', id: window.__cred}]}});
-        return b64(a.rawId) === b64(window.__cred) ? 'same-credential' : 'another-credential'; }
-      catch (e) { return 'refused ' + e.name; } };
-    </script>"#;
-
-    const PAGES: [(&str, &str, &str); 20] = [
+    const PAGES: [(&str, &str, &str); 10] = [
         ("/data.csv", "text/csv", "a,b\n1,2\n"),
-        (
-            "/object247.html",
-            "text/html",
-            "<!doctype html><title>object247</title><object data=\"/frame.html\" type=\"text/html\"></object>",
-        ),
         (
             "/self-close.html",
             "text/html",
@@ -255,22 +168,13 @@ mod e2e {
         ("/drag.html", "text/html", DRAG),
         ("/e2e86.css", "text/css", CSS86),
         ("/forms85.html", "text/html", FORMS85),
-        ("/upload285.html", "text/html", UPLOAD285),
-        ("/canvas284.html", "text/html", CANVAS284),
-        ("/side297.html", "text/html", SIDE297),
         (
             "/close90.html",
             "text/html",
             "<!doctype html><title>close90</title><button id=\"close90\" onclick=\"window.close()\">close</button>",
         ),
         ("/xo-top.html", "text/html", XO_TOP),
-        ("/focus-policy.html", "text/html", FOCUS_POLICY_TOP),
         ("/xo-inner.html", "text/html", XO_INNER),
-        ("/xo-point.html", "text/html", XO_POINT),
-        ("/csp288.html", "text/html", CSP288),
-        ("/audit286.html", "text/html", AUDIT286),
-        ("/fetch299.html", "text/html", FETCH299),
-        ("/passkey.html", "text/html", PASSKEY),
     ];
 
     /// The content type and body served for `path`.
@@ -289,8 +193,7 @@ mod e2e {
 
     /// The status line (and extra headers) answering `request` for `path`:
     /// `/auth` asks for HTTP authentication (Basic, user:pass) until it
-    /// gets it; `/hop78` redirects to `/api?after-hop78` (ISSUE-78);
-    /// `/nostore299` is not to be stored (#299).
+    /// gets it; `/hop78` redirects to `/api?after-hop78` (ISSUE-78).
     fn status_line(path: &str, request: &str) -> &'static str {
         let authorized = request
             .to_ascii_lowercase()
@@ -301,9 +204,6 @@ mod e2e {
         if path.starts_with("/hop78") {
             return "302 Found\r\nLocation: /api?after-hop78";
         }
-        if path.starts_with("/nostore299") {
-            return "200 OK\r\nCache-Control: no-store";
-        }
         "200 OK"
     }
 
@@ -313,10 +213,6 @@ mod e2e {
         let n = socket.read(&mut buf).await.unwrap_or(0);
         let request = String::from_utf8_lossy(&buf[..n]).to_string();
         let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-        // `/slow…` answers after 300 ms: requests stay in flight (#195).
-        if path.starts_with("/slow") {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
         let (kind, body) = page(&path, &ws);
         let status = status_line(&path, &request);
         let reply = format!(
@@ -354,9 +250,6 @@ mod e2e {
         next_id: u64,
         failures: Vec<String>,
         last_tab: String,
-        /// The tab `open_tab` opened before the last one, which that one
-        /// sent to the background (`$BEHIND`).
-        behind_tab: String,
         last_ref: String,
         /// The tab the last action that opened one named (`$OPENED`).
         last_opened: String,
@@ -384,7 +277,6 @@ mod e2e {
                 next_id: 0,
                 failures: Vec::new(),
                 last_tab: String::new(),
-                behind_tab: String::new(),
                 last_opened: String::new(),
                 last_ref: String::new(),
             };
@@ -444,18 +336,6 @@ mod e2e {
             (ok, text)
         }
 
-        /// Calls a tool; returns (ok, every text block of the reply).
-        async fn call_blocks(&mut self, name: &str, arguments: Value) -> (bool, Vec<String>) {
-            let reply = self
-                .request("tools/call", json!({"name": name, "arguments": arguments}))
-                .await;
-            let result = &reply["result"];
-            let ok = reply.get("error").is_none() && result["isError"] != json!(true);
-            let blocks = result["content"].as_array().into_iter().flatten();
-            let texts = blocks.filter_map(|block| block["text"].as_str().map(String::from));
-            (ok, texts.collect())
-        }
-
         /// Records one PASS/FAIL line.
         fn report(&mut self, label: &str, passed: bool, text: &str) {
             println!("{} {label}", if passed { "PASS" } else { "FAIL" });
@@ -470,7 +350,6 @@ mod e2e {
             let args = args
                 .to_string()
                 .replace("$TAB", &self.last_tab)
-                .replace("$BEHIND", &self.behind_tab)
                 .replace("$OPENED", &self.last_opened)
                 .replace("$REF", &self.last_ref);
             let expected = expected
@@ -484,8 +363,7 @@ mod e2e {
             if name == "open_tab"
                 && let Ok(reply) = serde_json::from_str::<Value>(&text)
             {
-                let opened = reply["tab_id"].as_str().unwrap_or_default().to_string();
-                self.behind_tab = std::mem::replace(&mut self.last_tab, opened);
+                self.last_tab = reply["tab_id"].as_str().unwrap_or_default().to_string();
             }
             if let Some(start) = text.find("The action opened tab ") {
                 let rest = &text[start + "The action opened tab ".len()..];
@@ -823,12 +701,11 @@ mod e2e {
     }
 
     /// ISSUE-68: after open_tab and close_tab, the active tab is the one
-    /// the browser shows (its page visible); then the gesture steps on the
-    /// active tab and on one behind it (`chrome`: the browser is Chrome).
-    fn foreground_steps(instance: &str, base: &str, chrome: bool) -> Vec<Step> {
+    /// the browser shows (its page visible).
+    fn foreground_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let visible = json!({"instance_id": i, "expression": "document.visibilityState"});
-        let mut steps = vec![
+        vec![
             (
                 "ISSUE-68 open a tab to close",
                 "open_tab",
@@ -865,114 +742,33 @@ mod e2e {
                 visible,
                 "\"visible\"",
             ),
-        ];
-        steps.extend(gesture_tab_steps(instance, base, chrome));
-        steps
-    }
-
-    /// #228 and #238: with `user_gesture`, the active tab writes the
-    /// clipboard on both browsers; a tab in the background is refused it on
-    /// Chrome and granted it on Firefox (documented), and fullscreen on both.
-    fn gesture_tab_steps(instance: &str, base: &str, chrome: bool) -> Vec<Step> {
-        let i = json!(instance);
-        let url = format!("{base}/");
-        let clip = "await navigator.clipboard.writeText('qa').then(() => 'clip ok', e => 'clip ' + e.name)";
-        let full = "await document.documentElement.requestFullscreen().then(() => 'full ok', e => 'full ' + e.name)";
-        let on = |tab: &str, expression: &str| json!({"instance_id": i, "tab_id": tab, "expression": expression, "user_gesture": true});
-        let open = |label: &str| json!({"instance_id": i, "url": url, "label": label});
-        let behind = if chrome {
-            "clip NotAllowedError"
-        } else {
-            "clip ok"
-        };
-        let mut steps = vec![
-            (
-                "#238 a tab to send behind",
-                "open_tab",
-                open("behind238"),
-                "tab_id",
-            ),
-            (
-                "#228 the active tab writes the clipboard",
-                "evaluate_js",
-                on("$TAB", clip),
-                "clip ok",
-            ),
-            (
-                "#238 a tab in front of it",
-                "open_tab",
-                open("front238"),
-                "tab_id",
-            ),
-            (
-                "#238 the tab behind and the clipboard",
-                "evaluate_js",
-                on("$BEHIND", clip),
-                behind,
-            ),
-            (
-                "#238 the tab behind is refused fullscreen",
-                "evaluate_js",
-                on("$BEHIND", full),
-                "full TypeError",
-            ),
-        ];
-        steps.extend(close_both_steps(instance));
-        steps
-    }
-
-    /// Closes the tab `open_tab` sent behind, then the one in front of it.
-    fn close_both_steps(instance: &str) -> Vec<Step> {
-        let close = |tab: &str| json!({"instance_id": instance, "tab_id": tab});
-        vec![
-            (
-                "#238 close the tab behind",
-                "close_tab",
-                close("$BEHIND"),
-                "closed",
-            ),
-            (
-                "#238 close the tab in front",
-                "close_tab",
-                close("$TAB"),
-                "closed",
-            ),
         ]
     }
 
-    /// ISSUE-88, 1.1.0: values without a JSON form are described, the same
-    /// on both browsers (they were `value: null` without a word, and
-    /// Firefox lost an Error's message); #270: a value deeper than the
-    /// protocol clients' parsers took comes back whole.
+    /// ISSUE-88: values without a JSON form come back as a preview, the
+    /// same on both browsers (they were `value: null`, and Firefox lost an
+    /// Error's message).
     fn preview_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let eval = |expression: &str| json!({"instance_id": i, "expression": expression});
         vec![
             (
-                "ISSUE-88 a Map is described",
+                "ISSUE-88 a Map is previewed",
                 "evaluate_js",
                 eval("new Map([['a', 1]])"),
-                "\"description\": \"Map(1)\"",
+                "\"preview\": true",
             ),
             (
-                "ISSUE-88 a cycle says what JSON.stringify threw",
+                "ISSUE-88 a cycle is marked",
                 "evaluate_js",
                 eval("(() => { const o = {n: 1}; o.self = o; return o; })()"),
-                "Object (JSON.stringify threw: ",
+                "[Circular]",
             ),
             (
-                "ISSUE-88 a getter that throws is named",
+                "ISSUE-88 a getter that throws is marked",
                 "evaluate_js",
                 eval("({get x() { throw new Error('g88'); }, y: 2})"),
-                "g88",
-            ),
-            (
-                "#270 a value nested 150 levels deep comes back whole",
-                "evaluate_js",
-                eval(
-                    "(() => { let a = ['deep270']; for (let i = 1; i < 150; i++) a = [a]; return a; })()",
-                ),
-                "[[[[[[[[\"deep270\"]]]]]]]]",
+                "[Thrown: g88]",
             ),
             (
                 "ISSUE-88 an Error keeps its message",
@@ -999,7 +795,7 @@ mod e2e {
                 "evaluate_js",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "({sum: 1+2})"}),
-                "\"sum\":3",
+                "\"sum\": 3",
             ),
             (
                 "fill_input",
@@ -1653,7 +1449,7 @@ mod e2e {
                 "ISSUE-47 an unknown one fails",
                 "fill_input",
                 fill("M47 a\nM47 z"),
-                "!the value or label of line 2 of the text; nothing was changed",
+                "!the value or label 'M47 z'; nothing was changed",
             ),
             (
                 "ISSUE-47 nothing changed",
@@ -1671,13 +1467,11 @@ mod e2e {
     }
 
     /// ISSUE-55: audit_page finds an image without alt text and faint text,
-    /// naming each element (the same checks on both browsers); #244: a
-    /// text's background is what is painted under it, an ancestor or not;
-    /// #290: in the shadow root it is slotted into too.
+    /// naming each element (the same checks on both browsers).
     fn audit_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let build = "document.body.insertAdjacentHTML('beforeend', '<div id=\"d55\"><img id=\"i55\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><p id=\"p55\" style=\"color:#bbb;background:#fff\">D55 faint</p><div style=\"position:fixed;top:0;left:0;width:300px;height:60px;background:#fff\"><div style=\"position:absolute;inset:0;background:rgba(0,0,0,0.5)\"></div><p id=\"p244\" style=\"position:absolute;margin:0;color:#fff\">D244 on a layer</p></div><div id=\"h290\"><span style=\"color:#181818\">D290 slotted</span></div></div>'); document.getElementById('h290').attachShadow({mode: 'open'}).innerHTML = '<div style=\"background:#000;padding:8px\"><slot></slot></div>'; 1";
+        let build = "document.body.insertAdjacentHTML('beforeend', '<div id=\"d55\"><img id=\"i55\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" width=\"30\" height=\"30\"><p id=\"p55\" style=\"color:#bbb;background:#fff\">D55 faint</p></div>'); 1";
         let audit = json!({"instance_id": i, "categories": ["accessibility"]});
         vec![
             (
@@ -1695,20 +1489,8 @@ mod e2e {
             (
                 "ISSUE-55 the faint text is named",
                 "audit_page",
-                audit.clone(),
-                "contrast 1.92:1, needs 4.5:1 (#bbbbbb on #ffffff",
-            ),
-            (
-                "#244 text over a layer that is its sibling has that layer's colour",
-                "audit_page",
-                audit.clone(),
-                "contrast 3.98:1, needs 4.5:1 (#ffffff on #808080",
-            ),
-            (
-                "#290 text slotted into a shadow root has its wrapper's colour",
-                "audit_page",
                 audit,
-                "(#181818 on #000000",
+                "contrast 1.92:1, needs 4.5:1 (#bbbbbb on #ffffff",
             ),
             (
                 "ISSUE-55 remove them",
@@ -1771,62 +1553,6 @@ mod e2e {
                 "ISSUE-49 remove it",
                 "evaluate_js",
                 run("document.getElementById('d49').remove(); 1"),
-                "",
-            ),
-        ]
-    }
-
-    /// #314: snapshot marks `[required]` a native required field and a
-    /// field whose role takes `aria-required="true"`, its own or inherited
-    /// (a searchbox's), once; not `aria-required="false"`, nor a role
-    /// without it (a button). find_in_snapshot gives the same line.
-    fn required_field_steps(instance: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let build = "const d = document.createElement('div'); d.id = 'd314'; d.innerHTML = '<input aria-label=\"R314 native\" required aria-required=\"true\"><div role=\"combobox\" tabindex=\"0\" aria-label=\"R314 combo\" aria-required=\"true\"></div><input type=\"search\" aria-label=\"R314 search\" aria-required=\"true\"><input aria-label=\"R314 off\" aria-required=\"false\"><button aria-required=\"true\">R314 button</button>'; document.body.append(d); 1";
-        let snap = || json!({"instance_id": i, "selector": "#d314"});
-        vec![
-            ("#314 required fields", "evaluate_js", run(build), ""),
-            (
-                "#314 a native one is required, once",
-                "snapshot",
-                snap(),
-                "textbox \"R314 native\" [required] [ref=",
-            ),
-            (
-                "#314 an aria-required role is",
-                "snapshot",
-                snap(),
-                "combobox \"R314 combo\" [required] [ref=",
-            ),
-            (
-                "#314 an inherited one is",
-                "snapshot",
-                snap(),
-                "searchbox \"R314 search\" [required] [ref=",
-            ),
-            (
-                "#314 aria-required false is not",
-                "snapshot",
-                snap(),
-                "textbox \"R314 off\" [ref=",
-            ),
-            (
-                "#314 a role without it is not",
-                "snapshot",
-                snap(),
-                "button \"R314 button\" [ref=",
-            ),
-            (
-                "#314 the search gives the line",
-                "find_in_snapshot",
-                json!({"instance_id": i, "text": "R314 combo"}),
-                "combobox \"R314 combo\" [required]",
-            ),
-            (
-                "#314 remove them",
-                "evaluate_js",
-                run("document.getElementById('d314').remove(); 1"),
                 "",
             ),
         ]
@@ -1916,77 +1642,6 @@ mod e2e {
                 "ISSUE-40 remove the widgets",
                 "evaluate_js",
                 run("document.getElementById('w40').remove(); 1"),
-                "",
-            ),
-        ]
-    }
-
-    /// #166: one second of a silent WAV made in the page (no binary in the
-    /// repository) as the source of an `<audio>`, a `<video>` and a
-    /// decorative video under `#m166`; answers once their metadata loaded.
-    const MEDIA_166: &str = "const bcm166n = 8000, bcm166b = new ArrayBuffer(44 + bcm166n), bcm166d = new DataView(bcm166b); \
-            [[0, 0x52494646], [8, 0x57415645], [12, 0x666d7420], [36, 0x64617461]].forEach(([at, v]) => bcm166d.setUint32(at, v)); \
-            [[4, 36 + bcm166n], [16, 16], [24, 8000], [28, 8000], [40, bcm166n]].forEach(([at, v]) => bcm166d.setUint32(at, v, true)); \
-            [[20, 1], [22, 1], [32, 1], [34, 8]].forEach(([at, v]) => bcm166d.setUint16(at, v, true)); \
-            for (let k = 44; k < 44 + bcm166n; k++) bcm166d.setUint8(k, 128); \
-            const bcm166url = URL.createObjectURL(new Blob([bcm166b], {type: 'audio/wav'})); \
-            const bcm166m = document.createElement('div'); bcm166m.id = 'm166'; \
-            bcm166m.innerHTML = '<audio controls aria-label=\\'M166 track\\'></audio><video controls width=\\'160\\' height=\\'90\\' aria-label=\\'M166 clip\\'></video><video autoplay muted loop width=\\'160\\' height=\\'90\\'></video>'; \
-            document.body.append(bcm166m); const bcm166media = [...bcm166m.querySelectorAll('audio, video')]; \
-            bcm166media.forEach(e => { e.src = bcm166url; }); \
-            Promise.all(bcm166media.map(e => e.readyState >= 1 ? 1 : new Promise(ok => { e.onloadedmetadata = () => ok(1); })))";
-
-    /// #166: snapshot lists `<audio>` and `<video>` with their playback
-    /// state (paused with the time, then playing), named by their label,
-    /// and leaves a decorative video out. The media is a silent WAV made
-    /// in the page (no binary in the repository).
-    fn media_steps(instance: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let snapshot = json!({"instance_id": i, "selector": "#m166"});
-        vec![
-            (
-                "#166 add audio and video",
-                "evaluate_js",
-                run(MEDIA_166),
-                "",
-            ),
-            (
-                "#166 an audio element shows its state and time",
-                "snapshot",
-                snapshot.clone(),
-                "audio \"M166 track\" [paused] [controls] [time=0.0/1.0]",
-            ),
-            (
-                "#166 a video element shows its state and time",
-                "snapshot",
-                snapshot.clone(),
-                "video \"M166 clip\" [paused] [controls] [time=0.0/1.0]",
-            ),
-            (
-                "#166 play the muted video",
-                "evaluate_js",
-                run(
-                    "const v = document.querySelector('#m166 video'); v.muted = true; v.loop = true; v.play().then(() => 'played')",
-                ),
-                "played",
-            ),
-            (
-                "#166 a playing video says so, without its time",
-                "snapshot",
-                snapshot.clone(),
-                "video \"M166 clip\" [playing] [muted] [controls] [ref=",
-            ),
-            (
-                "#166 a decorative video is left out",
-                "find_in_snapshot",
-                json!({"instance_id": i, "text": "video ["}),
-                "No line of the snapshot",
-            ),
-            (
-                "#166 remove the media",
-                "evaluate_js",
-                run("document.getElementById('m166').remove(); 1"),
                 "",
             ),
         ]
@@ -2338,92 +1993,6 @@ mod e2e {
         ]
     }
 
-    /// A box of controls that change the page when clicked (#312): a menu
-    /// inserted, a text revealed by a style, an alert after a fetch, a
-    /// button that does nothing, one that opens a dialog, and a tip shown
-    /// on hover.
-    const CHANGES_PAGE: &str = "const d = document.createElement('div'); d.id = 'c312'; d.innerHTML = '<button id=\"m312\">C312 menu</button><button id=\"r312\">C312 reveal</button><p id=\"t312\" style=\"display:none\">C312 revealed</p><button id=\"f312\">C312 fetch</button><button id=\"n312\">C312 nothing</button><button id=\"a312\">C312 ask</button><div id=\"h312\" style=\"width:90px;height:20px\">C312 hover</div><p id=\"p312\" hidden>C312 tip</p>'; document.body.append(d); \
-        const on = (id, f) => document.getElementById(id).addEventListener('click', f); \
-        on('m312', () => { const m = document.createElement('ul'); m.setAttribute('role', 'menu'); m.innerHTML = '<li role=\"menuitem\">C312 rename</li>'; d.append(m); }); \
-        on('r312', () => { document.getElementById('t312').style.display = 'block'; }); \
-        on('f312', () => fetch(location.href).then(() => { const p = document.createElement('p'); p.setAttribute('role', 'alert'); p.textContent = 'C312 loaded'; d.append(p); })); \
-        on('a312', () => alert('C312 sure?')); \
-        document.getElementById('h312').addEventListener('mouseover', () => { document.getElementById('p312').hidden = false; }); 1";
-
-    /// An action on an element: the step, the tool, the element, and what
-    /// the reply must hold.
-    type Action = (&'static str, &'static str, &'static str, &'static str);
-
-    /// The actions of [`changes_steps`] on [`CHANGES_PAGE`].
-    const CHANGES_CASES: [Action; 6] = [
-        (
-            "#312 a menu the click inserted",
-            "click_element",
-            "#m312",
-            "- menuitem \"C312 rename\" [ref=",
-        ),
-        (
-            "#312 a text a style revealed",
-            "click_element",
-            "#r312",
-            "- text: C312 revealed",
-        ),
-        (
-            "#312 an alert a fetch brought",
-            "click_element",
-            "#f312",
-            "- text: C312 loaded",
-        ),
-        (
-            "#312 nothing changed is said",
-            "click_element",
-            "#n312",
-            "Outline changes observed during this call: none.",
-        ),
-        (
-            "#312 a hover's changes too",
-            "hover",
-            "#h312",
-            "- text: C312 tip",
-        ),
-        (
-            "#312 a dialog leaves nothing to compare",
-            "click_element",
-            "#a312",
-            "Outline changes observed during this call: not compared, the page does not answer",
-        ),
-    ];
-
-    /// #312: with `report_changes`, a click's reply lists the outline
-    /// lines that changed during the call: a menu its handler inserted, a
-    /// text a style change revealed, an alert a fetch brought; `none` when
-    /// nothing changed; a hover's too; and it says the outlines were not
-    /// compared when the click opened a dialog.
-    fn changes_steps(instance: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let built: Step = ("#312 a changing page", "evaluate_js", run(CHANGES_PAGE), "");
-        let acted = CHANGES_CASES
-            .into_iter()
-            .map(|(name, tool, selector, held)| {
-                let args = json!({"instance_id": i, "selector": selector, "report_changes": true});
-                (name, tool, args, held)
-            });
-        let accept = json!({"instance_id": i, "accept": true});
-        let closed: Step = (
-            "#312 close the dialog",
-            "handle_dialog",
-            accept,
-            "Dialog accepted.",
-        );
-        let gone = run("document.getElementById('c312').remove(); 1");
-        let removed: Step = ("#312 remove them", "evaluate_js", gone, "");
-        std::iter::once(built)
-            .chain(acted)
-            .chain([closed, removed])
-            .collect()
-    }
-
     /// ISSUE-5: one fill_form call fills a text field, checks a box and
     /// fills a field inside the iframe.
     fn form_steps(instance: &str) -> Vec<Step> {
@@ -2446,122 +2015,6 @@ mod e2e {
                 "evaluate_js",
                 json!({"instance_id": i, "expression": effects}),
                 "formedtrueframed-form",
-            ),
-        ]
-        .into_iter()
-        .chain(month_week_steps(&i))
-        .chain(box_steps(&i))
-        .chain(typed_tab_steps(&i))
-        .collect()
-    }
-
-    /// #216: a tab in the text of fill_input is inserted as text on both
-    /// browsers: the field holds it, and the page sees the keydown of the
-    /// keys around it only (Firefox pressed a key named `"\t"`).
-    fn typed_tab_steps(i: &Value) -> Vec<Step> {
-        let add = "(() => { const e = document.createElement('textarea'); e.id = 'ta216'; window.keys216 = []; e.addEventListener('keydown', k => window.keys216.push(k.key)); document.body.append(e); return 'added'; })()";
-        let read = "document.getElementById('ta216').value.replace('\\t', '<tab>') + ':' + window.keys216.join('+')";
-        vec![
-            (
-                "#216 a textarea that records its keys",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": add}),
-                "added",
-            ),
-            (
-                "#216 fill a text with a tab",
-                "fill_input",
-                json!({"instance_id": i, "selector": "#ta216", "text": "a\tb"}),
-                "Successfully filled input '#ta216' with text.",
-            ),
-            (
-                "#216 the tab is text, not a key",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": read}),
-                "a<tab>b:a+b",
-            ),
-        ]
-    }
-
-    /// #215: fill_form reports the state a box has after the click: a
-    /// checked radio asked for `false` (not clicked) and a checkbox whose
-    /// click handler cancels the change fail, instead of being reported
-    /// in the wanted state.
-    fn box_steps(i: &Value) -> Vec<Step> {
-        let add = "document.body.insertAdjacentHTML('beforeend', '<input type=radio id=r215 checked><input type=checkbox id=c215 onclick=\"event.preventDefault()\">'); 'added'";
-        let read = "'states:' + document.getElementById('r215').checked + document.getElementById('c215').checked";
-        let fill = |selector: &str, value: &str| json!({"instance_id": i, "fields": [{"selector": selector, "value": value}]});
-        vec![
-            (
-                "#215 a checked radio and a box that cancels its click",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": add}),
-                "added",
-            ),
-            (
-                "#215 a checked radio is not clicked to uncheck it",
-                "fill_form",
-                fill("#r215", "false"),
-                "!'#r215' is a checked radio",
-            ),
-            (
-                "#215 a box the page keeps unchecked fails",
-                "fill_form",
-                fill("#c215", "true"),
-                "!the page kept it unchecked",
-            ),
-            (
-                "#215 the states the page holds",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": read}),
-                "states:truefalse",
-            ),
-        ]
-    }
-
-    /// #203: month and week inputs take a value in their format with one
-    /// `input` and one `change` and refuse a malformed one, also on
-    /// Firefox, which has no such inputs (they are text fields there).
-    fn month_week_steps(i: &Value) -> Vec<Step> {
-        let add = "for (const t of ['month', 'week']) { const e = document.createElement('input'); e.id = t + '203'; e.type = t; window['ev' + t] = []; for (const k of ['input', 'change']) e.addEventListener(k, () => window['ev' + t].push(k)); document.body.append(e); } 'added'";
-        let read = "['month', 'week'].map(t => document.getElementById(t + '203').value + ':' + window['ev' + t].join('+')).join(' ')";
-        let fill = |selector: &str, text: &str| json!({"instance_id": i, "selector": selector, "text": text});
-        vec![
-            (
-                "#203 month and week inputs",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": add}),
-                "added",
-            ),
-            (
-                "#203 fill a month",
-                "fill_input",
-                fill("#month203", "2026-10"),
-                "Successfully set the value of '#month203'.",
-            ),
-            (
-                "#203 fill a week",
-                "fill_input",
-                fill("#week203", "2026-W43"),
-                "Successfully set the value of '#week203'.",
-            ),
-            (
-                "#203 a malformed month is refused",
-                "fill_input",
-                fill("#month203", "not-a-month"),
-                "!expects YYYY-MM",
-            ),
-            (
-                "#203 a malformed week is refused",
-                "fill_input",
-                fill("#week203", "2026-43"),
-                "!expects YYYY-Www",
-            ),
-            (
-                "#203 values and events",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": read}),
-                "2026-10:input+change 2026-W43:input+change",
             ),
         ]
     }
@@ -2591,450 +2044,6 @@ mod e2e {
                 "!",
             ),
         ]
-    }
-
-    /// #285: upload_file on a `<label>` sets the files of the file input it
-    /// is for (by `for` or by wrapping it, the input hidden), which fires
-    /// one change; the input's own checks apply and name the label, and a
-    /// label of another kind of field keeps the plain error.
-    fn upload_label_steps(instance: &str, base: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let open = (
-            "#285 a page of labelled file inputs",
-            "open_tab",
-            json!({"instance_id": i, "url": format!("{base}/upload285.html")}),
-            "tab_id",
-        );
-        let close = (
-            "#285 close its tab",
-            "close_tab",
-            json!({"instance_id": i, "tab_id": "$TAB"}),
-            "closed_tab_id",
-        );
-        [vec![open], label_upload_steps(instance), vec![close]].concat()
-    }
-
-    /// One call of [`own_tab_steps`] ([`POINT_CALLS`], ...): (step, tool,
-    /// its arguments as JSON, expected).
-    type PointCall = (&'static str, &'static str, &'static str, &'static str);
-
-    /// [`viewport_point_steps`] on its tab.
-    const POINT_CALLS: [PointCall; 8] = [
-        (
-            "#284 click a point with Shift",
-            "click_element",
-            r#"{"x": 40, "y": 30, "modifiers": ["Shift"]}"#,
-            "Clicked (with Shift) at the viewport point (40, 30).",
-        ),
-        (
-            "#284 trusted events at that point",
-            "evaluate_js",
-            r#"{"expression": "__ev.filter(e => !e.startsWith('mousemove')).join(' ')"}"#,
-            "mousedown:40,30:true:shift mouseup:40,30:true:shift click:40,30:true:shift",
-        ),
-        (
-            "#284 hover a point",
-            "hover",
-            r#"{"x": 100, "y": 50}"#,
-            "Moved the mouse to the viewport point (100, 50).",
-        ),
-        (
-            "#284 the mouse is there",
-            "evaluate_js",
-            r#"{"expression": "__ev[__ev.length - 1] + '; ' + (window.__n = __ev.length, 'counted')"}"#,
-            "mousemove:100,50:true; counted",
-        ),
-        (
-            "#284 x without y is refused",
-            "click_element",
-            r#"{"x": 40}"#,
-            "!x and y go together",
-        ),
-        (
-            "#284 a point and a selector are refused",
-            "hover",
-            r##"{"selector": "#c", "x": 1, "y": 1}"##,
-            "!not both",
-        ),
-        (
-            "#284 a point outside the viewport is refused",
-            "click_element",
-            r#"{"x": 40, "y": 100000}"#,
-            "!outside the viewport",
-        ),
-        (
-            "#284 the refused calls sent nothing",
-            "evaluate_js",
-            r#"{"expression": "(__ev.length === window.__n) + '-same'"}"#,
-            "true-same",
-        ),
-    ];
-
-    /// #284: click_element and hover at a viewport point send trusted
-    /// events there, on both browsers; a partial point, a point with a
-    /// selector and one outside the viewport send nothing.
-    fn viewport_point_steps(instance: &str, base: &str) -> Vec<Step> {
-        let tab = (
-            "#284 a canvas page",
-            "/canvas284.html",
-            "#284 close its tab",
-        );
-        own_tab_steps(instance, base, tab, &POINT_CALLS)
-    }
-
-    /// #287: a point over a frame of another origin clicks in the frame.
-    const FRAME_POINT_CALLS: [PointCall; 2] = [
-        (
-            "#287 click a point over a frame of another origin",
-            "click_element",
-            r#"{"x": 20, "y": 15}"#,
-            "Clicked at the viewport point (20, 15).",
-        ),
-        (
-            "#287 the frame's button got it",
-            "find_in_snapshot",
-            r#"{"text": "xo clicked"}"#,
-            "1 matches",
-        ),
-    ];
-
-    /// A moment for the browser to report the script [`CSP288`] blocks:
-    /// Firefox does over its debugger's connection, some ms after the page
-    /// loaded on a busy machine.
-    const BLOCK_REPORTED: PointCall = (
-        "#288 a moment passes",
-        "evaluate_js",
-        r#"{"expression": "new Promise(r => setTimeout(() => r('waited'), 300))"}"#,
-        "waited",
-    );
-
-    /// #288: an issue get_issues listed stays after a console `clear`,
-    /// until get_issues' own; #292: and after the page logs more messages
-    /// than the console keeps.
-    const CONSOLE_CLEAR_CALLS: [PointCall; 8] = [
-        BLOCK_REPORTED,
-        (
-            "#288 the blocked script is an issue",
-            "get_issues",
-            r#"{"code": "ContentSecurityPolicy"}"#,
-            "[ContentSecurityPolicyIssue]",
-        ),
-        (
-            "#292 the page logs 1100 messages",
-            "evaluate_js",
-            r#"{"expression": "for (let i = 0; i < 1100; i++) console.log('m' + i); 1"}"#,
-            "",
-        ),
-        (
-            "#292 the issue stays",
-            "get_issues",
-            r#"{"code": "ContentSecurityPolicy"}"#,
-            "[ContentSecurityPolicyIssue]",
-        ),
-        (
-            "#288 clear the console",
-            "get_console_logs",
-            r#"{"clear": true}"#,
-            "console message(s)",
-        ),
-        (
-            "#288 the issue stays",
-            "get_issues",
-            r#"{"code": "ContentSecurityPolicy"}"#,
-            "[ContentSecurityPolicyIssue]",
-        ),
-        (
-            "#288 get_issues clears it",
-            "get_issues",
-            r#"{"clear": true}"#,
-            "[ContentSecurityPolicyIssue]",
-        ),
-        ("#288 it is gone", "get_issues", "{}", "0 issue(s)"),
-    ];
-
-    /// #299: a click whose fetch the page never reads settles once the
-    /// response arrived (Chrome never says such a response finished).
-    const UNREAD_FETCH_CALLS: [PointCall; 1] = [(
-        "#299 a click fetching a response nobody reads settles",
-        "click_element",
-        r##"{"selector": "#b"}"##,
-        "and settled after",
-    )];
-
-    /// #300: an issues `clear` brings back nothing a console `clear`
-    /// removed: on Firefox the copies of the debugger's feed, which the
-    /// first log call on the tab starts, come after both clears.
-    const BOTH_CLEARS_CALLS: [PointCall; 6] = [
-        BLOCK_REPORTED,
-        (
-            "#300 the blocked script is an issue",
-            "get_issues",
-            r#"{"code": "ContentSecurityPolicy"}"#,
-            "[ContentSecurityPolicyIssue]",
-        ),
-        (
-            "#300 clear the console",
-            "get_console_logs",
-            r#"{"clear": true}"#,
-            "console message(s)",
-        ),
-        (
-            "#300 clear the issues",
-            "get_issues",
-            r#"{"clear": true}"#,
-            "issue(s)",
-        ),
-        (
-            "#300 a moment passes",
-            "evaluate_js",
-            r#"{"expression": "new Promise(r => setTimeout(() => r('waited'), 1500))"}"#,
-            "waited",
-        ),
-        (
-            "#300 the console stays clear",
-            "get_console_logs",
-            "{}",
-            "0 console message(s)",
-        ),
-    ];
-
-    /// #286: elements hidden from assistive technology across a shadow
-    /// boundary are not listed: only the shown image fails, and the named
-    /// button passes.
-    const AUDIT_HIDDEN_CALLS: [PointCall; 3] = [
-        (
-            "#286 one failing check",
-            "audit_page",
-            r#"{"categories": ["accessibility"]}"#,
-            "1 failing check(s) (accessibility 1)",
-        ),
-        (
-            "#286 one image without alt text",
-            "audit_page",
-            r#"{"categories": ["accessibility"]}"#,
-            "\"count\": 1,",
-        ),
-        (
-            "#286 the buttons pass",
-            "audit_page",
-            r#"{"categories": ["accessibility"]}"#,
-            "\"passed\": [\n    \"button-name\",",
-        ),
-    ];
-
-    /// #297: the back and forward mouse buttons reach the page as trusted
-    /// events with button 3 and 4, on both browsers, and click once.
-    const SIDE_BUTTON_CALLS: [PointCall; 5] = [
-        (
-            "#297 click with the back button",
-            "click_element",
-            r##"{"selector": "#s", "button": "back"}"##,
-            "Successfully clicked (back button) on element '#s'",
-        ),
-        (
-            "#297 the page got button 3",
-            "evaluate_js",
-            r#"{"expression": "__ev.join(' ')"}"#,
-            "mousedown:3:true mouseup:3:true auxclick:3:true",
-        ),
-        (
-            "#297 click with the forward button",
-            "click_element",
-            r##"{"selector": "#s", "button": "forward"}"##,
-            "Successfully clicked (forward button) on element '#s'",
-        ),
-        (
-            "#297 the page got button 4",
-            "evaluate_js",
-            r#"{"expression": "__ev.slice(3).join(' ')"}"#,
-            "mousedown:4:true mouseup:4:true auxclick:4:true",
-        ),
-        (
-            "#297 a side button clicks once",
-            "click_element",
-            r##"{"selector": "#s", "button": "back", "click_count": 2}"##,
-            "!click_count must be 1 with the back and forward buttons",
-        ),
-    ];
-
-    /// The tab of one group of [`frame_issue_audit_steps`]: (opening, path,
-    /// closing) labels, and its calls.
-    type OwnTab = (
-        (&'static str, &'static str, &'static str),
-        &'static [PointCall],
-    );
-
-    /// #286, #287, #288, #297, #299, #300, each in a tab of its own.
-    const OWN_TABS: [OwnTab; 6] = [
-        (
-            (
-                "#299 a page fetching on click",
-                "/fetch299.html",
-                "#299 close its tab",
-            ),
-            &UNREAD_FETCH_CALLS,
-        ),
-        (
-            (
-                "#287 a frame at the corner",
-                "/xo-point.html",
-                "#287 close its tab",
-            ),
-            &FRAME_POINT_CALLS,
-        ),
-        (
-            (
-                "#288 a page whose script is blocked",
-                "/csp288.html",
-                "#288 close its tab",
-            ),
-            &CONSOLE_CLEAR_CALLS,
-        ),
-        (
-            (
-                "#300 a page whose script is blocked",
-                "/csp288.html",
-                "#300 close its tab",
-            ),
-            &BOTH_CLEARS_CALLS,
-        ),
-        (
-            (
-                "#286 hidden shadow content",
-                "/audit286.html",
-                "#286 close its tab",
-            ),
-            &AUDIT_HIDDEN_CALLS,
-        ),
-        (
-            (
-                "#297 a target of side buttons",
-                "/side297.html",
-                "#297 close its tab",
-            ),
-            &SIDE_BUTTON_CALLS,
-        ),
-    ];
-
-    /// [`OWN_TABS`], each in a tab of its own.
-    fn frame_issue_audit_steps(instance: &str, base: &str) -> Vec<Step> {
-        OWN_TABS
-            .iter()
-            .flat_map(|&(labels, calls)| own_tab_steps(instance, base, labels, calls))
-            .collect()
-    }
-
-    /// `calls` in a tab of their own opened on `path` (`labels`: of the
-    /// opening, the path, of the closing).
-    fn own_tab_steps(
-        instance: &str,
-        base: &str,
-        (opening, path, closing): (&'static str, &str, &'static str),
-        calls: &[PointCall],
-    ) -> Vec<Step> {
-        let i = json!(instance);
-        let open = (
-            opening,
-            "open_tab",
-            json!({"instance_id": i, "url": format!("{base}{path}")}),
-            "tab_id",
-        );
-        let close = (
-            closing,
-            "close_tab",
-            json!({"instance_id": i, "tab_id": "$TAB"}),
-            "closed_tab_id",
-        );
-        let calls = calls.iter().map(|&(label, tool, args, expected)| {
-            let mut args: Value = serde_json::from_str(args).unwrap();
-            args["instance_id"] = i.clone();
-            args["tab_id"] = json!("$TAB");
-            (label, tool, args, expected)
-        });
-        std::iter::once(open)
-            .chain(calls)
-            .chain(std::iter::once(close))
-            .collect()
-    }
-
-    /// One call of [`LABEL_UPLOADS`]: (step, selector, files, expected) for
-    /// `upload_file`, or (step, expression, 0, expected) for `evaluate_js`.
-    type LabelUpload = (&'static str, &'static str, usize, &'static str);
-
-    /// [`upload_label_steps`] on its tab, reading what the page got.
-    const LABEL_UPLOADS: [LabelUpload; 8] = [
-        (
-            "#285 a label by for sets its hidden input",
-            "#l1",
-            1,
-            "Set 1 file(s) on the file input of the <label> '#l1' (input#u1): Cargo.toml.",
-        ),
-        (
-            "#285 its single-file input refuses two",
-            "#l1",
-            2,
-            "!'#l1' is a <label> whose file input takes one file",
-        ),
-        (
-            "#285 one change, the refused call changed nothing",
-            "window.__u1 + ':' + window.__u1n",
-            0,
-            "1:Cargo.toml",
-        ),
-        (
-            "#285 a wrapping label sets its input",
-            "#l2",
-            1,
-            "<label> '#l2' (input#u2): Cargo.toml.",
-        ),
-        (
-            "#285 the wrapped input got the file",
-            "window.__u2",
-            0,
-            "Cargo.toml",
-        ),
-        (
-            "#285 a disabled input is refused",
-            "#l3",
-            1,
-            "!'#l3' is a <label> whose file input is disabled",
-        ),
-        (
-            "#285 the disabled input stays empty",
-            "document.getElementById('u3').files.length + '-files'",
-            0,
-            "0-files",
-        ),
-        (
-            "#285 a label of a text field keeps the plain error",
-            "#l4",
-            1,
-            "!'#l4' is not an <input type=file>",
-        ),
-    ];
-
-    /// [`LABEL_UPLOADS`] as steps of `instance`.
-    fn label_upload_steps(instance: &str) -> Vec<Step> {
-        let manifest = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
-        let on = |key: &str, value: Value| {
-            let mut args = json!({"instance_id": instance, "tab_id": "$TAB"});
-            args[key] = value;
-            args
-        };
-        let step = |&(label, target, files, expected): &LabelUpload| match files {
-            0 => (
-                label,
-                "evaluate_js",
-                on("expression", json!(target)),
-                expected,
-            ),
-            n => {
-                let mut args = on("selector", json!(target));
-                args["paths"] = json!(vec![manifest.as_str(); n]);
-                (label, "upload_file", args, expected)
-            }
-        };
-        LABEL_UPLOADS.iter().map(step).collect()
     }
 
     /// ISSUE-13: save_pdf writes the first page to a file under the
@@ -3154,7 +2163,7 @@ mod e2e {
     /// ISSUE-81: the widgets of `input_effect_steps`, recording the Enter
     /// keys of the textarea and the wheel over the canvas.
     fn input_widgets_js() -> String {
-        let html = r#"<div id="ie81"><textarea id="ta81"></textarea><canvas id="cv81" width="200" height="60"></canvas><input type="file" id="f81"><button id="p81" onclick="history.pushState({}, '', '/pushed81')">push81</button><button id="t210" onclick="throw new Error('thrown-210')">t210</button></div>"#;
+        let html = r#"<div id="ie81"><textarea id="ta81"></textarea><canvas id="cv81" width="200" height="60"></canvas><input type="file" id="f81"><button id="p81" onclick="history.pushState({}, '', '/pushed81')">push81</button></div>"#;
         format!(
             "document.body.insertAdjacentHTML('afterbegin', {}); window.__url81 = location.href; window.__enter81 = 0; window.__wheel81 = 0; \
              ta81.addEventListener('keydown', e => {{ if (e.key === 'Enter') __enter81++; }}); \
@@ -3206,8 +2215,7 @@ mod e2e {
     }
 
     /// ISSUE-81: a click that opens a file chooser, or changes the URL
-    /// without loading a page, says so; #210: so does one whose handler
-    /// throws; the page's URL is put back.
+    /// without loading a page, says so; the page's URL is put back.
     fn input_note_steps(instance: &str) -> Vec<Step> {
         let i = json!(instance);
         let eval = |expression: &str| json!({"instance_id": i, "expression": expression});
@@ -3226,12 +2234,6 @@ mod e2e {
                 "click_element",
                 on("#p81"),
                 "The URL changed to ",
-            ),
-            (
-                "#210 a click whose handler throws",
-                "click_element",
-                on("#t210"),
-                "The page raised 1 uncaught error(s) while the action ran: Uncaught Error: thrown-210 (see get_console_logs).",
             ),
             (
                 "ISSUE-81 back to the page's URL",
@@ -3319,6 +2321,8 @@ mod e2e {
         ]
     }
 
+    /// ISSUE-9: a phone-sized viewport at 2x, dark mode where the browser
+    /// can emulate it, then a reset.
     /// ISSUE-61: the CPU performance tier the page reads (Chrome), and a
     /// capability error on Firefox, which has no navigator.cpuPerformance.
     fn cpu_tier_steps(i: &Value, chrome: bool) -> Vec<Step> {
@@ -3346,14 +2350,17 @@ mod e2e {
         ]
     }
 
-    /// ISSUE-9: a phone-sized viewport at 2x, dark mode, throttling where
-    /// the browser has it, then a reset.
     fn emulate_steps(instance: &str, chrome: bool) -> Vec<Step> {
         let i = json!(instance);
+        let dark = if chrome {
+            "\"color_scheme\": \"dark\""
+        } else {
+            "!color_scheme not available on Firefox"
+        };
         let throttle = if chrome {
             "\"cpu_throttling\": 4.0"
         } else {
-            "!cpu_throttling not available on Firefox: it cannot slow a tab's CPU. Nothing was changed."
+            "!cpu_throttling, network_throttling not available on Firefox"
         };
         vec![
             (
@@ -3366,7 +2373,7 @@ mod e2e {
                 "ISSUE-9 emulate dark mode",
                 "emulate",
                 json!({"instance_id": i, "color_scheme": "dark"}),
-                "\"color_scheme\": \"dark\"",
+                dark,
             ),
             (
                 "ISSUE-52 throttle CPU and network",
@@ -3377,7 +2384,6 @@ mod e2e {
         ]
         .into_iter()
         .chain(cpu_tier_steps(&i, chrome))
-        .chain(media_and_network_steps(&i))
         .chain(emulate_identity_steps(&i))
         .chain([(
             "ISSUE-9 reset",
@@ -3388,25 +2394,6 @@ mod e2e {
         .chain(after_reset_steps(&i))
         .chain(mobile_layout_steps(&i, chrome))
         .collect()
-    }
-
-    /// #366: reduced motion, print and the network throttling, on both
-    /// browsers.
-    fn media_and_network_steps(i: &Value) -> Vec<Step> {
-        vec![
-            (
-                "#366 reduced motion, print and network throttling",
-                "emulate",
-                json!({"instance_id": i, "reduced_motion": true, "media": "print", "network_throttling": "fast-3g"}),
-                "\"network_throttling\": \"fast-3g\"",
-            ),
-            (
-                "#366 the page reads the media and waits the latency",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": "const t = performance.now(); await (await fetch(location.href)).text(); [matchMedia('print').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, performance.now() - t >= 562].join()"}),
-                "true,true,true",
-            ),
-        ]
     }
 
     /// ISSUE-43: emulate adds to earlier calls, sets the user agent,
@@ -3455,7 +2442,7 @@ mod e2e {
                 "ISSUE-43 top-level await",
                 "evaluate_js",
                 json!({"instance_id": i, "expression": "const r = await fetch('/api'); r.json()"}),
-                "\"ok\":true",
+                "\"ok\": true",
             ),
             (
                 "ISSUE-43 a symbol is described",
@@ -3499,137 +2486,6 @@ mod e2e {
                 "get_console_logs",
                 json!({"instance_id": i}),
                 "[log] worker75-log",
-            ),
-        ]
-    }
-
-    /// The worker steps, the service worker's (Chrome: its restart too),
-    /// then the error cause steps.
-    fn worker_and_cause_steps(instance: &str, chrome: bool) -> Vec<Step> {
-        let mut service = service_worker_steps(instance, chrome);
-        if chrome {
-            let unregister = service.pop();
-            service.extend(service_worker_restart_steps(instance));
-            service.extend(unregister);
-        }
-        [
-            worker_steps(instance),
-            service,
-            error_cause_steps(instance, chrome),
-        ]
-        .concat()
-    }
-
-    /// #211 (Chrome), #213 (Firefox): the tab's service worker's console
-    /// messages, from its install too, reach the tab's log, marked as its;
-    /// on Chrome its own requests reach the network log (Firefox reports
-    /// them to no protocol the server reads); it is unregistered after. Run
-    /// after the #238 steps opened and closed two tabs of the tab's site:
-    /// on Firefox their debuggers' unwatch ended the tab's watch of its
-    /// service workers, and this console was lost.
-    fn service_worker_steps(instance: &str, chrome: bool) -> Vec<Step> {
-        let i = json!(instance);
-        let register = "await navigator.serviceWorker.register('/sw211.js').then(r => new Promise(done => { \
-            const w = r.installing || r.waiting || r.active; if (w.state === 'activated') return done('sw active'); \
-            w.onstatechange = () => w.state === 'activated' && done('sw active'); }))";
-        let unregister = "await navigator.serviceWorker.getRegistrations().then(all => Promise.all(all.map(r => r.unregister()))).then(() => 'unregistered')";
-        let request = (
-            "#211 its request is listed as its",
-            "get_network_logs",
-            json!({"instance_id": i, "url_filter": "from=sw211"}),
-            "=> 200 OK [Fetch] [service worker]",
-        );
-        [
-            (
-                "#211 register a service worker",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": register}),
-                "sw active",
-            ),
-            (
-                "#211 its install error is logged as its",
-                "get_console_logs",
-                json!({"instance_id": i}),
-                "sw211-install-error @ ",
-            ),
-            (
-                "#211 marked (service worker)",
-                "get_console_logs",
-                json!({"instance_id": i}),
-                "sw211.js:1 (service worker)",
-            ),
-        ]
-        .into_iter()
-        .chain(chrome.then_some(request))
-        .chain([(
-            "#211 unregister it",
-            "evaluate_js",
-            json!({"instance_id": i, "expression": unregister}),
-            "unregistered",
-        )])
-        .collect()
-    }
-
-    /// #214 (Chrome): a service worker stopped and started again (Chrome
-    /// keeps its sessions and has it wait for the debugger) runs: it
-    /// answers the page and its new messages are listed.
-    fn service_worker_restart_steps(instance: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let raw = |method: &str| json!({"instance_id": i, "method": method, "params": "{}"});
-        let ping = "await new Promise(done => { navigator.serviceWorker.onmessage = e => done('sw214 ' + e.data); \
-            navigator.serviceWorker.getRegistration().then(r => r.active.postMessage('ping')); \
-            setTimeout(() => done('sw214 no answer'), 5000); })";
-        vec![
-            (
-                "#214 watch the service workers",
-                "send_cdp_command",
-                raw("ServiceWorker.enable"),
-                "",
-            ),
-            (
-                "#214 stop them",
-                "send_cdp_command",
-                raw("ServiceWorker.stopAllWorkers"),
-                "",
-            ),
-            (
-                "#214 the worker starts again and answers",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": ping}),
-                "sw214 pong",
-            ),
-            (
-                "#214 its message after the restart is listed",
-                "get_console_logs",
-                json!({"instance_id": i}),
-                "sw214-woke @ ",
-            ),
-        ]
-    }
-
-    /// #192: an uncaught error's `cause` chain shows in get_console_logs on
-    /// Chrome; Firefox reports the error without it (documented).
-    fn error_cause_steps(instance: &str, chrome: bool) -> Vec<Step> {
-        let i = json!(instance);
-        let throw = "setTimeout(() => { throw new Error('outer192', {cause: new TypeError('inner192')}) }); 1";
-        let expected = if chrome {
-            "Caused by: TypeError: inner192"
-        } else {
-            "Uncaught Error: outer192"
-        };
-        vec![
-            (
-                "#192 throw an error with a cause",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": throw}),
-                "",
-            ),
-            ("#192 wait for the error", "sleep", json!({}), ""),
-            (
-                "#192 the error and its cause",
-                "get_console_logs",
-                json!({"instance_id": i}),
-                expected,
             ),
         ]
     }
@@ -3713,155 +2569,7 @@ mod e2e {
         let at = steps.len() - 1;
         steps.splice(at..at, offline_route_steps(&i, chrome));
         steps.extend(offline_steps(&i));
-        steps.extend(route_answer_steps(&i));
-        steps.extend(burst_route_steps(&i));
-        steps.extend(abort_route_steps(&i, chrome));
         steps
-    }
-
-    /// #212: a route that aborts fails its requests with a network error:
-    /// `fetch()` rejects and the network log says how, Chrome with the
-    /// reason asked; Firefox refuses a reason it cannot give.
-    fn abort_route_steps(i: &Value, chrome: bool) -> Vec<Step> {
-        let read = "fetch('/api/abort212?' + Date.now()).then(r => 'status ' + r.status, e => 'rejected ' + e.name)";
-        let (reason, added, logged, other) = match chrome {
-            true => (
-                "connection_refused",
-                "fail with net::ERR_CONNECTION_REFUSED",
-                "=> failed: net::ERR_CONNECTION_REFUSED",
-                "fail with net::ERR_BLOCKED_BY_CLIENT",
-            ),
-            false => (
-                "failed",
-                "fail with a network error (NS_ERROR_ABORT)",
-                "=> failed: NS_ERROR_ABORT",
-                "!cannot choose why a request fails",
-            ),
-        };
-        let route = |pattern: &str, reason: &str| json!({"instance_id": i, "url_pattern": pattern, "abort": true, "error_reason": reason});
-        let on = json!({"instance_id": i});
-        vec![
-            (
-                "#212 a route that aborts",
-                "mock_route",
-                route("*/api/abort212*", reason),
-                added,
-            ),
-            (
-                "#212 fetch() rejects",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": read}),
-                "rejected TypeError",
-            ),
-            (
-                "#212 the log says how it failed",
-                "get_network_logs",
-                json!({"instance_id": i, "url_filter": "abort212"}),
-                logged,
-            ),
-            (
-                "#212 list_routes names the error",
-                "list_routes",
-                on.clone(),
-                "\"error\": ",
-            ),
-            (
-                "#212 a reason Firefox cannot give",
-                "mock_route",
-                route("*/x212*", "blocked_by_client"),
-                other,
-            ),
-            ("#212 remove the routes", "remove_route", on, "0 left"),
-        ]
-    }
-
-    /// #194: a mocked status without a registered reason phrase (299)
-    /// reaches the page on both browsers (Chrome left the request paused).
-    /// #195: removing a route with 50 requests in flight leaves none
-    /// pending (Firefox kept those its intercept had blocked).
-    fn route_answer_steps(i: &Value) -> Vec<Step> {
-        let read = "fetch('/api/status194?' + Date.now()).then(r => 'status ' + r.status, e => 'failed: ' + e)";
-        let start = "window.__settled195 = null; Promise.allSettled([...Array(50)].map((_, n) => fetch('/slow195?' + n + '-' + Date.now()))).then(all => { window.__settled195 = all.filter(r => r.status === 'fulfilled').length }); 'started'";
-        let settled = "await new Promise(done => { const until = Date.now() + 8000; const check = () => window.__settled195 !== null || Date.now() > until ? done('settled ' + window.__settled195) : setTimeout(check, 100); check(); })";
-        vec![
-            (
-                "#195 a route that matches nothing",
-                "mock_route",
-                json!({"instance_id": i, "url_pattern": "*/never-requested195*", "body": "m"}),
-                "Route route-",
-            ),
-            (
-                "#195 50 slow requests in flight",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": start}),
-                "started",
-            ),
-            (
-                "#195 remove_route at once",
-                "remove_route",
-                json!({"instance_id": i}),
-                "0 left",
-            ),
-            (
-                "#195 every request settles",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": settled}),
-                "settled 50",
-            ),
-            (
-                "#194 a mocked 299",
-                "mock_route",
-                json!({"instance_id": i, "url_pattern": "*/api/status194*", "status": 299, "body": "odd"}),
-                "get 299",
-            ),
-            (
-                "#194 the page gets the 299",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": read}),
-                "status 299",
-            ),
-            (
-                "#194 remove the route",
-                "remove_route",
-                json!({"instance_id": i}),
-                "0 left",
-            ),
-        ]
-    }
-
-    /// A burst of 3000 requests to a route is answered whole: the answering
-    /// task fell behind its events past 1000 to 3000 requests and left the
-    /// rest held for ever, and on Chrome, sharing the browser connection's
-    /// events, later in a long session (this one) at 2000.
-    fn burst_route_steps(i: &Value) -> Vec<Step> {
-        let burst = "window.__burst = 0; for (let n = 0; n < 3000; n++) fetch('/api/burst?' + n).then(r => r.text()).then(() => {}, () => {}).then(() => window.__burst++); 'started'";
-        let burst_settled = "await new Promise(done => { const until = Date.now() + 8000; const check = () => window.__burst === 3000 || Date.now() > until ? done('settled ' + window.__burst) : setTimeout(check, 100); check(); })";
-        vec![
-            (
-                "burst a route",
-                "mock_route",
-                json!({"instance_id": i, "url_pattern": "*/api/burst*", "body": "b"}),
-                "Route route-",
-            ),
-            (
-                "burst 3000 requests at once",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": burst}),
-                "started",
-            ),
-            (
-                "burst every request is answered",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": burst_settled}),
-                "settled 3000",
-            ),
-            (
-                "burst remove the route",
-                "remove_route",
-                json!({"instance_id": i}),
-                "0 left",
-            ),
-        ]
     }
 
     /// ISSUE-108: Chrome answers a mocked route while offline; Firefox
@@ -4051,27 +2759,6 @@ mod e2e {
         ]
     }
 
-    /// #247: a page with an `<object>` document still has its status in
-    /// navigate's reply (on Firefox the object's request, which carries the
-    /// page's navigation and is never reported answered, took its place).
-    fn object_page_steps(instance: &str, base: &str) -> Vec<Step> {
-        let to = |path: &str| json!({"instance_id": instance, "url": format!("{base}{path}")});
-        vec![
-            (
-                "#247 a page with an <object> keeps its status",
-                "navigate",
-                to("/object247.html"),
-                "\"status\": 200",
-            ),
-            (
-                "#247 back to the test page",
-                "navigate",
-                to("/"),
-                "Navigated to",
-            ),
-        ]
-    }
-
     /// ISSUE-27: snapshot reads a frame of another origin with frame refs,
     /// and the input tools act in it through them.
     fn cross_origin_steps(instance: &str, base: &str) -> Vec<Step> {
@@ -4220,161 +2907,6 @@ mod e2e {
         ]
     }
 
-    /// Steps on pages other than the test page, form issues, then the
-    /// errors agents' mistakes get, back on the test page.
-    fn other_page_and_error_steps(instance: &str, base: &str, chrome: bool) -> Vec<Step> {
-        [
-            other_page_steps(instance, base),
-            form_issue_steps(instance, base, chrome),
-            upload_label_steps(instance, base),
-            viewport_point_steps(instance, base),
-            frame_issue_audit_steps(instance, base),
-            agent_error_steps(instance, base),
-        ]
-        .concat()
-    }
-
-    /// Mistakes agents made in real sessions, each answered with what went
-    /// wrong and what to do instead, on both browsers (back on the test
-    /// page first: the steps before may have left it).
-    fn agent_error_steps(instance: &str, base: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let click = |selector: &str| json!({"instance_id": i, "selector": selector});
-        let mut steps = vec![
-            (
-                "AUD-IN-28 back to the test page",
-                "navigate",
-                json!({"instance_id": i, "url": format!("{base}/")}),
-                "Navigated to",
-            ),
-            (
-                "AUD-IN-28 a Playwright selector says what it is",
-                "click_element",
-                click("button:has-text(\"Go\")"),
-                "!':has-text' is Playwright syntax, not CSS",
-            ),
-            (
-                "AUD-IN-28 an XPath says what it is",
-                "click_element",
-                click("//button"),
-                "!XPath is not CSS",
-            ),
-        ];
-        steps.extend(unreachable_steps(instance));
-        steps.extend(first_match_steps(instance));
-        steps.extend(evaluation_error_steps(instance, base));
-        steps
-    }
-
-    /// AUD-EV-25, AUD-EV-26: code declaring a `const` runs twice, a
-    /// top-level `return` runs, and code that reloads the page while it
-    /// awaits says so (then back on the test page).
-    fn evaluation_error_steps(instance: &str, base: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let run = |expression: &str| json!({"instance_id": i, "expression": expression});
-        let reload = "location.reload(); await new Promise(r => setTimeout(r, 2000)); 1";
-        vec![
-            (
-                "AUD-EV-25 code declaring a const runs",
-                "evaluate_js",
-                run("const m25 = 1; m25 + 1"),
-                "\"value\": 2",
-            ),
-            (
-                "AUD-EV-25 the same code runs again",
-                "evaluate_js",
-                run("const m25 = 1; m25 + 1"),
-                "\"value\": 2",
-            ),
-            (
-                "AUD-EV-25 a top-level return",
-                "evaluate_js",
-                run("{ const a = 5; return a * 2 }"),
-                "\"value\": 10",
-            ),
-            (
-                "AUD-EV-26 code that reloads the page while it awaits says so",
-                "evaluate_js",
-                run(reload),
-                "!the page navigated (or its tab closed) while the code ran",
-            ),
-            (
-                "AUD-EV-26 back to the test page",
-                "navigate",
-                json!({"instance_id": i, "url": format!("{base}/")}),
-                "Navigated to",
-            ),
-        ]
-    }
-
-    /// AUD-IN-31, AUD-IN-32: a wait_for timeout on a selector whose first
-    /// match is hidden says only the first counts; 'state' with a text
-    /// points to text_gone.
-    fn first_match_steps(instance: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let fixtures = r#"document.body.insertAdjacentHTML('beforeend', '<ul id="list31"><li style="display:none">ad</li><li>p1</li><li>p2</li></ul>'); 1"#;
-        vec![
-            (
-                "AUD-IN-31 fixtures",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": fixtures}),
-                "\"value\": 1",
-            ),
-            (
-                "AUD-IN-31 a timeout on several matches says only the first counts",
-                "wait_for",
-                json!({"instance_id": i, "selector": "#list31 li", "timeout_ms": 300}),
-                "!The selector matches 3 elements and only the first counts",
-            ),
-            (
-                "AUD-IN-32 'state' with a text points to text_gone",
-                "wait_for",
-                json!({"instance_id": i, "text": "p1", "state": "hidden"}),
-                "!give it as 'text_gone'",
-            ),
-        ]
-    }
-
-    /// AUD-IN-29, AUD-IN-30: a click whose point reaches an ancestor says
-    /// why, and an off-screen radio button names its visible label.
-    fn unreachable_steps(instance: &str) -> Vec<Step> {
-        let i = json!(instance);
-        let click = |selector: &str| json!({"instance_id": i, "selector": selector});
-        let fixtures = r#"document.body.insertAdjacentHTML('beforeend', '<style>#ov29{position:relative;display:block}#ov29::after{content:"";position:absolute;inset:0}</style><main id="pe29"><button id="b29" style="pointer-events:none">pe</button></main><main id="pa29" style="pointer-events:none"><button id="d29">inner</button></main><main id="ov29"><button id="c29">under</button></main><input type="radio" id="r30" style="position:absolute;left:-9999px"><label for="r30">r30 label</label>'); 1"#;
-        vec![
-            (
-                "AUD-IN-29 fixtures",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": fixtures}),
-                "\"value\": 1",
-            ),
-            (
-                "AUD-IN-29 an element without pointer events says so",
-                "click_element",
-                click("#b29"),
-                "!it takes no pointer events (pointer-events: none), so its ancestor 'main#pe29' would",
-            ),
-            (
-                "AUD-IN-29 the ancestor without pointer events is named",
-                "click_element",
-                click("#d29"),
-                "!its ancestor 'main#pa29' takes no pointer events",
-            ),
-            (
-                "AUD-IN-29 a layer the ancestor draws over it",
-                "click_element",
-                click("#c29"),
-                "!'main#ov29' draws something over it",
-            ),
-            (
-                "AUD-IN-30 an off-screen radio button names its visible label",
-                "click_element",
-                click("#r30"),
-                r#"!Its label 'label[for="r30"]' ("r30 label") is visible"#,
-            ),
-        ]
-    }
-
     /// The steps on widgets that need more than a plain click or typing:
     /// ARIA values, late or disabled elements, valued inputs, custom
     /// editors, iframes, appended text.
@@ -4382,10 +2914,8 @@ mod e2e {
         [
             aria_value_steps(instance),
             widget_state_steps(instance),
-            media_steps(instance),
             select_option_steps(instance),
             invalid_field_steps(instance),
-            required_field_steps(instance),
             drag_ref_steps(instance),
             audit_steps(instance),
             multiple_select_steps(instance),
@@ -4471,7 +3001,6 @@ mod e2e {
             download_steps(instance, base),
             auth_steps(instance, base),
             drag_steps(instance, base),
-            object_page_steps(instance, base),
             cross_origin_steps(instance, base),
             frame_observation_steps(instance),
             frame_debugger_steps(instance, base),
@@ -4919,24 +3448,6 @@ mod e2e {
                 "42",
             ),
             (
-                "#245 code with a top-level await runs while paused",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": "if (false) await 0; 40 + 2"}),
-                "42",
-            ),
-            (
-                "a frame's value is read as evaluate_js reads one (a Date, more than ten items)",
-                "evaluate_on_call_frame",
-                json!({"instance_id": i, "expression": "({d: new Date(0), l: Array.from({length: 12}, (_, k) => 'i' + k)})"}),
-                "\"i11\"",
-            ),
-            (
-                "an error while paused is what the browser reported",
-                "evaluate_js",
-                json!({"instance_id": i, "expression": "0;\nnull.e2e"}),
-                "!e2e",
-            ),
-            (
                 "ISSUE-64 snapshot while paused answers at once",
                 "snapshot",
                 json!({"instance_id": i}),
@@ -5067,7 +3578,7 @@ mod e2e {
         let expected = if browser == "chrome" {
             "\"render_blocking\": ["
         } else {
-            "render_blocking is null: Firefox does not say"
+            "render_blocking is null: this browser does not say"
         };
         vec![
             (
@@ -5430,21 +3941,20 @@ mod e2e {
         // Every opt-in tool group: the suite drives them all.
         let secrets = secrets_file(browser);
         let mut mcp = Mcp::start(&["--tool-groups", "all", "--secrets", &secrets]).await;
-        mcp.list_tools(60).await;
+        mcp.list_tools(59).await;
         if browser == "chrome" {
             mcp.own_default_chrome().await;
         }
         let all = [
             page_steps(browser, &base),
             tab_steps("e2e", &base),
-            foreground_steps("e2e", &base, browser == "chrome"),
+            foreground_steps("e2e"),
             runtime_steps("e2e"),
             dialog_and_wait_steps("e2e"),
             pierce_steps("e2e"),
             snapshot_steps("e2e"),
             table_steps("e2e"),
             settle_steps("e2e"),
-            changes_steps("e2e"),
             rich_editor_steps("e2e"),
             label_steps("e2e"),
             clickable_steps("e2e"),
@@ -5464,10 +3974,11 @@ mod e2e {
             observation_steps("e2e"),
             memory_steps("e2e"),
             network_steps("e2e", browser == "chrome"),
-            worker_and_cause_steps("e2e", browser == "chrome"),
+            worker_steps("e2e"),
             request_detail_steps("e2e"),
             websocket_steps("e2e", &base),
-            other_page_and_error_steps("e2e", &base, browser == "chrome"),
+            other_page_steps("e2e", &base),
+            form_issue_steps("e2e", &base, browser == "chrome"),
             debugger_steps("e2e", &base, browser == "chrome"),
             own_instance_steps(browser, &base),
             closing_steps(browser),
@@ -5514,133 +4025,15 @@ mod e2e {
         assert!(failures.is_empty(), "{browser}: failed steps {failures:?}");
     }
 
-    /// The server arguments of the #260 checks: a 3 s `--idle-timeout`,
-    /// headless (unless `BCM_E2E_ARGS` already says so), and `extra`.
-    fn idle_args(extra: &str) -> Vec<String> {
-        let mut args = format!("--idle-timeout 3s {extra}");
-        if !std::env::var("BCM_E2E_ARGS").is_ok_and(|a| a.contains("--headless")) {
-            args.push_str(" --headless");
+    /// What `stop_browser` answers in the attach suite of `variable`: Chrome
+    /// only disconnects from a browser it did not launch and says so;
+    /// Firefox ends its automation session.
+    fn stop_reply(variable: &str) -> &'static str {
+        if variable.contains("CHROME") {
+            "keeps running"
+        } else {
+            "stopped successfully"
         }
-        args.split_whitespace().map(String::from).collect()
-    }
-
-    /// Longer than the 3 s of [`idle_args`], with the stop's time.
-    const IDLE_WAIT: Duration = Duration::from_secs(5);
-
-    /// The tab ids a `list_tabs` reply lists.
-    fn tab_ids(reply: &str) -> Vec<String> {
-        let reply: Value = serde_json::from_str(reply).unwrap_or_default();
-        let tabs = reply["tabs"].as_array().cloned().unwrap_or_default();
-        tabs.iter()
-            .filter_map(|t| t["tab_id"].as_str().map(String::from))
-            .collect()
-    }
-
-    /// The `profile_dir` of instance `id` in an `open_instance` or
-    /// `list_instances` reply.
-    fn profile_in(reply: &str, id: &str) -> Option<String> {
-        let rows = reply.split("\n\n").next().unwrap_or_default();
-        let rows: Value = serde_json::from_str(rows).unwrap_or_default();
-        let row = match rows.as_array() {
-            Some(rows) => rows.iter().find(|r| r["id"] == id).cloned()?,
-            None => rows,
-        };
-        row["profile_dir"].as_str().map(String::from)
-    }
-
-    /// #260: with `--idle-timeout`, the browsers the server launched
-    /// headless (the default instance and a secondary one) are closed once
-    /// no tool call came for the timeout: the next call launches a new
-    /// browser, with new tab ids, and the first call to reach each instance
-    /// carries the note in a block of its own, once; an old tab id is
-    /// refused; `list_instances` shows the new profile.
-    async fn idle_relaunch(browser: &str) {
-        let args = idle_args(&format!("--browser {browser}"));
-        let mut mcp = Mcp::start(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
-        let (before, _) = mcp.tabs().await;
-        let open = json!({"browser": browser, "label": "idle", "headless": true});
-        let (ok, opened) = mcp.call("open_instance", open).await;
-        mcp.report("#260 open a headless instance", ok, &opened);
-        let (_, first) = mcp.call("list_instances", json!({})).await;
-        tokio::time::sleep(IDLE_WAIT).await;
-        let (ok, blocks) = mcp.call_blocks("list_tabs", json!({})).await;
-        let ids = tab_ids(blocks.first().map_or("", String::as_str));
-        let fresh = !ids.is_empty() && ids.iter().all(|id| !before.contains(id));
-        let text = blocks.join(" | ");
-        mcp.report("#260 list_tabs relaunches, new tab ids", ok && fresh, &text);
-        let note = "The browser of instance 'default' was closed after 3 seconds";
-        let noted = blocks.len() == 2 && blocks[1].contains(note);
-        mcp.report("#260 its reply carries the note", noted, &text);
-        let old = json!({"tab_id": before.first(), "expression": "1"});
-        let (ok, blocks) = mcp.call_blocks("evaluate_js", old).await;
-        let once = !ok && blocks.len() == 1;
-        mcp.report(
-            "#260 an old tab id is refused, noted once",
-            once,
-            &blocks.join(" | "),
-        );
-        relaunched_profiles(&mut mcp, &opened, &first).await;
-        let close = json!({"instance_id": "idle"});
-        mcp.step(
-            ("#260 close it", "close_instance"),
-            close,
-            "\"stopped\":true",
-        )
-        .await;
-        let failures = mcp.finish().await;
-        assert!(failures.is_empty(), "{browser}: failed steps {failures:?}");
-    }
-
-    /// #260, #265: after the relaunch the first call to the instance
-    /// "idle" carries its note, and `list_instances` shows the new profile
-    /// of that instance (`opened` gave its first) and of the default one
-    /// (`first` listed its first).
-    async fn relaunched_profiles(mcp: &mut Mcp, opened: &str, first: &str) {
-        let (ok, blocks) = mcp
-            .call_blocks("list_tabs", json!({"instance_id": "idle"}))
-            .await;
-        let noted = ok
-            && blocks
-                .get(1)
-                .is_some_and(|n| n.contains("instance 'idle' was closed"));
-        mcp.report("#260 the other instance's note", noted, &blocks.join(" | "));
-        let (_, listed) = mcp.call("list_instances", json!({})).await;
-        let profile = profile_in(&listed, "idle");
-        let moved = profile.is_some() && profile != profile_in(opened, "idle");
-        mcp.report("#260 list_instances shows its new profile", moved, &listed);
-        let (before, after) = (profile_in(first, "default"), profile_in(&listed, "default"));
-        let moved = before.is_some() && after.is_some() && before != after;
-        mcp.report("#265 and the default instance's", moved, &listed);
-    }
-
-    /// #260: a browser the server attached to is never closed for being
-    /// idle: its page keeps its state and no note comes.
-    /// A tab of its own is marked: the suite leaves a page that closes
-    /// itself, which an attaching server may list first.
-    async fn idle_attached(args: &str) {
-        let args = idle_args(args);
-        let mut mcp = Mcp::start(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
-        let (_, opened) = mcp.call("open_tab", json!({"url": "about:blank"})).await;
-        let opened: Value = opened
-            .find('{')
-            .and_then(|at| serde_json::from_str(&opened[at..]).ok())
-            .unwrap_or_default();
-        let tab = opened["tab_id"].as_str().unwrap_or_default().to_string();
-        let mark = json!({"tab_id": tab, "expression": "window.__idle260 = 260; 1"});
-        mcp.step(("#260 mark the attached page", "evaluate_js"), mark, "1")
-            .await;
-        tokio::time::sleep(IDLE_WAIT).await;
-        let read = json!({"tab_id": tab, "expression": "window.__idle260"});
-        let (ok, blocks) = mcp.call_blocks("evaluate_js", read).await;
-        let kept = ok && blocks.len() == 1 && blocks[0].contains("260");
-        mcp.report(
-            "#260 an attached browser is kept",
-            kept,
-            &blocks.join(" | "),
-        );
-        let _ = mcp.call("close_tab", json!({"tab_id": tab})).await;
-        let failures = mcp.finish().await;
-        assert!(failures.is_empty(), "{args:?}: failed steps {failures:?}");
     }
 
     /// The attach suite's steps on the default instance (`chrome`: the
@@ -5654,7 +4047,6 @@ mod e2e {
             snapshot_steps("default"),
             table_steps("default"),
             settle_steps("default"),
-            changes_steps("default"),
             rich_editor_steps("default"),
             label_steps("default"),
             clickable_steps("default"),
@@ -5675,8 +4067,6 @@ mod e2e {
             request_detail_steps("default"),
             other_page_steps("default", base),
             form_issue_steps("default", base, chrome),
-            upload_label_steps("default", base),
-            viewport_point_steps("default", base),
             debugger_steps("default", base, chrome),
         ]
         .concat()
@@ -5696,7 +4086,7 @@ mod e2e {
         mcp.attached_steps(attach_steps(&base, variable.contains("CHROME")))
             .await;
         let stop = json!({"instance_id": "default"});
-        mcp.step(("stop_browser", "stop_browser"), stop, "keeps running")
+        mcp.step(("stop_browser", "stop_browser"), stop, stop_reply(variable))
             .await;
         let mut failures = mcp.finish().await;
 
@@ -5707,7 +4097,6 @@ mod e2e {
             .await;
         failures.extend(again.finish().await);
         assert!(failures.is_empty(), "{variable}: failed steps {failures:?}");
-        idle_attached(&std::env::var(variable).unwrap_or_default()).await;
     }
 
     #[tokio::test]
@@ -5722,184 +4111,6 @@ mod e2e {
     async fn e2e_firefox() {
         smoke("firefox").await;
         sigterm_then_relaunch("firefox").await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires real Chrome and Firefox installations"]
-    async fn e2e_idle_timeout() {
-        idle_relaunch("chrome").await;
-        idle_relaunch("firefox").await;
-    }
-
-    /// #165: on Chrome 158+, `fill_input` and `press_key` act in a frame
-    /// of another origin whose embedder denies it
-    /// `focus-without-user-activation`: its `<iframe>` is handed the focus
-    /// from the page. An older Chrome does not know the policy: the steps
-    /// pass there without the delegation.
-    #[tokio::test]
-    #[ignore = "requires a real Chrome installation (158 or later to meet the policy)"]
-    async fn e2e_chrome_focus_policy() {
-        let base = serve().await;
-        let mut mcp = Mcp::start(&[]).await;
-        let i = json!("default");
-        mcp.steps(vec![
-            (
-                "#165 open a frame denied focus without activation",
-                "navigate",
-                json!({"instance_id": i, "url": format!("{base}/focus-policy.html")}),
-                "Navigated to",
-            ),
-            (
-                "#165 the frame is read",
-                "snapshot",
-                json!({"instance_id": i}),
-                "textbox \"inner field\" [ref=f1e2]",
-            ),
-            (
-                "#165 fill a field of the frame",
-                "fill_input",
-                json!({"instance_id": i, "selector": "f1e2", "text": "fp-typed"}),
-                "Successfully filled",
-            ),
-            (
-                "#165 press a key in the frame",
-                "press_key",
-                json!({"instance_id": i, "selector": "f1e2", "key": "!"}),
-                "Pressed !",
-            ),
-        ])
-        .await;
-        let failures = mcp.finish().await;
-        assert!(failures.is_empty(), "failed steps {failures:?}");
-    }
-
-    /// Adds a virtual authenticator with `args` on the tab `tab` (`$TAB`:
-    /// the last opened); its `authenticator_id`.
-    async fn add_authenticator(mcp: &mut Mcp, label: &str, args: Value) -> String {
-        let args: Value = serde_json::from_str(&args.to_string().replace("$TAB", &mcp.last_tab))
-            .unwrap_or_default();
-        let (added, reply) = mcp.call("virtual_authenticator", args).await;
-        mcp.report(label, added, &reply);
-        let body: Value =
-            serde_json::from_str(&reply[reply.find('{').unwrap_or(0)..]).unwrap_or_default();
-        body["authenticator_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()
-    }
-
-    /// `evaluate_js` of `expression` on `tab`.
-    fn on_tab(tab: &str, expression: &str) -> Value {
-        json!({"tab_id": tab, "expression": expression})
-    }
-
-    /// #349: the first tab registers a passkey and signs in with it; a
-    /// second add is refused; a second tab opens on `page`.
-    fn passkey_steps(page: Value) -> Vec<Step> {
-        let first = |expression| on_tab("tab-1", expression);
-        vec![
-            (
-                "#349 register a passkey",
-                "evaluate_js",
-                first("reg('required', 'required')"),
-                "registered",
-            ),
-            (
-                "#349 sign in with it",
-                "evaluate_js",
-                first("auth('required')"),
-                "same-credential",
-            ),
-            (
-                "#349 a second add is refused",
-                "virtual_authenticator",
-                json!({"action": "add"}),
-                "!holds one at most",
-            ),
-            ("#349 open a second tab", "open_tab", page, "tab_id"),
-        ]
-    }
-
-    /// #349: the second tab's authenticator cannot verify the user.
-    fn unverified_steps() -> Vec<Step> {
-        let second = |expression| on_tab("$TAB", expression);
-        vec![
-            (
-                "#349 register without verification",
-                "evaluate_js",
-                second("reg('discouraged', 'discouraged')"),
-                "registered",
-            ),
-            (
-                "#349 refused when verification is required",
-                "evaluate_js",
-                second("auth('required')"),
-                "refused NotAllowedError",
-            ),
-            (
-                "#349 signed in when it is not",
-                "evaluate_js",
-                second("auth('discouraged')"),
-                "same-credential",
-            ),
-            (
-                "#349 the first tab still signs in",
-                "evaluate_js",
-                on_tab("tab-1", "auth('required')"),
-                "same-credential",
-            ),
-        ]
-    }
-
-    /// #349: the first tab removes its own authenticator, not the second's.
-    fn removal_steps(first: &str, second: &str) -> Vec<Step> {
-        let remove =
-            |id: &str| json!({"tab_id": "tab-1", "action": "remove", "authenticator_id": id});
-        vec![
-            (
-                "#349 another tab's id is refused",
-                "virtual_authenticator",
-                remove(second),
-                "!is not this tab's",
-            ),
-            (
-                "#349 remove the first tab's",
-                "virtual_authenticator",
-                remove(first),
-                "removed",
-            ),
-            (
-                "#349 the page signs in with it no more",
-                "evaluate_js",
-                on_tab("tab-1", "auth('required')"),
-                "refused",
-            ),
-        ]
-    }
-
-    /// #349: a tab with a verifying virtual authenticator registers a
-    /// passkey and signs in with it (the same credential); a second tab
-    /// whose authenticator cannot verify the user is refused an assertion
-    /// that needs it, and given one that does not; each tab removes only
-    /// its own. On `localhost`: WebAuthn refuses an IP address as the RP
-    /// ID (Chrome 158: `This is an invalid domain`).
-    #[tokio::test]
-    #[ignore = "requires a real Chrome installation"]
-    async fn e2e_chrome_virtual_authenticator() {
-        let base = serve().await.replace("127.0.0.1", "localhost");
-        let mut mcp = Mcp::start(&["--tool-groups", "emulation"]).await;
-        let page = json!({"url": format!("{base}/passkey.html")});
-        let open = ("#349 open the page", "navigate");
-        mcp.step(open, page.clone(), "Navigated to").await;
-        let verifying = json!({"action": "add", "transport": "internal"});
-        let first = add_authenticator(&mut mcp, "#349 add a verifying one", verifying).await;
-        mcp.steps(passkey_steps(page)).await;
-        let cannot = json!({"tab_id": "$TAB", "action": "add", "has_user_verification": false});
-        let second = add_authenticator(&mut mcp, "#349 add one that cannot verify", cannot).await;
-        mcp.steps(unverified_steps()).await;
-        mcp.steps(removal_steps(&first, &second)).await;
-        let failures = mcp.finish().await;
-        assert!(failures.is_empty(), "failed steps {failures:?}");
     }
 
     #[tokio::test]

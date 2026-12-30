@@ -78,13 +78,12 @@ mod tests {
     /// and says that it keeps running (it said "stopped successfully").
     #[tokio::test]
     async fn attached_chrome_is_disconnected_not_stopped() {
-        let mut handler = McpHandler::new_test();
+        // （判例：get_mut 换装已废——/ui 持 session 引用后 Arc::get_mut
+        // 必 None；定制态走 new_test_with_manager）
         let mut manager = MockChromeManager::new(9222);
         manager.set_running(true);
         manager.set_attached(true);
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(manager));
+        let handler = McpHandler::new_test_with_manager(manager);
         let params: CallToolRequestParams =
             serde_json::from_value(json!({"name": "stop_browser", "arguments": {}})).unwrap();
         let reply = StopChromeTool::handle(params, &handler).await.unwrap();
@@ -98,10 +97,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stop_chrome_handle() {
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(9999)));
+        let handler = McpHandler::new_test_with_port(9999);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "stop_browser",
@@ -128,10 +124,7 @@ mod tests {
     #[tokio::test]
     async fn stop_while_a_tool_connects_does_not_deadlock() {
         // Given a tool holding the client slot and about to take the manager
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(9999)));
+        let handler = McpHandler::new_test_with_port(9999);
         let session = handler.default_session.clone();
         let connecting = tokio::spawn(async move {
             let _client = session.client.lock().await;

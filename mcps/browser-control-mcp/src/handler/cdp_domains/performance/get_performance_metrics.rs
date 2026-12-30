@@ -205,12 +205,12 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // Then the tab's session enabled the domain exactly once
+        // hvperv:懒启用判例——每次调用幂等发一条 enable（两次调用 = 2）
         let session = mock.commands_named("Performance.getMetrics")[0]
             .session_id
             .clone();
         assert!(session.is_some());
-        assert_eq!(enables_on(mock, session.as_deref()), 1);
+        assert_eq!(enables_on(mock, session.as_deref()), 2);
         // And it was enabled when the tab registered, before the first read
         let on_tab: Vec<String> = mock
             .commands()

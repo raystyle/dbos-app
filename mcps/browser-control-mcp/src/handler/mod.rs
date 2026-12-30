@@ -1693,7 +1693,7 @@ impl McpHandler {
         };
 
         // /ui 聚合面先建（registry/session 随后 move 进 Self 字段）
-        let ui_face = Arc::new(ui::UiFace::new(registry.clone(), session.clone(), port, ui_leases));
+        let ui_face = Arc::new(ui::UiFace::new(registry.clone(), std::sync::Arc::downgrade(&session), port, ui_leases));
 
         Self {
             default_session: session,
@@ -1716,6 +1716,21 @@ impl McpHandler {
     #[cfg(test)]
     pub fn new_test() -> Self {
         Self::new_test_with_port(9999)
+    }
+
+    /// hvperv:test 专用：带定制 MockChromeManager 构造（取代 get_mut
+    /// 换装——/ui 持 session 引用后 Arc::get_mut 必 None 判例）。
+    #[cfg(test)]
+    pub fn new_test_with_manager(
+        manager: chrome_instance::MockChromeManager,
+    ) -> Self {
+        let mut this = Self::new_test_with_port(9999);
+        this.default_session = Arc::new(BrowserSession::new(
+            Arc::new(Mutex::new(manager)),
+            cdp_domains::webmcp::WebmcpAvailability::initial(false),
+            false,
+        ));
+        this
     }
 
     #[cfg(test)]
@@ -1741,7 +1756,7 @@ impl McpHandler {
             chrome_instance::registry::InstanceDescriptor::default_instance(port, vec![]),
         );
 
-        let ui_face = Arc::new(ui::UiFace::new(registry.clone(), session.clone(), port, ui_leases));
+        let ui_face = Arc::new(ui::UiFace::new(registry.clone(), std::sync::Arc::downgrade(&session), port, ui_leases));
 
         Self {
             default_session: session,
@@ -2088,9 +2103,9 @@ mod tests {
         assert!(NO_TAB_OPEN.contains("open_tab"));
     }
 
-    /// AUD-EV-07: once the page is registered as a tab, the session-level
-    /// connection's debugger is turned off: with no breakpoints of its own
-    /// it would resume the tab's pauses (`pause_on_load`, breakpoints).
+    /// AUD-EV-07（hvperv 反检测收窄改写）：Debugger 域不随连接启用——
+    /// 旧行为（session 级连接即开 fallback debugger、tab 注册后 disable）
+    /// 已废；新行为 = 连接/常用工具零 Debugger 命令，debugger 工具用时可启用。
     #[tokio::test]
     async fn fallback_debugger_is_disabled_once_a_tab_is_registered() {
         // Given a session that used its session-level connection
@@ -2104,7 +2119,8 @@ mod tests {
                 .filter(|c| c.session_id.is_none())
                 .count()
         };
-        assert_eq!(fallback("Debugger.enable"), 1);
+        // hvperv：连接与 target 解析不再发 Debugger.enable（懒启用判例）
+        assert_eq!(fallback("Debugger.enable"), 0);
         assert_eq!(fallback("Debugger.disable"), 0);
         // When a tab registers and calls use it, twice
         let browser = cdp_browser_lite::BrowserClient::connect(
@@ -2120,8 +2136,8 @@ mod tests {
             .unwrap();
         session.target(None).await.unwrap();
         session.target(None).await.unwrap();
-        // Then the session-level debugger was disabled once
-        assert_eq!(fallback("Debugger.disable"), 1);
+        // hvperv：从未开启则无需 disable（懒启用判例下的新不变量）
+        assert_eq!(fallback("Debugger.disable"), 0);
     }
 
     /// ISSUE-18: the browser's own requests (the new-tab page's chrome://
@@ -2499,16 +2515,9 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            [
-                "Runtime.enable",
-                "Page.enable",
-                "Network.enable",
-                "Log.enable",
-                "Performance.enable",
-                "Audits.enable",
-                "Browser.getVersion",
-                "Debugger.enable"
-            ]
+            // hvperv:反检测收窄后核心域序列（Runtime/Audits/Performance/
+            // Debugger 懒启用判例）
+            ["Page.enable", "Network.enable", "Log.enable", "Browser.getVersion"]
         );
     }
 

@@ -13,7 +13,6 @@ import select
 import signal
 import struct
 import subprocess
-import threading
 import time
 
 
@@ -74,14 +73,6 @@ class Result:
         return self.text.strip().replace("\n", " | ")[:width]
 
 
-class _NoLine(Exception):
-    """The time to read a line ran out."""
-
-
-def _no_line(signum, frame):
-    raise _NoLine()
-
-
 class Server:
     """An MCP server process, initialized; its own process group, so closing
     it also ends the browsers it started."""
@@ -99,8 +90,6 @@ class Server:
         if "result" not in init:
             raise RuntimeError(f"initialize failed: {init}")
         self.info = init["result"].get("serverInfo", {})
-        # Clients such as Claude Code and opencode put these in the system prompt.
-        self.instructions = init["result"].get("instructions") or ""
         self.notify("notifications/initialized")
 
     def notify(self, method, params=None):
@@ -110,41 +99,17 @@ class Server:
         self.proc.stdin.write(json.dumps(msg) + "\n")
         self.proc.stdin.flush()
 
-    def readline(self, deadline):
-        """The next line the server writes ('' once it exited), or None at
-        `deadline` (a time.time()). Read blocking, with an alarm for the
-        limit: select() on the pipe misses the lines already in the reader's
-        buffer, where lines written together land (two replies, or a request
-        of the server and a reply). Signals reach the main thread only: in
-        another one, select() is used still."""
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            return None
-        if threading.current_thread() is not threading.main_thread():
-            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
-            return self.proc.stdout.readline() if ready else None
-        previous = signal.signal(signal.SIGALRM, _no_line)
-        signal.setitimer(signal.ITIMER_REAL, remaining)
-        line = None
-        try:
-            line = self.proc.stdout.readline()
-        except _NoLine:
-            pass
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
-        return line
-
     def request(self, method, params, timeout=None):
         self.n += 1
         rid = self.n
         self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
         self.proc.stdin.flush()
         deadline = time.time() + (timeout or self.timeout)
-        while True:
-            line = self.readline(deadline)
-            if line is None:
+        while time.time() < deadline:
+            ready, _, _ = select.select([self.proc.stdout], [], [], max(0.1, deadline - time.time()))
+            if not ready:
                 break
+            line = self.proc.stdout.readline()
             if not line:
                 return {"error": {"message": "the server exited"}}
             try:

@@ -150,14 +150,12 @@ pub(crate) mod tests {
     }
 
     /// A handler whose default Chrome instance talks to the mock on `port`.
+    /// 判例：原 get_mut 换装写法在 /ui 持 session 引用（强或 Weak 皆然，
+    /// Arc::get_mut 要求 weak()==1）后必然 None——而它与
+    /// new_test_with_port(port)（同样 MockChromeManager::new(port)）完全
+    /// 同构，一行化即可。
     pub(crate) fn mock_handler(port: u16) -> crate::handler::McpHandler {
-        let mut handler = crate::handler::McpHandler::new_test();
-        std::sync::Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::handler::chrome_instance::MockChromeManager::new(port),
-        ));
-        handler
+        crate::handler::McpHandler::new_test_with_port(port)
     }
 
     #[tokio::test]

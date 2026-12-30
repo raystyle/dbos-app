@@ -184,13 +184,12 @@ mod tests {
     #[tokio::test]
     async fn attached_chrome_is_not_restarted() {
         // Given the default instance attached to a Chrome already running
-        let mut handler = McpHandler::new_test();
+        // （判例：get_mut 换装已废——/ui 持 session 引用后 Arc::get_mut
+        // 必 None；定制态走 new_test_with_manager）
         let mut manager = MockChromeManager::new(9222);
         manager.set_running(true);
         manager.set_attached(true);
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(manager));
+        let handler = McpHandler::new_test_with_manager(manager);
         // When restart_browser asks for a preset
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "restart_browser",
@@ -215,10 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_restart_chrome_handle() {
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(9999)));
+        let handler = McpHandler::new_test_with_port(9999);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "restart_browser",
@@ -241,10 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn given_known_feature_when_handling_then_manager_receives_it() {
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(9999)));
+        let handler = McpHandler::new_test_with_port(9999);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "restart_browser",
@@ -269,12 +262,9 @@ mod tests {
     #[tokio::test]
     async fn restart_without_proxy_keeps_the_instance_proxy() {
         // Given an instance launched with its own proxy
-        let mut handler = McpHandler::new_test();
         let mut manager = MockChromeManager::new(9999);
         manager.set_proxy(Some("http://own-proxy:3128".into()));
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(manager));
+        let handler = McpHandler::new_test_with_manager(manager);
         // When restart_browser runs without proxy_server
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "restart_browser",
@@ -306,10 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn given_no_features_when_handling_then_response_reports_none() {
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(9999)));
+        let handler = McpHandler::new_test_with_port(9999);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "restart_browser",
