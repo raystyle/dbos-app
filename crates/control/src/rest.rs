@@ -338,6 +338,24 @@ async fn scan_results(
             );
         }
     }
+    // 去重（重复行兜底层之一）：worker 逐块 at-least-once——崩溃重放/超时
+    // 重试可产生重复行，Iceberg 冷层 append-only 只增不改（.research
+    // nisshi-long-job-produce-patterns 判例），查询语义层去重（保末次）。
+    // key=(job_id,url)：同任务内 url 唯一；rerun=新 job_id 其行独立保留。
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
+    for r in rows.iter().rev() {
+        let k = format!(
+            "{}\u{1}{}",
+            r.get("job_id").and_then(|v| v.as_str()).unwrap_or(""),
+            r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        if seen.insert(k) {
+            deduped.push(r.clone());
+        }
+    }
+    deduped.reverse();
+    rows = deduped;
     if let Some(job) = &q.job {
         rows.retain(|r| {
             r.get("job_id").and_then(|v| v.as_str()) == Some(job.as_str())

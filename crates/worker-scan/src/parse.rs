@@ -114,12 +114,69 @@ pub fn summarize(rows: &[ScanRow]) -> ScanSummary {
             }
         }
     }
-    if !times.is_empty() {
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let pick = |q: f64| times[(q * (times.len() - 1) as f64).round() as usize];
-        s.response_ms = Some([pick(0.50), pick(0.90), pick(0.99)]);
+    s.response_ms = percentiles(&mut times);
+    s
+}
+
+/// 分块统计碎片（逐块入流 step 的输出——小检查点，不背原始行）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChunkStat {
+    /// 该块存活目标数
+    pub alive: usize,
+    pub status_codes: std::collections::BTreeMap<String, usize>,
+    pub techs: std::collections::BTreeMap<String, usize>,
+    pub titled: usize,
+    /// 原始响应时间（毫秒；跨块取分位须全量，非块级分位合并）
+    pub times: Vec<f64>,
+}
+
+/// 块行 → 统计碎片
+pub fn chunk_stat(rows: &[ScanRow]) -> ChunkStat {
+    let mut s = ChunkStat::default();
+    for r in rows {
+        s.alive += 1;
+        *s.status_codes.entry(r.status.to_string()).or_insert(0) += 1;
+        if !r.title.is_empty() {
+            s.titled += 1;
+        }
+        if r.rt_ms > 0.0 {
+            s.times.push(r.rt_ms);
+        }
+        if !r.techs.is_empty() {
+            for t in r.techs.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                *s.techs.entry(t.to_owned()).or_insert(0) += 1;
+            }
+        }
     }
     s
+}
+
+/// 跨块碎片合并 → 回执汇总（times 全量取分位——分位数不可分位合并）
+pub fn merge_stats(stats: &[ChunkStat]) -> ScanSummary {
+    let mut s = ScanSummary::default();
+    let mut times: Vec<f64> = Vec::new();
+    for c in stats {
+        for (k, v) in &c.status_codes {
+            *s.status_codes.entry(k.clone()).or_insert(0) += v;
+        }
+        for (k, v) in &c.techs {
+            *s.techs.entry(k.clone()).or_insert(0) += v;
+        }
+        s.titled += c.titled;
+        times.extend(c.times.iter().copied());
+    }
+    s.response_ms = percentiles(&mut times);
+    s
+}
+
+/// 分位数 [p50, p90, p99]（空=未测）
+fn percentiles(times: &mut Vec<f64>) -> Option<[f64; 3]> {
+    if times.is_empty() {
+        return None;
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pick = |q: f64| times[(q * (times.len() - 1) as f64).round() as usize];
+    Some([pick(0.50), pick(0.90), pick(0.99)])
 }
 
 #[cfg(test)]
@@ -164,6 +221,32 @@ https://old.gov [403] [Forbidden]
     #[test]
     fn summarize_empty_is_default() {
         assert!(summarize(&[]).response_ms.is_none());
+    }
+
+    #[test]
+    fn chunk_stat_and_merge() {
+        let rs = rows(
+            "https://x.com [200] [X] [1.328358445s] [Cloudflare,HTTP/3]\nhttps://a.gov [403] [F]\n",
+        );
+        let s = chunk_stat(&rs);
+        assert_eq!(s.alive, 2);
+        assert_eq!(s.status_codes.get("200"), Some(&1));
+        assert_eq!(s.times, vec![1328.358445]);
+
+        let rs2 = rows("https://b.io [200] [B] [821.654023ms] [Cloudflare,React]\n");
+        let merged = merge_stats(&[s, chunk_stat(&rs2)]);
+        // times 全量取分位：两块三时值 821ms/1328ms/0 里只算 >0 的两条
+        assert_eq!(merged.status_codes.get("200"), Some(&2));
+        assert_eq!(merged.status_codes.get("403"), Some(&1));
+        assert_eq!(merged.techs.get("Cloudflare"), Some(&2));
+        let [p50, _, _] = merged.response_ms.unwrap();
+        assert!((p50 - 1328.358445).abs() < 0.01 || (p50 - 821.654).abs() < 0.01);
+    }
+
+    #[test]
+    fn merge_empty_stats_is_default() {
+        assert!(merge_stats(&[]).response_ms.is_none());
+        assert!(merge_stats(&[ChunkStat::default()]).response_ms.is_none());
     }
 
     #[test]

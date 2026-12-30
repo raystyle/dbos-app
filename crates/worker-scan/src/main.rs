@@ -22,7 +22,7 @@ use worker_core::publish::produce_json;
 
 mod parse;
 
-use parse::{strip_ansi, summarize, ScanRow, ScanSummary};
+use parse::{strip_ansi, ScanRow, ScanSummary};
 
 const APP_NAME: &str = "worker-scan";
 const INPUT_TOPIC: &str = "scan";
@@ -93,49 +93,47 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         let rate = job.rate.unwrap_or(5);
         let proxy = job.proxy.clone().unwrap_or_else(|| "http://proxy-pool:8888".into());
 
-        // 分块 step：每块一次 httpx 批（chunk 前缀 = 检查点名）
-        let mut chunk_results: Vec<String> = Vec::new();
+        // 逐块入流（用户裁定 2026-12-31：一次性归档不科学——批攒内存末把
+        // 入流=热层零产出直到终局，长扫描崩溃=数据全迟）：每块 = httpx 批
+        // → 解析 → **立即 produce_avro 入 scan-results**；step 输出只回小
+        // 统计碎片（检查点不背原始行）。块级 at-least-once：崩溃重放该块
+        // 可能重复入流，消费端按 (job_id, url) 去重（control 端点已做）。
+        let total = job.targets.len();
+        let mut stats: Vec<parse::ChunkStat> = Vec::new();
         for (ci, chunk) in job.targets.chunks(CHUNK).enumerate() {
             let part_targets: Vec<String> = chunk.to_vec();
             let proxy2 = proxy.clone();
             let extras2 = job.extras.clone();
-            let out = dbos::step::<Vec<String>, ScanError, _, _>(
+            let job2 = job_id.clone();
+            let wf2 = wf_id.clone();
+            let stat = dbos::step::<parse::ChunkStat, ScanError, _, _>(
                 &format!("scan_chunk_{ji}_{ci}"),
                 move || {
-                    let t = part_targets.clone();
-                    let p = proxy2.clone();
-                    let e = extras2.clone();
-                    async move { scan_chunk(t, rate, p, e).await.map_err(dbos::Error::Application) }
+                    let (t, p, e) = (part_targets.clone(), proxy2.clone(), extras2.clone());
+                    let (j, w) = (job2.clone(), wf2.clone());
+                    async move {
+                        scan_chunk_stream(t, rate, p, e, j, w)
+                            .await
+                            .map_err(dbos::Error::Application)
+                    }
                 },
             )
             .await?;
-            chunk_results.extend(out);
+            stats.push(stat);
         }
 
-        // 合并 → Avro 流（三温度层）+ 回执（step：幂等重放安全）
-        // 数据产品判例（用户裁定 2026-12-30）：**Kafka 流（Avro）非 R2 文件**
-        // ——结果逐行入 `scan-results` topic（热层），Nisshi 自动入 Basin
-        // Iceberg（冷层 Parquet），Quickwit 可索引（温层）。本机订阅流或
-        // Iceberg 快照读。回执（scan-done）是控制面元数据，保持 JSON。
-        let total = job.targets.len();
-        let rows: Vec<ScanRow> = chunk_results
-            .iter()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| ScanRow::parse(l, &job_id, &wf_id))
-            .collect();
-        let alive = rows.len();
+        // 末步只发回执（控制面合并——数据已在流里，这里聚合碎片出摘要）
+        let alive = stats.iter().map(|s| s.alive).sum();
+        let summary = parse::merge_stats(&stats);
         let receipts = {
-            let rows2 = rows.clone();
             let wf2 = wf_id.clone();
             let job2 = job_id.clone();
-            let (t, a) = (total, alive);
             let dur = started.elapsed().as_secs();
-            dbos::step::<ScanReceipt, ScanError, _, _>("archive", move || {
-                let r = rows2.clone();
-                let w = wf2.clone();
-                let j = job2.clone();
+            dbos::step::<ScanReceipt, ScanError, _, _>("receipt", move || {
+                let (w, j) = (wf2.clone(), job2.clone());
+                let s = summary.clone();
                 async move {
-                    archive_and_receipt(r, t, a, w, j, dur)
+                    publish_receipt(total, alive, s, w, j, dur)
                         .await
                         .map_err(dbos::Error::Application)
                 }
@@ -153,12 +151,14 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
 /// ① `-proxy` 旗标（缺省 proxy-pool，job 不可清空——空串回落默认）
 /// ② 子进程环境 HTTP_PROXY/HTTPS_PROXY 兜底（旗标被吞时仍走代理）
 /// ③ 扫前代理探活（池挂即 step 失败重试，绝不直连漏出）
-async fn scan_chunk(
+async fn scan_chunk_stream(
     targets: Vec<String>,
     rate: u32,
     proxy: String,
     extras: Vec<String>,
-) -> Result<Vec<String>, ScanError> {
+    job_id: String,
+    wf_id: String,
+) -> Result<parse::ChunkStat, ScanError> {
     // ① 代理缺省强制：空串/未给 → proxy-pool（job 不能关闭代理）
     let proxy = if proxy.trim().is_empty() {
         "http://proxy-pool:8888".to_string()
@@ -230,27 +230,24 @@ async fn scan_chunk(
         )));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<String> = stdout
+    let rows: Vec<ScanRow> = stdout
         .lines()
-        .map(|l| strip_ansi(l).to_owned())
-        .filter(|l| !l.trim().is_empty())
+        .map(|l| ScanRow::parse(&strip_ansi(l), &job_id, &wf_id))
         .collect();
     let _ = tokio::fs::remove_file(&list).await;
-    Ok(lines)
+
+    // 逐块入流（本 step 的数据面产出——崩溃在 commit 前重放=可能重复行，
+    // 消费端按 (job_id, url) 去重；完成后的块重放走检查点不再执行此处）
+    produce_chunk_rows(&rows).await?;
+    Ok(parse::chunk_stat(&rows))
 }
 
-async fn archive_and_receipt(
-    rows: Vec<ScanRow>,
-    total: usize,
-    alive: usize,
-    wf_id: String,
-    job_id: String,
-    duration_secs: u64,
-) -> Result<ScanReceipt, ScanError> {
-    let broker =
-        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-
-    // —— 数据面：Avro 流（scan-results topic；Nisshi 校验+入 Basin Iceberg）——
+/// 块结果行立即入 scan-results 流（Avro OCF；Nisshi→Basin 自动湖写）
+async fn produce_chunk_rows(rows: &[ScanRow]) -> Result<(), ScanError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
     let avsc = std::fs::read_to_string(
         std::env::var("SCAN_AVSC").unwrap_or_else(|_| "/schema/scan-results.avsc".into()),
     )
@@ -259,7 +256,7 @@ async fn archive_and_receipt(
         .iter()
         .map(|r| {
             (
-                Some(r.job_id.clone()),
+                Some(r.url.clone()),
                 serde_json::json!({
                     "url": r.url, "status": r.status, "title": r.title,
                     "rt_ms": r.rt_ms, "techs": r.techs,
@@ -270,10 +267,23 @@ async fn archive_and_receipt(
         .collect();
     worker_core::avro::produce_avro(&broker, DATA_TOPIC, 0, &avsc, records)
         .await
-        .map_err(|e| ScanError::Kafka(e.to_string()))?;
+        .map_err(|e| ScanError::Kafka(e.to_string()))
+}
+
+/// 末步回执（控制面合并）：聚合各块统计碎片 → scan-done JSON。
+/// 数据已在逐块步骤入流，这里不碰数据面。
+async fn publish_receipt(
+    total: usize,
+    alive: usize,
+    summary: ScanSummary,
+    wf_id: String,
+    job_id: String,
+    duration_secs: u64,
+) -> Result<ScanReceipt, ScanError> {
+    let broker =
+        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
 
     // —— 控制面：回执（scan-done topic JSON）——
-    let summary = summarize(&rows);
     let receipt = ScanReceipt {
         job_id: job_id.clone(),
         total,
