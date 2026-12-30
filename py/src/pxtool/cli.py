@@ -55,7 +55,8 @@ def cmd_submit(a):
     flag_to_extra = {"tech": "tech", "rt": "response-time", "ip": "ip",
                      "tls": "tls", "cdn": "cdn", "follow": "follow"}
     extras = [v for f, v in flag_to_extra.items() if getattr(a, f)]
-    r = remote.submit(targets, rate=a.rate, extras=extras, timeout_secs=a.timeout)
+    r = remote.submit(targets, rate=a.rate, extras=extras, timeout_secs=a.timeout,
+                      chunk_size=a.chunk)
     hint = r.get("workflow_id_hint") or r.get("offset")
     print(f"==> 已投递 {r.get('targets', len(targets))} 目标（预期工作流 {hint}）")
     print("==> px jobs 查实际 id / px watch 等终态")
@@ -181,6 +182,8 @@ def main(argv=None):
     s.add_argument("file")
     s.add_argument("--rate", type=int, default=5)
     s.add_argument("--timeout", type=int, default=10, help="httpx 超时秒（默认 10）")
+    s.add_argument("--chunk", type=int, default=None,
+                   help="每块目标数（默认 100；块=检查点/流批次粒度）")
     for f, h in [("tech", "技术栈"), ("rt", "响应时间"), ("ip", "IP/CNAME"),
                  ("tls", "TLS"), ("cdn", "CDN"), ("follow", "跟随重定向")]:
         s.add_argument(f"--{f}", action="store_true", help=h)

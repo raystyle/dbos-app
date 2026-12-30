@@ -241,6 +241,9 @@ struct ScanSubmitReq {
     /// httpx 超时秒（缺省 10——owner 裁定）
     #[serde(default)]
     timeout_secs: Option<u32>,
+    /// 每块目标数（缺省 100，钳 1..=1000——块=检查点/流批次粒度）
+    #[serde(default)]
+    chunk_size: Option<usize>,
 }
 
 async fn submit_scan(
@@ -272,6 +275,9 @@ async fn submit_scan(
     }
     if let Some(t) = req.timeout_secs {
         m.insert("timeout_secs".into(), json!(t));
+    }
+    if let Some(c) = req.chunk_size {
+        m.insert("chunk_size".into(), json!(c));
     }
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(

@@ -65,6 +65,9 @@ struct ScanJob {
     /// 10s 平衡死目标快断与慢站误杀；job 可经 timeout_secs 覆盖）
     #[serde(default)]
     timeout_secs: Option<u32>,
+    /// 每块目标数（默认 100）：块=检查点粒度=流批次粒度，钳 1..=1000
+    #[serde(default)]
+    chunk_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,8 +107,11 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         // 统计碎片（检查点不背原始行）。块级 at-least-once：崩溃重放该块
         // 可能重复入流，消费端按 (job_id, url) 去重（control 端点已做）。
         let total = job.targets.len();
+        // 块大小 job 级可调（缺省 100）：块=检查点粒度=流批次粒度——
+        // 小=崩溃损失小/流批次密，大=检查点开销低。钳 1..=1000 防极端。
+        let chunk_size = job.chunk_size.unwrap_or(CHUNK).clamp(1, 1000);
         let mut stats: Vec<parse::ChunkStat> = Vec::new();
-        for (ci, chunk) in job.targets.chunks(CHUNK).enumerate() {
+        for (ci, chunk) in job.targets.chunks(chunk_size).enumerate() {
             let part_targets: Vec<String> = chunk.to_vec();
             let proxy2 = proxy.clone();
             let extras2 = job.extras.clone();
