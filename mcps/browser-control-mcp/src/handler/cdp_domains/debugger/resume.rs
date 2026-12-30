@@ -28,6 +28,8 @@ impl ResumeTool {
         let debugger_state = session.debugger_state(ids.tab_id.clone())?;
         let pause_script = debugger_state.lock().await.pause_on_load_script.take();
         let target = session.target(ids.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
         let (paused, recorded, mut events) =
             super::frames::paused_with_events(&target, &debugger_state).await;
         // Before resuming: a page `debugger;` right after must not stop it.

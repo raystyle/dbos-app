@@ -101,7 +101,9 @@ impl GetConsoleLogsTool {
         // attached Chrome) the buffers are empty until the page's listeners
         // run, and the page's earlier messages are replayed on connection.
         let first = !session.is_connected().await;
-        session.target(args.tab_id.clone()).await?;
+        let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Runtime 域用时可启用（console 消息流事件源；反检测收窄判例）
+        crate::handler::cdp_domains::ensure_console_capture(&target).await;
         if first {
             session.settle_replayed_events().await;
         }

@@ -83,6 +83,8 @@ impl GetPerformanceMetricsTool {
         let args: GetPerformanceMetricsTool = crate::handler::parse_args(params)?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Performance 域用时可启用（反检测收窄判例）
+        let _ = target.send_raw_command("Performance.enable", cdp_browser_lite::NoParams).await;
         if args.collects_garbage() {
             let method = "HeapProfiler.collectGarbage";
             crate::handler::send_or(&target, method, serde_json::json!({}), "CDP Error").await?;

@@ -354,6 +354,8 @@ impl AuditPageTool {
         let args: AuditPageTool = crate::handler::parse_args(params)?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Audits 域用时可启用（ISSUE-60 事件源；反检测收窄判例）
+        let _ = target.send_raw_command("Audits.enable", cdp_browser_lite::NoParams).await;
         let found = crate::handler::snippet_value(&target, &args.snippet()).await?;
         let log = session.log_state(args.tab_id.clone())?;
         Ok(args.report(found, &log).await)

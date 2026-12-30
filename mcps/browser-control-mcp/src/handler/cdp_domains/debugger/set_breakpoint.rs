@@ -50,6 +50,8 @@ impl SetBreakpointTool {
             ));
         }
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
         let state = session.debugger_state(args.tab_id.clone())?;
         let url_regex = args.resolve_url(&*state.lock().await)?;
         let (method, params) = args.command(url_regex.as_deref()).ok_or_else(|| {

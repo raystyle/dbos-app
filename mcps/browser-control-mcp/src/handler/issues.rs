@@ -434,6 +434,8 @@ impl GetIssuesTool {
         // Connected first (Audits.enable replays the page's issues).
         let first = !session.is_connected().await;
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Audits 域用时可启用（反检测收窄判例；enable 会重放在册 issue）
+        let _ = target.send_raw_command("Audits.enable", cdp_browser_lite::NoParams).await;
         if first {
             session.settle_replayed_events().await;
         }

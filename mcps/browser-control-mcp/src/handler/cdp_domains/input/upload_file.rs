@@ -109,6 +109,14 @@ impl UploadFileTool {
         )
         .await?;
         let selector = &args.selector;
+        // hvperv:文件选择器拦截用时可启用（ISSUE-81；反检测收窄判例）——
+        // Chrome 随后报页面文件选择器而非自己弹窗，set_files 才有落点
+        let _ = target
+            .send_raw_command(
+                "Page.setInterceptFileChooserDialog",
+                serde_json::json!({ "enabled": true }),
+            )
+            .await;
         let input = crate::util::js::file_input(selector);
         args.check_input(&crate::handler::snippet_value(&target, &input).await?)?;
         set_files(&target, selector, files).await?;

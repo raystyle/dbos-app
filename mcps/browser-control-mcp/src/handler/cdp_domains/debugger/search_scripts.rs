@@ -38,6 +38,8 @@ impl SearchScriptsTool {
         }
 
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
         // Each script is read in its session: the tab's, or its frame's.
         let scripts: Vec<_> = {
             let state = debugger_state.lock().await;

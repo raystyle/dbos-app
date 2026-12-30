@@ -72,6 +72,8 @@ impl PauseOnExceptionsTool {
         let args: Self = crate::handler::parse_args(params)?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
         let state = session.debugger_state(args.tab_id.clone())?;
         state.lock().await.pause_on_exceptions = args.state;
         super::sync_pauses(&target, &state).await;

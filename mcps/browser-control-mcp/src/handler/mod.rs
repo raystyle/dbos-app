@@ -1047,8 +1047,11 @@ impl BrowserSession {
 
     /// First use of a session-level client: enable the domains, read the
     /// version, start the listeners. The order matters (see each step).
+    ///
+    /// hvperv:反检测收窄（同 enable_tab_domains 判例）——默认只开
+    /// Page/Network/Log；Runtime/Audits/Performance/Debugger 用时懒启用。
     async fn prepare_client(&self, client: &CdpClient) {
-        for domain in ["Runtime", "Page", "Network", "Log", "Performance", "Audits"] {
+        for domain in ["Page", "Network", "Log"] {
             let _ = client
                 .send_raw_command(&format!("{domain}.enable"), cdp_browser_lite::NoParams)
                 .await;
@@ -1059,13 +1062,10 @@ impl BrowserSession {
         let mut handles = self.start_session_listeners(&target);
         // WebMCP.enable replays the page's tools: its listener runs first.
         self.enable_session_webmcp(client).await;
-        // Debugger.enable replays `scriptParsed`: the listener runs first.
-        let _ = client
-            .send_raw_command("Debugger.enable", cdp_browser_lite::NoParams)
-            .await;
-        cdp_domains::debugger::sync_pauses(&target, &self.debugger_state).await;
-        self.fallback_debugger
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // hvperv:Debugger.enable（及随后的 sync_pauses/fallback_debugger）
+        // 是 CDP 检测面——debugger 工具用时可启用（见
+        // cdp_domains::debugger::ensure_enabled）；无 tab 时的
+        // fallback_debugger 路径同样由该懒启用覆盖。
         self.start_browser_listeners(&mut handles).await;
         *self.session_listeners.lock().await = handles;
     }

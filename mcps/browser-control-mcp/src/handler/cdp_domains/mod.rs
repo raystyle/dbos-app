@@ -195,9 +195,13 @@ pub(crate) mod tests {
     }
 
     /// ISSUE-81 (Chrome): a tab intercepts its file choosers, so Chrome
-    /// reports them (`Page.fileChooserOpened`) instead of opening its own.
+    /// hvperv:反检测收窄（headless-anti-fingerprint 判例）——tab 启用序列
+    /// 不再含 `Page.setInterceptFileChooserDialog`（拦截随 `upload_file`
+    /// 用时启用）与 Runtime/Debugger/Audits/Performance 域启用（用时可启用）。
+    /// 核心域 Page/Network/Log 保持默认启用（navigate settle/网络日志/
+    /// 页面错误的事件源）。
     #[tokio::test]
-    async fn tabs_intercept_file_choosers() {
+    async fn tabs_enable_only_core_domains() {
         let mock = spawn_recording_mock().await;
         let addr = format!("127.0.0.1:{}", mock.http_port);
         let browser = cdp_browser_lite::BrowserClient::connect(&addr, Duration::from_secs(2))
@@ -205,8 +209,25 @@ pub(crate) mod tests {
             .unwrap();
         let tab = browser.attach("T-tab-1").await.unwrap();
         super::enable_tab_domains(&tab, &Default::default()).await;
-        let sent = mock.commands_named("Page.setInterceptFileChooserDialog");
-        assert_eq!(sent[0].params, serde_json::json!({"enabled": true}));
+        let enable: Vec<String> = mock
+            .commands()
+            .into_iter()
+            .map(|c| c.method)
+            .filter(|m| m.ends_with(".enable") && m != "WebMCP.enable")
+            .collect();
+        assert_eq!(enable, ["Page.enable", "Network.enable", "Log.enable"]);
+        assert!(
+            mock.commands_named("Page.setInterceptFileChooserDialog").is_empty(),
+            "文件选择器拦截须随 upload_file 懒启用"
+        );
+        assert!(
+            mock.commands_named("Debugger.enable").is_empty(),
+            "Debugger 域须随 debugger 工具懒启用"
+        );
+        assert!(
+            mock.commands_named("Runtime.enable").is_empty(),
+            "Runtime 域须随 console_logs 懒启用"
+        );
     }
 
     #[tokio::test]
@@ -240,34 +261,20 @@ pub mod log;
 pub mod performance;
 pub mod tracing;
 
-/// Enables the standard CDP domains on a per-tab session. Errors are ignored:
+/// Enables the core CDP domains on a per-tab session. Errors are ignored:
 /// a missing domain only degrades that capability, it must not fail the tab.
 /// The `WebMCP.enable` result is recorded in `webmcp_state.availability`.
+///
+/// hvperv:反检测收窄（headless-anti-fingerprint 裁定，Patchright 判例）：
+/// 默认只开 Page/Network/Log（navigate settle/网络日志/页面错误的事件
+/// 源）。**Runtime.enable（console 消息流）与 Debugger.enable（断点）是
+/// CDP 附着的最高精度检测面**，改为用时可启用（懒启用幂等，每次调用
+/// 多发一条命令可忽略）；Audits/Performance 同理（get_issues/
+/// get_performance_metrics 用时开）；文件选择器拦截随 upload_file。
 pub(crate) async fn enable_tab_domains(tab: &Tab, webmcp_state: &Arc<Mutex<webmcp::WebmcpState>>) {
-    for cmd in [
-        "Runtime.enable",
-        "Page.enable",
-        "Network.enable",
-        "Log.enable",
-        "Performance.enable",
-        "Debugger.enable",
-        // The issues of Chrome's Issues panel (ISSUE-60).
-        "Audits.enable",
-    ] {
+    for cmd in ["Page.enable", "Network.enable", "Log.enable"] {
         let _ = tab.send_raw_command(cmd, NoParams).await;
     }
-    // Chrome then reports a page's file chooser instead of opening its own
-    // (ISSUE-81); `upload_file` sets the files.
-    let intercept = serde_json::json!({"enabled": true});
-    let _ = tab
-        .send_raw_command("Page.setInterceptFileChooserDialog", intercept)
-        .await;
-    // A new tab has no breakpoint: the page's `debugger;` statements are
-    // skipped until one is set (`DebuggerState::skips_pauses`).
-    let skip = serde_json::json!({ "skip": true });
-    let _ = tab
-        .send_raw_command("Debugger.setSkipAllPauses", skip)
-        .await;
     let enable_res = tab.send_raw_command("WebMCP.enable", NoParams).await;
     let availability = if enable_res.is_ok() {
         webmcp::WebmcpAvailability::Enabled
@@ -276,6 +283,15 @@ pub(crate) async fn enable_tab_domains(tab: &Tab, webmcp_state: &Arc<Mutex<webmc
     };
     let mut st = webmcp_state.lock().await;
     st.availability = availability;
+}
+
+/// hvperv:用时可启用（懒启用）。Runtime 域启用是 console 消息流
+/// （`Runtime.consoleAPICalled`）的事件源；不启用时 evaluate 照常工作
+/// （域 enable 只为事件，不为命令）。console_logs 与 /ui 控制台卡用前调。
+pub(crate) async fn ensure_console_capture(target: &cdp_target::CdpTarget) {
+    let _ = target
+        .send_raw_command("Runtime.enable", cdp_browser_lite::NoParams)
+        .await;
 }
 
 /// Starts every per-tab domain listener on the tab's CDP target.

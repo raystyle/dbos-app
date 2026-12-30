@@ -115,6 +115,8 @@ impl EvaluateOnCallFrameTool {
 
         // Connected first: the browser's version is read on connecting.
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
         let major = session.browser_version.lock().await.as_ref().and_then(|v| {
             v.product
                 .as_deref()

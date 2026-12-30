@@ -402,7 +402,15 @@ async fn read_console(session: &Arc<crate::handler::BrowserSession>, tab_key: &s
     // std RwLock guard 不跨 await（非 Send）：先克隆 Arc 再出作用域
     let log_state = {
         let registry = crate::util::sync::read(&session.tabs);
-        registry.tabs.get(tab_key).map(|e| e.log_state.clone())
+        let entry = registry.tabs.get(tab_key);
+        // hvperv:Runtime 域用时可启用（console 消息流事件源；反检测收窄
+        // 判例——默认不随 tab 开，/ui 控制台卡首拉时启用，此后事件常驻）
+        if let Some(entry) = entry {
+            let _ = entry
+                .tab
+                .send_raw_command_no_reply("Runtime.enable", serde_json::json!({}));
+        }
+        entry.map(|e| e.log_state.clone())
     };
     let Some(log_state) = log_state else {
         return Vec::new();

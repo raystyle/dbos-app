@@ -1079,3 +1079,17 @@ pub(crate) mod tests {
         assert!(state.lock().await.paused_call_frame_id.is_none());
     }
 }
+
+/// hvperv:用时可启用 Debugger 域（反检测收窄判例：Debugger.enable 是
+/// CDP 附着的最高精度检测面之一，默认不再随 tab 启用；debugger 工具
+/// 组调用时启用）。幂等；启用后照 `DebuggerState` 同步跳过态（页面
+/// `debugger;` 语句无断点时不暂停）。
+pub(crate) async fn ensure_enabled(target: &CdpTarget) {
+    let _ = target
+        .send_raw_command("Debugger.enable", cdp_browser_lite::NoParams)
+        .await;
+    let skip = serde_json::json!({ "skip": true });
+    let _ = target
+        .send_raw_command("Debugger.setSkipAllPauses", skip)
+        .await;
+}

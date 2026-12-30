@@ -35,6 +35,8 @@ impl RemoveBreakpointTool {
             (breakpoint, state.debugged_frames())
         };
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
         let on_tab = breakpoint
             .natives
             .iter()

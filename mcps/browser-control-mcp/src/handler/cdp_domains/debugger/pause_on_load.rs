@@ -43,6 +43,8 @@ impl PauseOnLoadTool {
         let args: PauseOnLoadTool = crate::handler::parse_args(params)?;
         let session = handler.session(args.instance_id.clone()).await?;
         let target = session.target(args.tab_id.clone()).await?;
+        // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+        super::ensure_enabled(&target).await;
 
         let debugger_state = session.debugger_state(args.tab_id.clone())?;
         install_script(&target, &debugger_state).await?;

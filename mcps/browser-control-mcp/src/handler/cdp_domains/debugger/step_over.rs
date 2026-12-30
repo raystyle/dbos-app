@@ -83,6 +83,8 @@ async fn step(
         return Err(CallToolError::from_message(debugging::NOT_PAUSED));
     }
     let target = session.target(ids.tab_id.clone()).await?;
+    // hvperv:Debugger 域用时可启用（反检测收窄判例——默认不随 tab 开）
+    super::ensure_enabled(&target).await;
     let (paused, recorded, mut events) = super::frames::paused_with_events(&target, &state).await;
     let params = serde_json::json!({});
     let failure = format!("Failed to run {}", step.cdp_method());
