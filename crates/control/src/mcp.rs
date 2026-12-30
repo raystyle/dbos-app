@@ -230,6 +230,16 @@ impl ControlTools {
         )
     }
 
+    #[tool(description = "遥测数据分析总览：工作流统计（按 app/status）+ 语料索引量（回执/pages）+ CF 计费水位（catalog 操作/compaction 近30天 vs 免费线）。三源合一，子源故障只影响自己字段")]
+    async fn telemetry_overview(
+        &self,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let v = crate::telemetry::overview_json(&self.state).await;
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::to_string_pretty(&v).unwrap_or_default(),
+        )]))
+    }
+
     #[tool(description = "列出 R2 已采集产物（默认 downloads/ 全部；可按 prefix 过滤），返回 key/大小/时间")]
     async fn list_artifacts(
         &self,

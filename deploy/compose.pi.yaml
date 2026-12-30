@@ -189,6 +189,9 @@ services:
       CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
       CONTROL_MCP_ALLOWED_HOSTS: ${CONTROL_MCP_ALLOWED_HOSTS:-}
       CONTROL_ALLOWED_IPS: ${CONTROL_ALLOWED_IPS:-}
+      # 遥测分析：CF GraphQL 计费水位查询
+      CF_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
+      QUICKWIT_URL: http://quickwit:7280
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}

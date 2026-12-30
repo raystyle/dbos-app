@@ -61,6 +61,7 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/admin/recover", post(recover))
         // SSE
         .route("/api/v1/events", get(events))
+        .route("/api/v1/telemetry/overview", get(crate::telemetry::overview))
         .layer(axum::middleware::from_fn_with_state(state_for_mw, auth_mw))
         .with_state(state.clone());
 

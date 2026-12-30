@@ -10,6 +10,7 @@
 mod mcp;
 mod rest;
 mod sse;
+pub mod telemetry;
 mod state;
 
 use clap::Parser;
