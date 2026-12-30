@@ -141,12 +141,13 @@ async fn browse_all(jobs: Vec<BrowseJob>) -> Result<Vec<PageContent>, BrowserErr
             BrowserError::Browse(format!("{} {}: {e}", job.url, mcp.url))
         })?;
 
-        // navigate：重定向跟随，最终 URL 进产物
+        // navigate：重定向跟随，最终 URL 进产物（实例池满时自动清残留再重试）
         let mut nav_args = serde_json::json!({ "url": job.url });
         if let Some(id) = &job.instance_id {
             nav_args["instance_id"] = serde_json::json!(id);
         }
-        let nav_text = mcp::call_tool_text(&client, "navigate", nav_args)
+        let keep = job.instance_id.clone().unwrap_or_else(|| "default".into());
+        let nav_text = call_with_hygiene(&mcp, &client, "navigate", nav_args, &keep)
             .await
             .map_err(|e| BrowserError::Browse(format!("{} navigate: {e}", job.url)))?;
         let final_url = serde_json::from_str::<serde_json::Value>(&nav_text)
@@ -180,6 +181,54 @@ async fn browse_all(jobs: Vec<BrowseJob>) -> Result<Vec<PageContent>, BrowserErr
         out.push(PageContent { final_url, title, text });
     }
     Ok(out)
+}
+
+/// 调工具；实例池满时自动清非目标实例后重试一次。
+/// 实例卫生判例：bcm-fork `--max-instances` 是全局池，残留实例（此前测试/
+/// 崩溃未收）会堵住 default 会话注册（Instance limit reached）——自动清
+/// 非目标实例（close_instance：非 default 移除、default 停后按需重起），
+/// 一批任务只清一次不反复。
+async fn call_with_hygiene(
+    mcp: &mcp::BrowseMcp,
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, rmcp::model::ClientConfig>,
+    tool: &str,
+    args: serde_json::Value,
+    keep: &str,
+) -> Result<String, mcp::McpError> {
+    match mcp::call_tool_text(client, tool, args.clone()).await {
+        Ok(text) => Ok(text),
+        Err(mcp::McpError::Tool { tool: t, message }) if message.contains("Instance limit reached") => {
+            let list = mcp::call_tool_text(client, "list_instances", serde_json::json!({})).await?;
+            let rows: Vec<serde_json::Value> = serde_json::from_str(list.trim())
+                .map_err(|e| mcp::McpError::Tool {
+                    tool: "list_instances".into(),
+                    message: format!("回复非 JSON 数组: {e}"),
+                })?;
+            let stale: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .filter(|id| id != keep)
+                .collect();
+            for id in &stale {
+                match mcp::call_tool_text(
+                    client,
+                    "close_instance",
+                    serde_json::json!({ "instance_id": id }),
+                )
+                .await
+                {
+                    Ok(_) => tracing::info!(instance = %id, "清理残留实例"),
+                    Err(e) => tracing::warn!(instance = %id, %e, "残留实例清理失败（继续重试）"),
+                }
+            }
+            if stale.is_empty() {
+                // 池满但全是目标实例——重试也没用，报原文
+                return Err(mcp::McpError::Tool { tool: t, message });
+            }
+            mcp::call_tool_text(client, tool, args).await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// 缺省抽取表达式：对象形返回（evaluate_js value = JSON.stringify 形）
