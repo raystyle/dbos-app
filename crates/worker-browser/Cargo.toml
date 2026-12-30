@@ -1,0 +1,24 @@
+[package]
+name = "worker-browser"
+description = "浏览器 worker：DBOS 持久工作流驱动 chrome-service（bcm-fork MCP streamable HTTP）做页面抓取，产物进三温度层"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+# MCP 客户端（streamable HTTP ↔ bcm-fork 的 rust_mcp_axum 服务端，标准 MCP 协议互通）
+rmcp = { version = "3.17", features = ["client", "transport-streamable-http-client-reqwest"] }
+object_store = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.10"
+url = "2"
+
+[[bin]]
+name = "worker-browser"
+path = "src/main.rs"

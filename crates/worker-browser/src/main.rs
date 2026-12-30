@@ -1,0 +1,377 @@
+//! worker-browser：DBOS 持久工作流驱动 chrome-service（bcm-fork MCP）抓页面。
+//!
+//! 终态架构第一块（用户裁定 2026-12-30）：DBOS 编排 → browse API → chrome
+//! 渲染补位（X 等重 JS 站静态爬不动），数据出 pages Avro 流进三温度层。
+//!
+//! 链路：topic `browse`（任务）→ MCP streamable HTTP 调 bcm-fork
+//!   → navigate + evaluate_js（页面级原子 step）→ 抽取文本落 R2 cleaned/
+//!   → pages topic（Avro OCF，与 worker-downloader clean_pages 同契约）
+//!
+//! 幂等判例（浏览器态不可持久化）：**navigate+evaluate 合体单 step**——
+//! step 是 DBOS 检查点原子单位，恢复重放 = 整页重抓（navigate 幂等，静态
+//! 页安全）；拆两个 step 会让 evaluate 重放在丢失的浏览器态上执行。
+//! 多动作序列（click/fill 链）是后续形态，需显式检查点设计（回放前
+//! navigate 回检查点页）。
+//!
+//! MCP 会话生命周期：每 step 独立握手（connect→call→drop），见 mcp.rs 注释。
+
+use dbos::DBOS;
+use serde::{Deserialize, Serialize};
+use worker_core::app::run_app;
+use worker_core::config::R2Config;
+use worker_core::poller::{ConsumedRecord, PollerConfig};
+use worker_core::r2::build_store;
+
+mod mcp;
+
+const APP_NAME: &str = "worker-browser";
+const INPUT_TOPIC: &str = "browse";
+const ID_PREFIX: &str = "browse";
+/// R2 清洗产物前缀（与 worker-downloader 的 cleaned/ 同根）
+const R2_PREFIX: &str = "cleaned";
+/// pages 流的清洗脚本名（血缘标记；本 worker 抽取即清洗，无 nu 脚本）
+const SCRIPT_NAME: &str = "browse-extract";
+
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum BrowserError {
+    #[error("browse: {0}")]
+    Browse(String),
+    #[error("upload: {0}")]
+    Upload(String),
+    #[error("kafka: {0}")]
+    Kafka(String),
+    #[error("io: {0}")]
+    Io(String),
+}
+
+// ---------------------------------------------------------------------------
+// 任务与产物类型
+// ---------------------------------------------------------------------------
+
+/// browse 任务（topic `browse` 的记录）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BrowseJob {
+    /// 目标页 URL
+    url: String,
+    /// 抽取表达式（JS，IIFE 或末值表达式）；返回对象建议 {title, text}
+    /// 缺省：document.title + body.innerText
+    #[serde(default)]
+    js: Option<String>,
+    /// R2 key 前缀（cleaned/ 下）；缺省 browse/<host>
+    #[serde(default)]
+    key_prefix: Option<String>,
+    /// bcm-fork 实例 id（多实例分流用）；缺省 default
+    #[serde(default)]
+    instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchInput {
+    jobs: Vec<BrowseJob>,
+}
+
+/// 一次浏览抽取的结果（browse step 的检查点产物）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PageContent {
+    /// 实际落点 URL（重定向后）
+    final_url: String,
+    title: String,
+    /// 抽取文本全文
+    text: String,
+}
+
+/// 交付回执（workflow 输出，兼日志面）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchOutput {
+    receipts: Vec<Receipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Receipt {
+    url: String,
+    final_url: String,
+    cleaned_key: String,
+    sha256: String,
+    chars: usize,
+    title: String,
+    workflow_id: String,
+}
+
+// ---------------------------------------------------------------------------
+// workflow：browse（MCP 页面原子 step）→ publish（R2 + pages Avro 流）
+// ---------------------------------------------------------------------------
+
+async fn browse_site(input: BatchInput) -> dbos::Result<BatchOutput, BrowserError> {
+    let wf_id = dbos::workflow_id().unwrap_or_default();
+
+    // step 1: 逐页浏览抽取（页面级原子——见模块注释幂等判例）
+    let jobs0 = input.jobs.clone();
+    let pages: Vec<PageContent> =
+        dbos::step::<Vec<PageContent>, BrowserError, _, _>("browse", move || {
+            let jobs = jobs0.clone();
+            async move { browse_all(jobs).await.map_err(dbos::Error::Application) }
+        })
+        .await?;
+
+    // step 2: 产物落位（R2 cleaned/ + pages Avro 流）
+    let pages2 = pages.clone();
+    let wf2 = wf_id.clone();
+    let receipts: Vec<Receipt> = dbos::step::<Vec<Receipt>, BrowserError, _, _>(
+        "publish",
+        move || {
+            let pages = pages2.clone();
+            let wf = wf2.clone();
+            async move { publish_pages(pages, wf).await.map_err(dbos::Error::Application) }
+        },
+    )
+    .await?;
+
+    Ok(BatchOutput { receipts })
+}
+
+/// 逐任务：MCP 握手 → navigate → evaluate_js → PageContent。
+/// 单任务失败废整批（与毒丸容忍的 downloader 不同：browse 批通常单任务，
+/// 失败即该工作流终态错误，由上游重投语义决定重试）。
+async fn browse_all(jobs: Vec<BrowseJob>) -> Result<Vec<PageContent>, BrowserError> {
+    let mcp = mcp::BrowseMcp::from_env();
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let client = mcp.connect().await.map_err(|e| {
+            BrowserError::Browse(format!("{} {}: {e}", job.url, mcp.url))
+        })?;
+
+        // navigate：重定向跟随，最终 URL 进产物
+        let mut nav_args = serde_json::json!({ "url": job.url });
+        if let Some(id) = &job.instance_id {
+            nav_args["instance_id"] = serde_json::json!(id);
+        }
+        let nav_text = mcp::call_tool_text(&client, "navigate", nav_args)
+            .await
+            .map_err(|e| BrowserError::Browse(format!("{} navigate: {e}", job.url)))?;
+        let final_url = serde_json::from_str::<serde_json::Value>(&nav_text)
+            .ok()
+            .and_then(|v| v["url"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| job.url.clone());
+
+        // evaluate_js：抽取表达式（缺省 title+body 文本）
+        let expression = job.js.clone().unwrap_or_else(|| DEFAULT_EXTRACT.into());
+        let mut eval_args = serde_json::json!({ "expression": expression });
+        if let Some(id) = &job.instance_id {
+            eval_args["instance_id"] = serde_json::json!(id);
+        }
+        let eval_text = mcp::call_tool_text(&client, "evaluate_js", eval_args)
+            .await
+            .map_err(|e| BrowserError::Browse(format!("{} evaluate: {e}", job.url)))?;
+        // bcm-fork 回复体：{value, type, ...}（text_content JSON 形）
+        let reply: serde_json::Value = serde_json::from_str(eval_text.trim())
+            .map_err(|e| BrowserError::Browse(format!("{} evaluate 回复非 JSON: {e}", job.url)))?;
+        if reply.get("truncated").and_then(|t| t.as_bool()).unwrap_or(false) {
+            return Err(BrowserError::Browse(format!(
+                "{}: 抽取超 100k 截断——缩小抽取表达式",
+                job.url
+            )));
+        }
+        let value = &reply["value"];
+        let (title, text) = extract_title_text(value)
+            .ok_or_else(|| BrowserError::Browse(format!("{}: 抽取结果非 {{title,text}} 形", job.url)))?;
+
+        tracing::info!(url = %job.url, final = %final_url, chars = text.chars().count(), "页面抽取完成");
+        out.push(PageContent { final_url, title, text });
+    }
+    Ok(out)
+}
+
+/// 缺省抽取表达式：对象形返回（evaluate_js value = JSON.stringify 形）
+const DEFAULT_EXTRACT: &str = r#"({ title: document.title, text: document.body ? document.body.innerText : "" })"#;
+
+/// evaluate value → (title, text)。接受 {title,text} 对象或纯字符串（title 缺省空）。
+fn extract_title_text(value: &serde_json::Value) -> Option<(String, String)> {
+    match value {
+        serde_json::Value::String(s) => Some((String::new(), s.clone())),
+        serde_json::Value::Object(o) => {
+            let text = o.get("text")?.as_str()?.to_owned();
+            let title = o.get("title").and_then(|t| t.as_str()).unwrap_or("").to_owned();
+            Some((title, text))
+        }
+        _ => None,
+    }
+}
+
+/// 产物落位：cleaned/browse/<prefix>.txt → R2；pages 流（Avro）与
+/// worker-downloader 同契约（url/raw_key/cleaned_key/sha256/title/chars/
+/// sample/script/workflow_id）。
+async fn publish_pages(
+    pages: Vec<PageContent>,
+    wf_id: String,
+) -> Result<Vec<Receipt>, BrowserError> {
+    use object_store::ObjectStoreExt;
+
+    let cfg = R2Config::from_env().map_err(|e| BrowserError::Io(e.to_string()))?;
+    let store = build_store(&cfg).map_err(|e| BrowserError::Upload(e.to_string()))?;
+    let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
+    let topic = std::env::var("PAGES_TOPIC").unwrap_or_else(|_| "pages".into());
+    let avsc = std::fs::read_to_string(
+        std::env::var("PAGES_AVSC").unwrap_or_else(|_| "/schema/pages.avsc".into()),
+    )
+    .map_err(|e| BrowserError::Io(format!("read avsc: {e}")))?;
+
+    let mut docs = Vec::with_capacity(pages.len());
+    let mut receipts = Vec::with_capacity(pages.len());
+    for p in &pages {
+        // key：确定性派生（同 URL 重抓覆盖——幂等重放安全）
+        let prefix = key_prefix_for(&p.final_url);
+        let cleaned_key = format!("browse/{prefix}/{}.txt", slug(&p.final_url));
+        let obj = object_store::path::Path::from(format!("{R2_PREFIX}/{cleaned_key}").as_str());
+        store
+            .put(&obj, p.text.clone().into())
+            .await
+            .map_err(|e| BrowserError::Upload(format!("{cleaned_key}: {e}")))?;
+        use sha2::Digest;
+        let sha256 = hex(&sha2::Sha256::digest(p.text.as_bytes()));
+        let sample: String = p.text.chars().take(2000).collect();
+        docs.push((
+            Some(cleaned_key.clone()),
+            serde_json::json!({
+                "url": p.final_url, "raw_key": cleaned_key.trim_end_matches(".txt"),
+                "cleaned_key": cleaned_key, "sha256": sha256, "title": p.title,
+                "chars": p.text.chars().count() as i64, "sample": sample,
+                "script": SCRIPT_NAME, "workflow_id": wf_id,
+            }),
+        ));
+        receipts.push(Receipt {
+            url: p.final_url.clone(),
+            final_url: p.final_url.clone(),
+            cleaned_key,
+            sha256,
+            chars: p.text.chars().count(),
+            title: p.title.clone(),
+            workflow_id: wf_id.clone(),
+        });
+    }
+    worker_core::avro::produce_avro(&broker, &topic, 0, &avsc, docs)
+        .await
+        .map_err(|e| BrowserError::Kafka(e.to_string()))?;
+    Ok(receipts)
+}
+
+/// URL → R2 key 前缀（域名段，与 downloader seed_prefix 同形）
+fn key_prefix_for(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_owned()))
+        .unwrap_or_else(|| "site".to_owned())
+        .split('.')
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// URL → slug 文件名（路径+查询压平，防撞防越界）
+fn slug(url: &str) -> String {
+    let path = url::Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_default();
+    let mut name = path.trim_matches('/').replace('/', "-");
+    if name.is_empty() {
+        name = "index".into();
+    }
+    if name.len() > 160 {
+        name.truncate(160);
+    }
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// parse + main
+// ---------------------------------------------------------------------------
+
+fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
+    let mut jobs = Vec::with_capacity(batch.len());
+    for r in &batch {
+        let v = r.value.as_deref().ok_or("record without value")?;
+        let j: BrowseJob =
+            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+        jobs.push(j);
+    }
+    Ok(BatchInput { jobs })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app::init_logging();
+
+    let config = worker_core::app::worker_config(APP_NAME);
+    let dbos = DBOS::new(config);
+    let workflow = dbos.register_workflow("browse_site", browse_site)?;
+
+    run_app(
+        APP_NAME,
+        std::env::var("WORKER_ADMIN_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(3005),
+        dbos,
+        workflow,
+        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
+        ID_PREFIX.to_owned(),
+        parse_batch,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_prefix_takes_registrable_domain() {
+        assert_eq!(key_prefix_for("https://nginx.org/en/docs/"), "nginx.org");
+        assert_eq!(key_prefix_for("https://a.b.example.com/x"), "example.com");
+        assert_eq!(key_prefix_for("not a url"), "site");
+    }
+
+    #[test]
+    fn slug_flattens_path() {
+        assert_eq!(slug("https://x.cn/en/docs/index.html"), "en-docs-index.html");
+        assert_eq!(slug("https://x.cn/"), "index");
+        // 非 ASCII 经 url crate 百分号编码后压平（确定性派生即可）
+        assert_eq!(slug("https://x.cn/中文/页面"), "_E4_B8_AD_E6_96_87-_E9_A1_B5_E9_9D_A2");
+        let long = "a".repeat(300);
+        assert_eq!(slug(&format!("https://x.cn/{long}")).len(), 160);
+    }
+
+    #[test]
+    fn extract_accepts_object_and_string() {
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"title":"T","text":"正文"}"#).unwrap();
+        assert_eq!(extract_title_text(&v), Some(("T".into(), "正文".into())));
+        let v: serde_json::Value = serde_json::from_str(r#""纯文本""#).unwrap();
+        assert_eq!(extract_title_text(&v), Some((String::new(), "纯文本".into())));
+        let v: serde_json::Value = serde_json::from_str("42").unwrap();
+        assert_eq!(extract_title_text(&v), None);
+    }
+
+    #[test]
+    fn default_extract_is_object_form() {
+        // bcm-fork evaluate_js：对象 value = JSON.stringify 形，{title,text} 可往返
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"value":{"title":"t","text":"x"},"type":"object"}"#)
+                .unwrap();
+        assert_eq!(
+            extract_title_text(&v["value"]),
+            Some(("t".into(), "x".into()))
+        );
+    }
+}
+

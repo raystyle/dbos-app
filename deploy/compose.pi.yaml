@@ -184,6 +184,34 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m}}}
 
+  worker-browser:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-browser
+    restart: unless-stopped
+    entrypoint: ["worker-browser"]
+    environment:
+      <<: *shared-env
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
+      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+      DBOS__VMID: pi-worker-browser-1
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      KAFKA_BOOTSTRAP: nisshi:9092
+      WORKER_ADMIN_PORT: "3005"
+      # chrome-service（bcm-fork streamable HTTP MCP 面；tailscale IP 可达）
+      BROWSE_MCP_URL: http://100.64.0.10:8080/mcp
+      PAGES_AVSC: /schema/pages.avsc
+      PAGES_TOPIC: pages
+    volumes:
+      - ./etc/schema:/schema:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m}}}
+
   control:
     image: dbos-app-workers:latest
     container_name: dbos-control

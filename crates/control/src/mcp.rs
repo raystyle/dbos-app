@@ -8,56 +8,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::{
-    handler::server::wrapper::Parameters, schemars, tool, tool_router, ServiceExt,
+    handler::server::wrapper::Parameters, tool, tool_router, ServiceExt,
     transport::stdio,
 };
-use serde::Deserialize;
 use serde_json::json;
 
 use crate::state::AppState;
 
-// ---------------- 工具入参 ----------------
+// ---------------- 工具入参（mcp_params.rs） ----------------
 
-#[derive(Deserialize, schemars::JsonSchema)]
-struct ListWorkflowsReq {
-    /// 过滤应用名（如 worker-downloader；缺省=全部应用）
-    #[serde(default)]
-    app: Option<String>,
-    /// 过滤状态：SUCCESS / ERROR / PENDING / ENQUEUED
-    #[serde(default)]
-    status: Option<String>,
-    /// workflow_id 前缀
-    #[serde(default)]
-    prefix: Option<String>,
-    /// 返回上限（默认 20）
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct CancelReq {
-    workflow_id: String,
-    /// 连同子工作流一并取消（默认 false）
-    #[serde(default)]
-    include_children: bool,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PresignReq {
-    /// R2 对象键，如 downloads/nginx-prod/nginx-1.0.15.zip
-    key: String,
-    /// 有效期秒数（默认 3600）
-    #[serde(default)]
-    ttl_secs: Option<u64>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct RecoverReq {
-    /// worker 应用名（如 worker-downloader）
-    app: String,
-    /// 已停止执行器的 ID 列表
-    executor_ids: Vec<String>,
-}
+use crate::mcp_params::{
+    CancelReq, GetReq, ListArtifactsReq, ListWorkflowsReq, PresignReq, RecoverReq,
+    SubmitBrowseReq, SubmitSpiderReq,
+};
 
 // ---------------- 工具集 ----------------
 
@@ -230,6 +193,37 @@ impl ControlTools {
         )
     }
 
+    #[tool(description = "下达浏览器抓取任务：chrome-service 真实渲染目标页（重 JS/X 站静态爬不动的补位），抽取表达式可定制（缺省=标题+正文文本）。产物进 pages 流（三温度层：Quickwit 检索/Basin 归档），cleaned/ R2 可直取。任务持久化执行")]
+    async fn submit_browse_job(
+        &self,
+        Parameters(req): Parameters<SubmitBrowseReq>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let job_key = format!("job-{}", now_millis());
+        // 只序列化有值字段——null 会挂 schema 校验（InvalidRecord 87）
+        let mut m = serde_json::Map::new();
+        m.insert("url".into(), serde_json::json!(req.url));
+        if let Some(v) = req.js { m.insert("js".into(), serde_json::json!(v)); }
+        if let Some(v) = req.key_prefix { m.insert("key_prefix".into(), serde_json::json!(v)); }
+        if let Some(v) = req.instance_id { m.insert("instance_id".into(), serde_json::json!(v)); }
+        let value = serde_json::Value::Object(m);
+        worker_core::publish::produce_json(
+            &self.state.kafka_broker,
+            "browse",
+            0,
+            vec![(Some(job_key), value)],
+        )
+        .await
+        .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
+        ok_text(
+            serde_json::json!({
+                "submitted": true,
+                "url": req.url,
+                "hint": "已持久化投递到 browse topic；list_workflows 查执行进度（前缀 browse:），完成后 products 在 pages 流/Quickwit 检索",
+            })
+            .to_string(),
+        )
+    }
+
     #[tool(description = "遥测数据分析总览：工作流统计（按 app/status）+ 语料索引量（回执/pages）+ CF 计费水位（catalog 操作/compaction 近30天 vs 免费线）。三源合一，子源故障只影响自己字段")]
     async fn telemetry_overview(
         &self,
@@ -252,7 +246,7 @@ impl ControlTools {
         let prefix = req.prefix.unwrap_or_else(|| "downloads".to_owned());
         let list_prefix = if prefix.ends_with('/') { prefix } else { format!("{prefix}/") };
         use futures::TryStreamExt;
-        use object_store::{ObjectStore, ObjectStoreExt};
+        use object_store::ObjectStore;
         let mut items = Vec::new();
         let mut it = store.list(Some(&object_store::path::Path::from(list_prefix)));
         while let Some(meta) = it
@@ -312,45 +306,6 @@ fn now_millis() -> String {
 /// 统一成功回执（text content 单块）
 fn ok_text(text: String) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
     Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]))
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct GetReq {
-    workflow_id: String,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct SubmitSpiderReq {
-    /// 起始 URL（spider=种子页；llms=llms.txt 索引地址；direct=直接下载的文件 URL）
-    url: String,
-    /// 爬取模式：spider=页面爬取收集文件（默认）；llms=分析 llms.txt markdown 抽取链接批量采集（LLM 语料专用）；direct=直下该文件
-    #[serde(default)]
-    mode: Option<String>,
-    /// 文件扩展名过滤（小写不带点，如 ["pdf","zip"]；spider 模式用；缺省=常见文档/媒体/压缩包）
-    #[serde(default)]
-    patterns: Option<Vec<String>>,
-    /// 最多爬多少页 / llms 模式=最多采集多少链接（默认 10，上限 500）
-    #[serde(default)]
-    max_pages: Option<usize>,
-    /// R2 key 前缀（产物命名空间；默认从种子域名派生）
-    #[serde(default)]
-    key_prefix: Option<String>,
-    /// direct 模式：R2 目标 key（相对 downloads/ 前缀）
-    #[serde(default)]
-    key: Option<String>,
-    /// direct 模式：期望 sha256（hex）；不符则失败重试
-    #[serde(default)]
-    sha256: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct ListArtifactsReq {
-    /// R2 前缀（默认 downloads/ 全部产物）
-    #[serde(default)]
-    prefix: Option<String>,
-    /// 返回上限（默认 50）
-    #[serde(default)]
-    limit: Option<usize>,
 }
 
 /// stdio 模式（本地 MCP 调试；日志写 stderr）

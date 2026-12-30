@@ -8,6 +8,7 @@
 //! 恢复协调 = 代理各 worker 的 admin 路由，产物分享 = R2 presign。
 
 mod mcp;
+mod mcp_params;
 mod rest;
 mod sse;
 pub mod telemetry;
