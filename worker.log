@@ -1,4 +1,4 @@
-warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
-  |
-  = note: `#[warn(linker_messages)]` on by default
-
+[2m2026-12-29T11:22:14.956672Z[0m [32m INFO[0m [2mworker_core::app[0m[2m:[0m dbos launched [3mapp[0m[2m=[0m"worker-metrics" [3mversion[0m[2m=[0m"0.1.0"
+[2m2026-12-29T11:22:14.957707Z[0m [32m INFO[0m [2mworker_core::app[0m[2m:[0m admin route listening [3maddr[0m[2m=[0m0.0.0.0:3001
+[2m2026-12-29T11:22:14.959721Z[0m [32m INFO[0m [2mworker_core::poller[0m[2m:[0m poller started [3mtopics[0m[2m=[0m["metrics"] [3mgroup[0m[2m=[0mworker-metrics
+[2m2026-12-29T11:22:17.952013Z[0m [32m INFO[0m [2mworker_core::poller[0m[2m:[0m dispatched [3mworkflow[0m[2m=[0mmetrics-summary:metrics:0:0-5

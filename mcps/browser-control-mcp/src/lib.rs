@@ -166,6 +166,9 @@ async fn run_http(args: Args, secrets: secrets::Secrets, addr: String) -> std::p
     let allowed_hosts = parse_allowed_hosts(args.allowed_hosts.as_deref());
     let handler = build_handler(args, secrets);
     let shutdown = handler.shutdown_hook();
+    // /ui 聚合面先行抽出（下方 to_mcp_server_handler(self) 消费 handler，
+    // /ui 路由此后只依赖 UiFace——registry/default_session 自持）
+    let ui_face = handler.ui.clone();
     let server = rust_mcp_axum::create_axum_server(
         server_info::initialize_result(),
         handler.to_mcp_server_handler(),
@@ -181,6 +184,18 @@ async fn run_http(args: Args, secrets: secrets::Secrets, addr: String) -> std::p
             },
             ..Default::default()
         },
+    )
+    // hvperv:/ui 可视操作面——CDP screencast 旁路（chrome-ui-cdp-screencast
+    // 裁定）：静态页 + WS（帧下行/输入上行/租约仲裁）。守卫：自带 Origin
+    // 校验 + 可选 UI_TOKEN（/mcp 的 DnsRebindingOptions 不覆盖附加路由）。
+    .with_route(
+        "/ui",
+        axum::routing::get(crate::handler::ui::routes::serve_page),
+    )
+    .with_route(
+        "/ui/ws",
+        axum::routing::get(crate::handler::ui::routes::ws_upgrade)
+            .with_state(ui_face),
     );
     let served = tokio::select! {
         result = server.start() => result.map_err(|e| e.to_string()),

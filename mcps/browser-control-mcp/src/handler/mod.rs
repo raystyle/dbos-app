@@ -1,6 +1,7 @@
 pub(crate) mod audit;
 pub mod cdp_domains;
 pub mod chrome_instance;
+pub mod ui;
 pub(crate) mod css_styles;
 pub(crate) mod debugging;
 pub(crate) mod dialogs;
@@ -722,6 +723,8 @@ pub(crate) async fn resolve_target_in(
     // Two statements: the error type is not `Send` across an await.
     let session = handler.session(instance_id).await?;
     let target = session.target(tab_id).await?;
+    // 人机争用闸门在 BrowserSession::target_if_drawn（单收口，覆盖全部
+    // target 出口——navigate 走 target_to_load 的判例）
     match frame {
         None => Ok(target),
         Some(number) => {
@@ -906,6 +909,10 @@ pub(crate) struct BrowserSession {
     pub(crate) frames: frames::FrameTables,
     /// The files the instance's pages downloaded, and where (#77).
     pub(crate) downloads: Arc<Mutex<downloads::DownloadState>>,
+    /// hvperv:/ui 人机闸门钩子（(实例 id, UiLeases)；Registry::add_session
+    /// 时注入，OnceLock 单次设置——见 target_if_drawn 的闸门）。
+    pub(crate) lease_hook:
+        std::sync::OnceLock<(String, std::sync::Arc<crate::handler::ui::lease::UiLeases>)>,
 }
 
 impl BrowserSession {
@@ -950,6 +957,7 @@ impl BrowserSession {
             first_tab_pending: Default::default(),
             fallback_debugger: Default::default(),
             frames: Default::default(),
+            lease_hook: Default::default(),
             downloads: Default::default(),
         }
     }
@@ -1303,6 +1311,23 @@ impl BrowserSession {
         tab_id: Option<String>,
         refuse_crashed: bool,
     ) -> std::result::Result<cdp_domains::cdp_target::CdpTarget, CallToolError> {
+        // hvperv:人机争用闸门（用户裁定 2026-12-30：状态锁定）——/ui 上有人
+        // 持 controller 租约操作这个 tab 时，自动化让位（fail-fast；锁 3s
+        // 空窗自动过期放行）。单收口点：target/target_to_load 全过这里
+        // （navigate 走 target_to_load 判例）。/ui 自身不经此路径（UiHub
+        // 旁路），无自锁。
+        if let Some((instance, leases)) = self.lease_hook.get() {
+            let lease_tab = tab_id.clone().or_else(|| {
+                crate::util::sync::read(&self.tabs).active_tab_id.clone()
+            });
+            if let Some(lease_tab) = lease_tab
+                && leases.human_holds(&(instance.clone(), lease_tab)).await
+            {
+                return Err(CallToolError::from_message(
+                    "人类正在 /ui 操作这个 tab（controller 租约持有中，3s 无输入自动释放）；稍后重试",
+                ));
+            }
+        }
         let found = self.target_ignoring_dialogs(tab_id.clone()).await?;
         // Bound first: the error type is not `Send` across an await.
         let dialog = self.dialog_state(tab_id)?;
@@ -1466,6 +1491,8 @@ pub struct McpHandler {
     pub(crate) tool_groups: Vec<crate::cli::ToolGroup>,
     /// `--secrets`: masked in every tool outcome, typed by `<secret:NAME>`.
     pub(crate) secrets: crate::secrets::Secrets,
+    /// /ui 可视操作面（screencast 旁路流 + 人机租约仲裁）。
+    pub(crate) ui: Arc<ui::UiFace>,
 }
 
 /// The session of the default Chrome instance, launched in `pool`.
@@ -1638,7 +1665,10 @@ impl McpHandler {
             params.set_proxy(Some(proxy.clone()));
         }
         let pool = Arc::new(cdp_browser_lite::BrowserPool::new());
-        let registry = Arc::new(chrome_instance::registry::Registry::new(8)); // max 8 instances
+        let ui_leases = Arc::new(ui::lease::UiLeases::default());
+        let mut registry = chrome_instance::registry::Registry::new(8); // max 8 instances
+        registry.with_ui_leases(ui_leases.clone());
+        let registry = Arc::new(registry);
 
         let downloads_dir = options.upload.downloads_dir.as_deref();
         let session =
@@ -1662,6 +1692,9 @@ impl McpHandler {
             downloads_dir: None,
         };
 
+        // /ui 聚合面先建（registry/session 随后 move 进 Self 字段）
+        let ui_face = Arc::new(ui::UiFace::new(registry.clone(), session.clone(), port, ui_leases));
+
         Self {
             default_session: session,
             registry,
@@ -1676,6 +1709,7 @@ impl McpHandler {
             downloads_dir: options.upload.downloads_dir,
             tool_groups: options.tools.tool_groups,
             secrets: options.secrets,
+            ui: ui_face,
         }
     }
 
@@ -1692,7 +1726,10 @@ impl McpHandler {
             crate::cli::BrowserFlags::default(),
         );
         let pool = Arc::new(cdp_browser_lite::BrowserPool::new());
-        let registry = Arc::new(chrome_instance::registry::Registry::new(8));
+        let ui_leases = Arc::new(ui::lease::UiLeases::default());
+        let mut registry = chrome_instance::registry::Registry::new(8);
+        registry.with_ui_leases(ui_leases.clone());
+        let registry = Arc::new(registry);
 
         let session = Arc::new(BrowserSession::new(
             Arc::new(Mutex::new(chrome_instance::MockChromeManager::new(port))),
@@ -1703,6 +1740,8 @@ impl McpHandler {
         registry.register_descriptor(
             chrome_instance::registry::InstanceDescriptor::default_instance(port, vec![]),
         );
+
+        let ui_face = Arc::new(ui::UiFace::new(registry.clone(), session.clone(), port, ui_leases));
 
         Self {
             default_session: session,
@@ -1718,6 +1757,7 @@ impl McpHandler {
             downloads_dir: None,
             tool_groups: Vec::new(),
             secrets: Default::default(),
+            ui: ui_face,
         }
     }
 }

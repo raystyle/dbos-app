@@ -54,6 +54,8 @@ pub(crate) struct Registry {
     pub(crate) max_instances: std::sync::atomic::AtomicUsize,
     /// Set when the server starts shutting down: no tool may launch anything.
     closing: std::sync::atomic::AtomicBool,
+    /// hvperv:/ui 人机闸门的租约表（add_session 时注入各 session 的钩子）。
+    pub(crate) ui_leases: Option<std::sync::Arc<crate::handler::ui::lease::UiLeases>>,
 }
 
 impl Registry {
@@ -66,7 +68,16 @@ impl Registry {
             counter: std::sync::atomic::AtomicUsize::new(2), // start at 2 since "default" is 1 conceptually
             max_instances: std::sync::atomic::AtomicUsize::new(max_instances),
             closing: std::sync::atomic::AtomicBool::new(false),
+            ui_leases: None,
         }
+    }
+
+    /// hvperv:挂 /ui 租约表（服务器装配期一次性；UiFace 与闸门共享同一 Arc）。
+    pub(crate) fn with_ui_leases(
+        &mut self,
+        leases: std::sync::Arc<crate::handler::ui::lease::UiLeases>,
+    ) {
+        self.ui_leases = Some(leases);
     }
 
     /// Marks the server as shutting down (irreversible).
@@ -89,6 +100,12 @@ impl Registry {
         desc: InstanceDescriptor,
         session: Arc<BrowserSession>,
     ) -> Result<(), String> {
+        // hvperv:/ui 人机闸门钩子注入（OnceLock：同一 session 重复 add 幂等）
+        if let Some(leases) = &self.ui_leases {
+            let _ = session
+                .lease_hook
+                .set((desc.id.clone(), std::sync::Arc::clone(leases)));
+        }
         self.add_with(desc, |state, id| {
             state.sessions.insert(id, session);
         })
