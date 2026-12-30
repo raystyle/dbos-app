@@ -112,7 +112,9 @@ function renderTabs(tabs) {
     div.className = "tab" + (t.active ? " active" : "");
     div.innerHTML = `<span class="t">${esc(t.label || title(t.url))}</span><span class="x" title="关闭">×</span>`;
     div.onclick = (e) => { if (e.target.classList.contains("x")) { /* TODO close op */ } else if (!t.active) location.search = `?tab=${encodeURIComponent(t.id)}`; };
-    if (t.active) { curTab = t.id; $("url").value = t.url; }
+    // 不覆盖用户正在输入的地址（tabs 2s 周期回填会打架——输入中被清回
+    // about:blank 判例）
+    if (t.active) { curTab = t.id; if (document.activeElement !== $("url")) $("url").value = t.url; }
     el.appendChild(div);
   }
 }
