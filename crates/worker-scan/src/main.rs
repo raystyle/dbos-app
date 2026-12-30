@@ -58,9 +58,13 @@ struct ScanJob {
     /// 代理（compose 网络内默认 http://proxy-pool:8888）
     #[serde(default)]
     proxy: Option<String>,
-    /// 附加 httpx 探测项：tech/ip/tls/cdn/location/web-server/response-time
+    /// 附加 httpx 探测项：tech/ip/tls/cdn/location/web-server/response-time/follow
     #[serde(default)]
     extras: Vec<String>,
+    /// httpx 超时秒（默认 10——owner 裁定：默认 15s 拖慢实效速率，
+    /// 10s 平衡死目标快断与慢站误杀；job 可经 timeout_secs 覆盖）
+    #[serde(default)]
+    timeout_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +96,7 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         let job_id = format!("{wf_id}-job{ji}");
         let rate = job.rate.unwrap_or(5);
         let proxy = job.proxy.clone().unwrap_or_else(|| "http://proxy-pool:8888".into());
+        let timeout = job.timeout_secs.unwrap_or(10);
 
         // 逐块入流（用户裁定 2026-12-31：一次性归档不科学——批攒内存末把
         // 入流=热层零产出直到终局，长扫描崩溃=数据全迟）：每块 = httpx 批
@@ -112,7 +117,7 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
                     let (t, p, e) = (part_targets.clone(), proxy2.clone(), extras2.clone());
                     let (j, w) = (job2.clone(), wf2.clone());
                     async move {
-                        scan_chunk_stream(t, rate, p, e, j, w)
+                        scan_chunk_stream(t, rate, p, e, timeout, j, w)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -156,6 +161,7 @@ async fn scan_chunk_stream(
     rate: u32,
     proxy: String,
     extras: Vec<String>,
+    timeout_secs: u32,
     job_id: String,
     wf_id: String,
 ) -> Result<parse::ChunkStat, ScanError> {
@@ -197,6 +203,9 @@ async fn scan_chunk_stream(
         "-l".into(), list.to_string_lossy().into_owned(),
         "-proxy".into(), proxy.clone(),
         "-rl".into(), rate.to_string(),
+        // 超时调小（owner 裁定 2026-12-31：默认 15s → 10s——死目标快断，
+        // 实效速率从 ~1.8rps 恢复；job 可经 timeout_secs 覆盖）
+        "-timeout".into(), timeout_secs.to_string(),
         "-silent".into(), "-status-code".into(), "-title".into(),
     ];
     for e in &extras {
@@ -208,6 +217,8 @@ async fn scan_chunk_stream(
             "location" => args.push("-location".into()),
             "web-server" => args.push("-web-server".into()),
             "response-time" => args.push("-response-time".into()),
+            // 跟随重定向（301/302/307/308 → 终点状态+内容；缺省不跟随）
+            "follow" => args.push("-follow-redirects".into()),
             other => return Err(ScanError::Scan(format!("未知 extras: {other}"))),
         }
     }

@@ -54,9 +54,10 @@ def _api(method: str, path: str, body: dict | None = None, timeout: int = 30) ->
 
 # ---------------- 任务动词（submit / status / pause / resume / rerun） ----------------
 
-def submit(targets: list[str], rate: int = 5, extras: list[str] | None = None) -> dict:
+def submit(targets: list[str], rate: int = 5, extras: list[str] | None = None,
+           timeout_secs: int = 10) -> dict:
     """投递扫描任务（scan topic 经 control produce），返回含 workflow_id_hint。"""
-    body: dict = {"targets": targets, "rate": rate}
+    body: dict = {"targets": targets, "rate": rate, "timeout_secs": timeout_secs}
     if extras:
         body["extras"] = extras
     return _api("POST", "/api/v1/scan/jobs", body)

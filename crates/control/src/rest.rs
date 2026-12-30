@@ -238,6 +238,9 @@ struct ScanSubmitReq {
     extras: Vec<String>,
     #[serde(default)]
     proxy: Option<String>,
+    /// httpx 超时秒（缺省 10——owner 裁定）
+    #[serde(default)]
+    timeout_secs: Option<u32>,
 }
 
 async fn submit_scan(
@@ -250,7 +253,7 @@ async fn submit_scan(
     for e in &req.extras {
         if !matches!(
             e.as_str(),
-            "tech" | "ip" | "tls" | "cdn" | "location" | "web-server" | "response-time"
+            "tech" | "ip" | "tls" | "cdn" | "location" | "web-server" | "response-time" | "follow"
         ) {
             return Err((StatusCode::BAD_REQUEST, format!("未知 extras: {e}")));
         }
@@ -266,6 +269,9 @@ async fn submit_scan(
     }
     if let Some(p) = req.proxy.filter(|p| !p.trim().is_empty()) {
         m.insert("proxy".into(), json!(p));
+    }
+    if let Some(t) = req.timeout_secs {
+        m.insert("timeout_secs".into(), json!(t));
     }
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(

@@ -51,11 +51,11 @@ def cmd_submit(a):
                if l.strip() and not l.startswith("#")]
     if not targets:
         sys.exit("输入无目标")
-    # 旗标名（tech/rt/ip/tls/cdn）→ extras 值（control 侧 httpx 探测项）
+    # 旗标名（tech/rt/ip/tls/cdn/follow）→ extras 值（control 侧 httpx 探测项）
     flag_to_extra = {"tech": "tech", "rt": "response-time", "ip": "ip",
-                     "tls": "tls", "cdn": "cdn"}
+                     "tls": "tls", "cdn": "cdn", "follow": "follow"}
     extras = [v for f, v in flag_to_extra.items() if getattr(a, f)]
-    r = remote.submit(targets, rate=a.rate, extras=extras)
+    r = remote.submit(targets, rate=a.rate, extras=extras, timeout_secs=a.timeout)
     hint = r.get("workflow_id_hint") or r.get("offset")
     print(f"==> 已投递 {r.get('targets', len(targets))} 目标（预期工作流 {hint}）")
     print("==> px jobs 查实际 id / px watch 等终态")
@@ -180,8 +180,9 @@ def main(argv=None):
     s = sub.add_parser("submit", help="投递扫描任务")
     s.add_argument("file")
     s.add_argument("--rate", type=int, default=5)
+    s.add_argument("--timeout", type=int, default=10, help="httpx 超时秒（默认 10）")
     for f, h in [("tech", "技术栈"), ("rt", "响应时间"), ("ip", "IP/CNAME"),
-                 ("tls", "TLS"), ("cdn", "CDN")]:
+                 ("tls", "TLS"), ("cdn", "CDN"), ("follow", "跟随重定向")]:
         s.add_argument(f"--{f}", action="store_true", help=h)
     s.set_defaults(fn=cmd_submit)
 
