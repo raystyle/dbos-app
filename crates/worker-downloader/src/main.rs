@@ -438,6 +438,11 @@ fn download_on_dedicated_rt(
             )),
         }
     }
+    // 页面条目并入 ok（存量 bug 修复：此前 mem_items 被静默丢弃，
+    // 页面从未上传——upload 的 content 分支直传内存本体，path 不使用）
+    for it in mem_items {
+        ok.push((it, PathBuf::new()));
+    }
     Ok((ok, failures))
 }
 
