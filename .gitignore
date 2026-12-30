@@ -16,3 +16,4 @@
 .codegraph/
 mcps/browser-control-mcp/target/
 *.log
+px-data/

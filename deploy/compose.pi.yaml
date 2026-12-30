@@ -230,6 +230,29 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
+  worker-scan:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-scan
+    restart: unless-stopped
+    entrypoint: ["worker-scan"]
+    environment:
+      <<: *shared-env
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
+      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+      DBOS__VMID: pi-worker-scan-1
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      KAFKA_BOOTSTRAP: nisshi:9092
+      WORKER_ADMIN_PORT: "3006"
+      WORKER_TMP_DIR: /tmp/scan
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
+
   control:
     image: dbos-app-workers:latest
     container_name: dbos-control

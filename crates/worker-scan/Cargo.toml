@@ -1,0 +1,21 @@
+[package]
+name = "worker-scan"
+description = "httpx 批量探测 worker：DBOS 持久分块扫描（走代理池），结果 R2 归档 + 回执 topic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+object_store = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.10"
+
+[[bin]]
+name = "worker-scan"
+path = "src/main.rs"
