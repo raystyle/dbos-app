@@ -174,7 +174,25 @@ pub(crate) fn table() -> Vec<ToolEntry> {
     tools.extend(firefox_tools());
     tools.extend(network_tools());
     tools.extend(gated_tools());
+    tools.extend(userscript_tools());
     tools
+}
+
+/// 油猴脚本管理（dbos-app 增强：clean-chrome 内核级运行时的置场面；
+/// 不需要活浏览器连接，纯 profile 盘上操作）。
+fn userscript_tools() -> Vec<ToolEntry> {
+    use super::userscript::{
+        InstallUserscriptsTool as Install, ListUserscriptsTool as List,
+        RemoveUserscriptTool as Remove, SetUserscriptEnabledTool as SetEnabled,
+    };
+    use crate::backend::Capability;
+    const NONE: &[Capability] = &[];
+    vec![
+        entry!(Install, Gate::Always, NONE),
+        entry!(List, Gate::Always, NONE),
+        entry!(SetEnabled, Gate::Always, NONE),
+        entry!(Remove, Gate::Always, NONE),
+    ]
 }
 
 fn network_tools() -> Vec<ToolEntry> {

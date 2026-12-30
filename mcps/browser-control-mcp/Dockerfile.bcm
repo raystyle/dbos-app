@@ -1,8 +1,7 @@
-# browser-control-mcp（raultov 上游深度增强 fork，ai-ccoe 会话移交）
-# musl 交叉编译死路判例（zig ld 不认 vendored-openssl 的 GNU 旗标）→ pi-server 原生构建。
-# 构建（pi-server 原生 amd64，BuildKit 缓存后增量分钟级）：
-#   rsync 本目录到 pi-server:~/bcm-build/ 后：
-#   docker build -f Dockerfile.bcm -t bcm:0.18.0 ~/bcm-build
+# browser-control-mcp fork + clean-chrome(xred) 一体镜像（pi-server 原生构建）
+# 章程：fork 原生 --listen 取代 supergateway 桥；引擎钉 xred clean-chrome。
+# musl 交叉死路判例（zig ld 不认 vendored-openssl GNU 旗标）→ 本机 amd64 原生构建。
+# 构建：docker build -f Dockerfile.bcm -t bcm-fork:0.18.0 ~/bcm-build
 FROM rust:1.101 AS build
 RUN apt-get update && apt-get install -y libssl-dev pkg-config
 COPY . /src
@@ -12,13 +11,34 @@ RUN --mount=type=cache,target=/src/target \
     cargo build --release \
     && mkdir -p /out && cp target/release/browser-control-mcp /out/
 
-FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /tmp
-# 运行约定（章程）：CHROME_PATH=/opt/xred/chrome（宿主卷挂载）、HOME=/tmp（headless
-# user data dir 判例）、--listen 0.0.0.0:8080 --allowed-hosts（DNS-rebinding 防护）
+FROM debian:bookworm-slim
+# headless chrome 运行时依赖（supergateway 旧 Dockerfile.bcm xred 段同款清单）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libglib2.0-0 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 \
+      libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
+      libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
+      fonts-liberation fonts-noto-cjk ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# xred clean-chrome 定版（sha256 校验硬门）
+ARG XRED_URL=https://chrome.ohmygh.com/155.0.8059.39-xred-1.2.1/chromium-155.0.8059.39-xred-1.2.1-x86_64-unknown-linux-gnu.zip
+ARG XRED_SHA256=ec25361028232c08d4e375dd245d40f2c45f27bb4eb22e15ee45bba23974e4bf
+RUN curl -fsSL -o /tmp/xred.zip "$XRED_URL" \
+    && echo "${XRED_SHA256}  /tmp/xred.zip" | sha256sum -c - \
+    && mkdir -p /opt/xred && cd /opt/xred \
+    && unzip -qo /tmp/xred.zip \
+    && find . -mindepth 2 -name chrome -type f -exec cp -a {} /opt/xred/chrome \; \
+    && rm /tmp/xred.zip && chmod 0755 /opt/xred/chrome
+
 COPY --from=build /out/browser-control-mcp /usr/local/bin/browser-control-mcp
-ENV HOME=/tmp RUST_LOG=info
+
+# 判例：Chrome headless 需可写 HOME；下载目录；非 root
+RUN mkdir -p /data/downloads /tmp/.chrome-home \
+    && chmod a+rwX /data /tmp/.chrome-home
+ENV CHROME_PATH=/opt/xred/chrome HOME=/tmp/.chrome-home RUST_LOG=info
+USER 1000
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/browser-control-mcp"]
+# 原生 streamable HTTP（fork 的 run_http）；--allowed-hosts 部署时按面配
+ENTRYPOINT ["/usr/local/bin/browser-control-mcp", "--headless", "--listen", "0.0.0.0:8080", \
+    "--max-instances", "2", "--idle-timeout", "15", "--disable-dev-shm-usage", \
+    "--tool-groups", "network,storage", "--downloads-dir", "/data/downloads"]

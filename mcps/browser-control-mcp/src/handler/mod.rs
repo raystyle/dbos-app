@@ -5,6 +5,7 @@ pub(crate) mod css_styles;
 pub(crate) mod debugging;
 pub(crate) mod dialogs;
 pub(crate) mod downloads;
+pub(crate) mod userscript;
 pub(crate) mod evaluation;
 pub(crate) mod frames;
 pub(crate) mod insights;

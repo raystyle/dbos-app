@@ -1,0 +1,10 @@
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/icu_normalizer/428425d3b711b74b/out/icu_normalizer-428425d3b711b74b.d: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/properties.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/provider.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/uts46.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/icu_normalizer/428425d3b711b74b/out/libicu_normalizer-428425d3b711b74b.rlib: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/properties.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/provider.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/uts46.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/icu_normalizer/428425d3b711b74b/out/libicu_normalizer-428425d3b711b74b.rmeta: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/properties.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/provider.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/uts46.rs
+
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/lib.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/properties.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/provider.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/icu_normalizer-2.3.0/src/uts46.rs:
