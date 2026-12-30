@@ -27,7 +27,9 @@ services:
     deploy: {resources: {limits: {memory: 2g}}}
 
   nisshi:
-    image: ghcr.io/nisshi-io/nisshi:0.9.2
+    # v0.9.2 + Iceberg catalog 鉴权透传补丁（deploy/patches/nisshi-iceberg-catalog-token.patch）
+    # 对当前 parquet 模式零影响；CF Catalog token 建好后切 iceberg 子命令即可
+    image: nisshi-iceberg:0.9.2
     container_name: dbos-nisshi
     restart: unless-stopped
     command:
@@ -49,6 +51,9 @@ services:
       AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       AWS_REGION: auto
+      # Iceberg catalog 鉴权透传（补丁）：parquet 模式惰性；
+      # .env 填 CF_CATALOG_TOKEN=<Cloudflare API token> 后生效
+      ICEBERG_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
     volumes:
       - ./etc/schema:/schema:ro
     depends_on:

@@ -1,0 +1,33 @@
+--- a/nisshi-schema/src/lake/berg.rs
++++ b/nisshi-schema/src/lake/berg.rs
+@@ -86,6 +86,20 @@
+     vars().filter_map(|(k, v)| env_mapping(k.as_str()).map(|k| (k.to_owned(), v)))
+ }
+ 
++/// Catalog authentication props from the environment, for a REST catalog
++/// that requires authentication (Cloudflare Catalog for R2, for one).
++/// The catalog client sends the value of `ICEBERG_CATALOG_TOKEN` as
++/// `Authorization: Bearer <token>` on every request, and exchanges
++/// `ICEBERG_CATALOG_CREDENTIAL` (an OAuth2 `client_id:client_secret`)
++/// for a token. Without either, the catalog is used unauthenticated.
++fn env_catalog_auth_props() -> impl Iterator<Item = (String, String)> {
++    vars().filter_map(|(k, v)| match k.as_str() {
++        "ICEBERG_CATALOG_TOKEN" => Some(("token".to_owned(), v)),
++        "ICEBERG_CATALOG_CREDENTIAL" => Some(("credential".to_owned(), v)),
++        _ => None,
++    })
++}
++
+ #[derive(Clone, Debug, Default)]
+ pub struct Builder<C = PhantomData<Url>, L = PhantomData<Url>, R = PhantomData<Registry>> {
+     location: L,
+@@ -187,6 +201,9 @@
+             if let Some(wh) = warehouse {
+                 _ = props.insert(REST_CATALOG_PROP_WAREHOUSE.to_string(), wh);
+             }
++            for (k, v) in env_catalog_auth_props() {
++                _ = props.insert(k, v);
++            }
+             // iceberg-storage-opendal defaults to virtual-host-style S3
+             // addressing. The storage built into iceberg 0.8 used
+             // path-style, so keep path-style as the default rather than
