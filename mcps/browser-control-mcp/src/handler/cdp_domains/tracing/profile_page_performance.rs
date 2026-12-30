@@ -681,10 +681,7 @@ mod tests {
         use std::sync::Arc;
         // Given a browser that never announces Tracing.tracingComplete
         let port = crate::handler::cdp_domains::tests::spawn_mock_chrome_server().await;
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(tokio::sync::Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
         // When profiling with the cache disabled times out
         let params = serde_json::from_value(json!({"name": "profile_page_performance",
             "arguments": {"duration_ms": 500, "disable_cache": true}}))

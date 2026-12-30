@@ -1490,10 +1490,7 @@ pub(crate) mod tests {
     async fn test_navigate_handle() {
         let port = spawn_mock_chrome_server().await;
 
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "navigate",
@@ -1561,12 +1558,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_navigate_local_only_addresses() {
         use crate::handler::cdp_domains::tests::{fire_events_after, spawn_recording_mock};
-        let mut handler = McpHandler::new_test();
-        handler.flags.local = true;
         let mock = spawn_recording_mock().await;
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(mock.http_port)));
+        let mut handler = McpHandler::new_test_with_port(mock.http_port);
+        handler.flags.local = true;
 
         let local_urls = vec![
             "http://127.0.0.1:8080",
@@ -1661,10 +1655,7 @@ pub(crate) mod tests {
     async fn protocol_replies_are_json() {
         // Given a browser (mock) answering Page.navigate
         let port = spawn_mock_chrome_server().await;
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
         // When navigate is called
         let params: CallToolRequestParams = serde_json::from_value(
             json!({"name": "navigate", "arguments": {"url": "https://example.com"}}),

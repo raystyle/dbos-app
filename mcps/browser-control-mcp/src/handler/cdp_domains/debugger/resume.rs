@@ -124,10 +124,7 @@ mod tests {
     async fn test_resume_handle() {
         let port = spawn_mock_chrome_server().await;
 
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "resume",
@@ -153,10 +150,7 @@ mod tests {
     async fn pause_on_load_script_is_removed() {
         // Given a pause_on_load script recorded for the session page
         let port = spawn_mock_chrome_server().await;
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
         let session = handler.session(None).await.unwrap();
         session.debugger_state.lock().await.pause_on_load_script = Some("1".into());
         // When the agent resumes

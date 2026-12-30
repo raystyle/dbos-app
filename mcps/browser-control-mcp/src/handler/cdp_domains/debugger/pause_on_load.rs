@@ -183,10 +183,7 @@ mod tests {
         let port = spawn_mock_chrome_server().await;
 
         // Create a handler with a MockChromeManager that returns our mock server's port
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "pause_on_load",

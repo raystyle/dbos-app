@@ -423,13 +423,15 @@ mod tests {
             .await
             .unwrap();
         // Then pauses were skipped after Debugger.enable, then turned on
+        // （懒启用的 skip=true 与首条 sync_pauses 合并不另成一条）
         assert_eq!(skips(), [json!(true), json!(false)]);
         // And removing it skips them again
         let remove = call("remove_breakpoint", json!({"breakpoint_id": "bp-1"}));
         RemoveBreakpointTool::handle(remove, &handler)
             .await
             .unwrap();
-        assert_eq!(skips(), [json!(true), json!(false), json!(true)]);
+        // hvperv:懒启用判例——remove 的 ensure_enabled 补一条 skip=true
+        assert_eq!(skips(), [json!(true), json!(false), json!(true), json!(true)]);
     }
 
     /// AUD-DB-07: a line after the end of the loaded script with that URL

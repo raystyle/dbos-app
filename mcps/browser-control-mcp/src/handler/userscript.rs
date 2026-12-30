@@ -337,7 +337,7 @@ fn err<E: std::fmt::Display>(e: E) -> CallToolError {
 
 #[macros::mcp_tool(
     name = "install_userscripts",
-    description = "安装油猴脚本(.user.js 文件路径批)进浏览器 profile 的引擎脚本区;头解析// ==UserScript==(@name/@namespace/@match/@grant...),id 与引擎同构,幂等重装覆盖。需重启浏览器实例生效。",
+    description = "安装油猴脚本(.user.js 文件路径批)进浏览器 profile 的引擎脚本区;头解析// ==UserScript==(@name/@namespace/@match/@grant...),id 与引擎同构,幂等重装覆盖。需重启浏览器实例生效。Chrome only (not available on Firefox).",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -363,8 +363,8 @@ impl InstallUserscriptsTool {
 
 #[macros::mcp_tool(
     name = "list_userscripts",
-    description = "列出浏览器 profile 已安装的油猴脚本(id/name/namespace/enabled/position)。",
-    destructive_hint = false
+    description = "列出浏览器 profile 已安装的油猴脚本(id/name/namespace/enabled/position)。Chrome only (not available on Firefox).",
+    read_only_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
 pub struct ListUserscriptsTool {
@@ -386,7 +386,7 @@ impl ListUserscriptsTool {
 
 #[macros::mcp_tool(
     name = "set_userscript_enabled",
-    description = "启/停一个油猴脚本(id 前缀或 name 匹配);需重启浏览器实例生效。",
+    description = "启/停一个油猴脚本(id 前缀或 name 匹配);需重启浏览器实例生效。Chrome only (not available on Firefox).",
     destructive_hint = false
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]
@@ -413,7 +413,7 @@ impl SetUserscriptEnabledTool {
 
 #[macros::mcp_tool(
     name = "remove_userscript",
-    description = "删除一个油猴脚本(目录与册条目同删;id 前缀或 name 匹配);需重启浏览器实例生效。",
+    description = "删除一个油猴脚本(目录与册条目同删;id 前缀或 name 匹配);需重启浏览器实例生效。Chrome only (not available on Firefox).",
     destructive_hint = true
 )]
 #[derive(Debug, ::serde::Deserialize, ::serde::Serialize, macros::JsonSchema)]

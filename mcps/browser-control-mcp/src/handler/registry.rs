@@ -187,11 +187,14 @@ fn userscript_tools() -> Vec<ToolEntry> {
     };
     use crate::backend::Capability;
     const NONE: &[Capability] = &[];
+    const USERS: &[Capability] = &[Capability::Userscripts];
     vec![
-        entry!(Install, Gate::Always, NONE),
-        entry!(List, Gate::Always, NONE),
-        entry!(SetEnabled, Gate::Always, NONE),
-        entry!(Remove, Gate::Always, NONE),
+        // needs=Userscripts 能力：Firefox 明确 deny（capabilities.rs），矩阵
+        // ✗ + Limitations 列表自动成立（矩阵判例）
+        entry!(Install, Gate::Always, USERS),
+        entry!(List, Gate::Always, USERS),
+        entry!(SetEnabled, Gate::Always, USERS),
+        entry!(Remove, Gate::Always, USERS),
     ]
 }
 
@@ -1859,7 +1862,8 @@ The page reacted (the DOM changed) and settled after ",
         handler.flags.enable_webmcp = true;
         handler.tool_groups = vec![crate::cli::ToolGroup::All];
         let listed = names(listed_tools(&handler));
-        assert_eq!(listed.len(), 67);
+        // 67 base + 4 userscript（hvperv 油猴四工具）
+        assert_eq!(listed.len(), 71);
         assert!(listed.contains("restart_browser") && listed.contains("stop_browser"));
         assert!(!listed.contains("restart_chrome") && !listed.contains("stop_chrome"));
     }

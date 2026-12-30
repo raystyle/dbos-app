@@ -193,10 +193,7 @@ mod tests {
     async fn test_send_cdp_command_handle() {
         let port = spawn_mock_chrome_server().await;
 
-        let mut handler = McpHandler::new_test();
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "send_cdp_command",

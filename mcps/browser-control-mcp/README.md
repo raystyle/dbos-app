@@ -125,6 +125,12 @@ see the note.
 | `open_instance` | ✓ | partial | `features`, `copy_cookies` and `source_profile` are Chrome only |
 | `close_instance` | ✓ | ✓ | |
 | `list_instances` | ✓ | ✓ | each instance reports its `browser` and `capabilities` |
+| `list_profiles` | ✓ | ✓ | the named Chrome profiles on the server's machine |
+| `manage_userscript` | ✓ | ✗ | manages the userscripts of one instance's profile (install, list, enable, disable, remove, update, path); takes effect after that browser restarts |
+| `install_userscripts` | ✓ | ✗ | writes user scripts into a Chrome profile's engine script area (the engine injects them on navigation); needs a browser restart to take effect |
+| `list_userscripts` | ✓ | ✗ | reads the profile's script index |
+| `set_userscript_enabled` | ✓ | ✗ | turns one script on or off in the index |
+| `remove_userscript` | ✓ | ✗ | deletes a script's files and its index entry |
 | `restart_browser` | ✓ | ✓ | was `restart_chrome`; refused on a Chrome already running on the port (attached, not launched by the server); the new browser's first page is registered as a tab |
 | `stop_browser` | ✓ | ✓ | was `stop_chrome`; on an attached Chrome or Firefox it only disconnects (Firefox: ends the session), the browser keeps running and the reply says so |
 | `open_tab` | ✓ | ✓ | the new tab becomes the active one, in front; with `url`, that page is the tab's first history entry (on Chrome, `history.length` still counts the blank creation page when the page adds entries while loading: `pushState`, a script redirect) |
@@ -494,6 +500,9 @@ To debug JavaScript, add `--tool-groups debug` (see [Tool groups](#tool-groups))
 | `--local` | off | navigation limited to local addresses | same |
 | `--headless` | off | headless Chrome (also the default of `open_instance`'s `headless`) | headless Firefox (same) |
 | `--window-size <W>x<H>` | `1920x1080` | window of launched Chrome (`--window-size`) | window of launched Firefox (`--width`/`--height`) |
+| `--user-agent <UA>` | none (Chrome's own) | overrides the browser user agent (`--user-agent`): strip the `HeadlessChrome` token that anti-bot sites (x.com and the like) reject outright | overrides the browser user agent (`--user-agent`) |
+| `--listen <HOST:PORT>` | off (stdio) | streamable HTTP + SSE server on that address instead of stdio: the same tool surface over the network (Chrome runs where the server does) | same |
+| `--allowed-hosts <LIST>` | derived | DNS-rebinding guard for the HTTP server: comma-separated `host:port` list the `Host` header must match (with `--listen 0.0.0.0` give it explicitly: the SDK cannot derive it from a wildcard bind) | same |
 | `--host <HOST>` | `127.0.0.1` | debugging host | debugging host |
 | `--port <PORT>` | none (launch) | without it the default instance launches a Chrome of its own on a free port (`list_instances` shows it); with it, it attaches to the Chrome already running on that port, or launches one there (a remote `--host`, or `--user-profile`, attach on 9222 when no port is given) | ignored (use `--firefox-port`) |
 | `--max-instances <N>` | `8` | instance cap | shared with Chrome |
@@ -654,6 +663,7 @@ incompatible:
 - **TODO** `rust-mcp-sdk` 2.0: the server stays on 1.1.0 (MCP protocol
   2025-11-25). 2.0 moves to the stateless MCP protocol (2026-07-28), which
   today's MCP clients probably do not speak yet; upgrade once the clients do.
+- **TODO** Userscript tools on Firefox: `manage_userscript`, `install_userscripts`, `list_userscripts`, `set_userscript_enabled` and `remove_userscript` are Chrome only (the engine-level script runtime is a Chrome fork feature).
 - On Firefox, a reload with `disable_cache: true` bypasses the cache with
   `network.setCacheBehavior` (Firefox rejects `ignoreCache` on
   `browsingContext.reload`); a reload Firefox aborts with

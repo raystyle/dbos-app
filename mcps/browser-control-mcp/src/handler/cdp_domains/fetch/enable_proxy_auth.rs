@@ -357,11 +357,7 @@ mod tests {
     async fn test_enable_proxy_auth_handle() {
         let port = spawn_mock_chrome_server().await;
 
-        let mut handler = McpHandler::new_test();
-        handler.proxy.proxy_server = Some("http://proxy.example.com:8080".into());
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "enable_proxy_auth",
@@ -389,13 +385,11 @@ mod tests {
     async fn test_enable_proxy_auth_handle_with_cli_credentials() {
         let port = spawn_mock_chrome_server().await;
 
-        let mut handler = McpHandler::new_test();
+        let mut handler = McpHandler::new_test_with_port(port);
         handler.proxy.proxy_server = Some("http://proxy.example.com:8080".into());
         handler.proxy.proxy_username = Some("cli_user".into());
         handler.proxy.proxy_password = Some("cli_pass".into());
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = handler;
 
         let params: CallToolRequestParams = serde_json::from_value(json!({
             "name": "enable_proxy_auth",
@@ -416,11 +410,7 @@ mod tests {
     }
 
     fn proxy_handler(port: u16) -> McpHandler {
-        let mut handler = McpHandler::new_test();
-        handler.proxy.proxy_server = Some("http://proxy.example.com:8080".into());
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(Mutex::new(MockChromeManager::new(port)));
+        let handler = McpHandler::new_test_with_port(port);
         handler
     }
 

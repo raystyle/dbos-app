@@ -41,13 +41,10 @@ mod tests {
     /// anything is stopped.
     #[tokio::test]
     async fn attached_chrome_is_not_relaunched() {
-        let mut handler = McpHandler::new_test();
         let mut manager = MockChromeManager::new(9222);
         manager.set_running(true);
         manager.set_attached(true);
-        Arc::get_mut(&mut handler.default_session)
-            .unwrap()
-            .chrome_manager = Arc::new(tokio::sync::Mutex::new(manager));
+        let handler = McpHandler::new_test_with_manager(manager);
         let seed = crate::handler::chrome_instance::cookie_seed::test_seed();
         let error = relaunch_seeded(&handler.default_session, seed)
             .await
