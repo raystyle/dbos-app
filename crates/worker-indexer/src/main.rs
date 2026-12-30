@@ -43,13 +43,8 @@ fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
         let v = r.value.as_deref().ok_or("record without value")?;
         // OCF → [{key, value}]，取 value 记录
         let decoded = ocf_decode(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        for doc in decoded {
-            let value = doc
-                .get("value")
-                .cloned()
-                .ok_or_else(|| format!("offset {}: doc without value", r.offset))?;
-            docs.push(value);
-        }
+        // nisshi Avro 契约：value OCF 内就是记录本体（as_kafka_record 判例）
+        docs.extend(decoded);
     }
     Ok(BatchInput { docs })
 }

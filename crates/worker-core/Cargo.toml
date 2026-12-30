@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-apache-avro = "0.20"
+apache-avro = "0.22"  # 与 nisshi 对齐（OCF 跨版本判例）
 object_store = { workspace = true }
 polars = { workspace = true }
 tokio = { workspace = true }

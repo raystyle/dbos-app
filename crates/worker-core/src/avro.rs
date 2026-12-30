@@ -78,15 +78,13 @@ pub fn json_to_avro(schema: &Schema, json: &serde_json::Value) -> Result<AvroVal
     })
 }
 
-/// 一条消息文档 → 单记录 OCF 字节（codec 缺省 = null，Nisshi 契约）。
-pub fn ocf_encode(avsc: &str, doc: &serde_json::Value) -> Result<Vec<u8>, String> {
-    let schema =
-        Schema::parse_str(avsc).map_err(|e| format!("parse avsc: {e}"))?;
-    let value = json_to_avro(&schema, doc)?;
+/// 一条数据 → 单记录 OCF 字节（codec 缺省 = null，Nisshi 契约）。
+pub fn ocf_encode(schema: &Schema, doc: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let value = json_to_avro(schema, doc)?;
     if !value.validate(&schema) {
         return Err("avro value 不符合 schema".into());
     }
-    let mut w = AvroWriter::new(&schema, Vec::new());
+    let mut w = AvroWriter::new(&schema, Vec::new()).map_err(|e| format!("avro writer: {e}"))?;
     w.append(value).map_err(|e| format!("avro append: {e}"))?;
     w.into_inner().map_err(|e| format!("avro flush: {e}"))
 }
@@ -139,12 +137,35 @@ pub async fn produce_avro(
     if records.is_empty() {
         return Ok(());
     }
-    // 先全部编码（编码错不占协议面）
+    // nisshi Avro 契约（as_kafka_record 源码实证）：
+    // Kafka key = OCF(key 字段数据)、value = OCF(value 字段数据)——
+    // 两者按 avsc 对应字段的类型各自独立编码，非全文档一个 OCF
+    let root = Schema::parse_str(avsc).map_err(|e| PublishError::Encode(format!("parse avsc: {e}")))?;
+    let fields = match &root {
+        Schema::Record(rs) => &rs.fields,
+        _ => return Err(PublishError::Encode("avsc 顶层非 record".into())),
+    };
+    let key_schema = fields
+        .iter()
+        .find(|f| f.name == "key")
+        .map(|f| f.schema.clone())
+        .ok_or_else(|| PublishError::Encode("avsc 缺 key 字段".into()))?;
+    let value_schema = fields
+        .iter()
+        .find(|f| f.name == "value")
+        .map(|f| f.schema.clone())
+        .ok_or_else(|| PublishError::Encode("avsc 缺 value 字段".into()))?;
+
     let mut encoded = Vec::with_capacity(records.len());
     for (k, v) in &records {
-        let doc = serde_json::json!({ "key": k, "value": v });
-        let ocf = ocf_encode(avsc, &doc).map_err(PublishError::Encode)?;
-        encoded.push((k.clone(), ocf));
+        let key_ocf = k
+            .as_ref()
+            .map(|k| ocf_encode(&key_schema, &serde_json::json!(k)))
+            .transpose()
+            .map_err(PublishError::Encode)?
+            .map(bytes::Bytes::from);
+        let val_ocf = ocf_encode(&value_schema, v).map_err(PublishError::Encode)?;
+        encoded.push((key_ocf, val_ocf));
     }
 
     let url: url::Url = broker
@@ -158,14 +179,10 @@ pub async fn produce_avro(
         .map_err(|e| PublishError::Kafka(e.to_string()))?;
 
     let mut batch_builder = inflated::Batch::builder();
-    for (i, (key, ocf)) in encoded.iter().enumerate() {
-        let key_bytes = key
-            .as_ref()
-            .and_then(|k| serde_json::to_vec(k).ok())
-            .map(bytes::Bytes::from);
+    for (i, (key_bytes, ocf)) in encoded.iter().enumerate() {
         batch_builder = batch_builder.record(
             Record::builder()
-                .key(key_bytes)
+                .key(key_bytes.clone())
                 .value(Some(bytes::Bytes::from(ocf.clone())))
                 .offset_delta(i as i32),
         );
@@ -198,5 +215,21 @@ pub async fn produce_avro(
         .await
         .map_err(|e| PublishError::Kafka(e.to_string()))?;
     tracing::debug!(?resp, topic, "avro produce response");
+    // 分区级错误检查（连接成功≠接受——四定律；漏此检查=静默丢数据判例）
+    for tr in resp.responses.iter().flatten() {
+        for pr in tr.partition_responses.iter().flatten() {
+            if pr.error_code != 0 {
+                return Err(PublishError::Rejected {
+                    topic: tr.name.clone(),
+                    partition: pr.index,
+                    code: pr.error_code,
+                    message: pr
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "no message".into()),
+                });
+            }
+        }
+    }
     Ok(())
 }

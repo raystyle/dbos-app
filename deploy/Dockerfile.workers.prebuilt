@@ -1,0 +1,11 @@
+# 瘦镜像：本地 zigbuild 交叉编译产物直装（秒级出镜像，判例见 git log）
+# 前置：Mac 上 cargo zigbuild --release --target x86_64-unknown-linux-gnu
+#   产物拷 bins/ 目录，与 Dockerfile 同上下文：
+#   docker build -f Dockerfile.workers.prebuilt -t dbos-app-workers:0.4.0 .
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+# nushell 清洗引擎（windmill 同款 COPY --from 单二进制）
+COPY --from=ghcr.io/nushell/nushell:0.101.0-bookworm /usr/bin/nu /usr/local/bin/nu
+COPY bins/ /usr/local/bin/
+# 运行时约定：DBOS__VMID 必设（compose）、RUST_LOG=info
+ENV RUST_LOG=info POLARS_MAX_THREADS=4
