@@ -57,6 +57,10 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/workflows/{id}", get(get_workflow))
         .route("/api/v1/workflows/{id}/cancel", post(cancel_workflow))
         .route("/api/v1/workflows/{id}/resume", post(resume_workflow))
+        .route("/api/v1/workflows/{id}/rerun", post(rerun_workflow))
+        .route("/api/v1/scan/jobs", post(submit_scan))
+        .route("/api/v1/scan/results", get(scan_results))
+        .route("/api/v1/scan/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
         .route("/api/v1/admin/recover", post(recover))
         // SSE
@@ -96,7 +100,7 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
 async fn auth_mw(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    mut req: axum::http::Request<axum::body::Body>,
+    req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
     // IP ACL（生产必设：只允许我们的出口）
@@ -213,6 +217,164 @@ async fn resume_workflow(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "resumed": id })))
+}
+
+// ---------------- scan 任务面（px CLI 正位：控制全走 API 非 ssh，裁定 2026-12-31）----------------
+
+fn _now_millis() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|_| "0".to_owned())
+}
+
+/// 投递扫描任务（scan topic；worker-scan 持久执行）
+#[derive(Deserialize)]
+struct ScanSubmitReq {
+    targets: Vec<String>,
+    #[serde(default)]
+    rate: Option<u32>,
+    #[serde(default)]
+    extras: Vec<String>,
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
+async fn submit_scan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ScanSubmitReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.targets.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "targets 空".into()));
+    }
+    for e in &req.extras {
+        if !matches!(
+            e.as_str(),
+            "tech" | "ip" | "tls" | "cdn" | "location" | "web-server" | "response-time"
+        ) {
+            return Err((StatusCode::BAD_REQUEST, format!("未知 extras: {e}")));
+        }
+    }
+    // 只序列化有值字段——null 会挂 schema 校验（InvalidRecord 87 判例）
+    let mut m = serde_json::Map::new();
+    m.insert("targets".into(), json!(req.targets));
+    if let Some(r) = req.rate {
+        m.insert("rate".into(), json!(r));
+    }
+    if !req.extras.is_empty() {
+        m.insert("extras".into(), json!(req.extras));
+    }
+    if let Some(p) = req.proxy.filter(|p| !p.trim().is_empty()) {
+        m.insert("proxy".into(), json!(p));
+    }
+    let key = format!("px-{}", _now_millis());
+    let offset = worker_core::publish::produce_json(
+        &state.kafka_broker,
+        "scan",
+        0,
+        vec![(Some(key), serde_json::Value::Object(m))],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    // poller 单记录批的 workflow_id 可精确预判；并批时为 hint（px jobs 校正）
+    let hint = offset.map(|o| format!("scan:scan:0:{o}-{o}"));
+    Ok(Json(json!({
+        "submitted": true,
+        "targets": req.targets.len(),
+        "topic": "scan",
+        "offset": offset,
+        "workflow_id_hint": hint,
+        "hint": "px jobs 查实际 workflow_id / px watch 等终态"
+    })))
+}
+
+/// 重复任务：fork 全量重放（继承原 inputs 从 step 0 重跑，新 workflow_id）
+async fn rerun_workflow(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let forked = format!("{id}-rerun-{}", _now_millis());
+    let fork = dbos::Fork {
+        forked_id: Some(forked.as_str()),
+        ..dbos::Fork::new(id.as_str(), 0)
+    };
+    let handle = state
+        .client
+        .fork_with::<serde_json::Value, dbos::EngineOnly>(fork, dbos::ForkOptions::default())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "rerun": handle.workflow_id(),
+        "source": id,
+        "start_step": 0,
+        "hint": "全量重放（同 inputs 从头跑）；px jobs 查进度"
+    })))
+}
+
+/// 订阅任务结果（热层 scan-results Avro 流；--job 过滤 / offset 续订）
+#[derive(Deserialize)]
+struct ScanResultsQuery {
+    job: Option<String>,
+    offset: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn scan_results(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ScanResultsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let offset = q.offset.unwrap_or(0);
+    let recs = worker_core::consume::fetch_records(&state.kafka_broker, "scan-results", 0, offset, 500)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    // 末条 offset+1 = 续订游标（fetch 返回全部现存，px 据此续读）
+    let next_offset = recs.last().map(|r| r.offset + 1).unwrap_or(offset);
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for r in &recs {
+        if let Some(v) = &r.value {
+            rows.extend(
+                worker_core::avro::ocf_decode(v)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
+            );
+        }
+    }
+    if let Some(job) = &q.job {
+        rows.retain(|r| {
+            r.get("job_id").and_then(|v| v.as_str()) == Some(job.as_str())
+                || r.get("workflow_id").and_then(|v| v.as_str()) == Some(job.as_str())
+        });
+    }
+    let count = rows.len();
+    if let Some(l) = q.limit {
+        rows.truncate(l);
+    }
+    Ok(Json(json!({
+        "rows": rows, "count": count,
+        "scanned": recs.len(), "next_offset": next_offset,
+    })))
+}
+
+/// 任务回执（scan-done JSON topic 按 workflow_id 精确取）
+#[derive(Deserialize)]
+struct ScanReceiptQuery {
+    id: String,
+}
+
+async fn scan_receipt(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ScanReceiptQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let recs = worker_core::consume::fetch_records(&state.kafka_broker, "scan-done", 0, 0, 500)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    for r in recs.iter().rev() {
+        let Some(v) = &r.value else { continue };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(v) else { continue };
+        if val.get("workflow_id").and_then(|x| x.as_str()) == Some(q.id.as_str()) {
+            return Ok(Json(val));
+        }
+    }
+    Err((StatusCode::NOT_FOUND, format!("回执未到（任务未完成？）: {}", q.id)))
 }
 
 #[derive(Deserialize)]

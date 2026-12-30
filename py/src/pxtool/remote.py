@@ -1,58 +1,113 @@
-"""远程任务面：ssh 到 pi-server 投递 scan 任务 / 查 DBOS 状态。"""
+"""控制面：control REST API（http://pi-server:8800）。
+
+正位裁定（2026-12-31）：px 控制全走 API 非 ssh——submit/jobs/status/
+cancel/resume/rerun/receipts 全部 REST，结果订阅走 /api/v1/scan/results
+（热层 Avro 流经 control 解 OCF）。
+
+凭据：CONTROL_TOKEN 环境变量；缺省回落本地 `py/.env.local`
+（gitignore，CONTROL_TOKEN=... 形）。
+"""
 from __future__ import annotations
 
 import json
-import shlex
-import subprocess
+import os
+import sys
 import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 
-PI = "ubuntu@pi-server"
-PSQL = "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c"
-
-
-def _ssh(cmd: str, timeout: int = 60) -> str:
-    r = subprocess.run(
-        ["ssh", PI, cmd], capture_output=True, text=True, timeout=timeout, check=False
-    )
-    if r.returncode != 0:
-        raise SystemExit(f"ssh 失败: {r.stderr.strip()[:300]}")
-    return r.stdout.strip()
+CONTROL_URL = os.environ.get("CONTROL_URL", "http://pi-server:8800")
 
 
-def submit(targets: list[str], rate: int = 5, extras: list[str] | None = None) -> str:
-    """投递 scan 任务（经 nisshi），返回投递回执行。
+def _token() -> str | None:
+    t = os.environ.get("CONTROL_TOKEN")
+    if t:
+        return t
+    # 本地凭据文件（不入 git；形 CONTROL_TOKEN=xxx）
+    p = Path(__file__).resolve().parents[2] / ".env.local"
+    if p.exists():
+        for line in p.read_text().splitlines():
+            if line.startswith("CONTROL_TOKEN="):
+                return line.split("=", 1)[1].strip()
+    return None
 
-    判例：payload 一律 base64 过 ssh——嵌套引号（shlex.quote 单引号 ×
-    sh -c '...' 外层单引号）必打穿（Unterminated quoted string 判例）。
-    """
-    import base64
-    payload = json.dumps(
-        {"key": f"px-{int(time.time())}",
-         "value": {"targets": targets, "rate": rate, "extras": extras or []}},
-        ensure_ascii=False,
-    )
-    b64 = base64.b64encode(payload.encode()).decode()
-    cmd = (f"docker exec dbos-nisshi sh -c "
-           f"\"echo {b64} | base64 -d | nisshi cat produce scan -\"")
-    return _ssh(cmd)
+
+def _api(method: str, path: str, body: dict | None = None, timeout: int = 30) -> dict:
+    req = urllib.request.Request(CONTROL_URL + path, method=method)
+    t = _token()
+    if t:
+        req.add_header("Authorization", f"Bearer {t}")
+    data = json.dumps(body).encode() if body is not None else None
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, data, timeout=timeout) as r:
+            txt = r.read().decode()
+            return json.loads(txt) if txt else {}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        sys.exit(f"API {e.code} {method} {path}: {detail}")
+    except urllib.error.URLError as e:
+        sys.exit(f"API 不可达 {CONTROL_URL}（vpn/服务挂？）: {e.reason}")
+
+
+# ---------------- 任务动词（submit / status / pause / resume / rerun） ----------------
+
+def submit(targets: list[str], rate: int = 5, extras: list[str] | None = None) -> dict:
+    """投递扫描任务（scan topic 经 control produce），返回含 workflow_id_hint。"""
+    body: dict = {"targets": targets, "rate": rate}
+    if extras:
+        body["extras"] = extras
+    return _api("POST", "/api/v1/scan/jobs", body)
 
 
 def jobs(limit: int = 10) -> list[tuple[str, str]]:
     """[(workflow_id, status)] 最近扫描工作流。"""
-    out = _ssh(f"{PSQL} \"SELECT workflow_uuid, status FROM workflow_status "
-               f"WHERE workflow_uuid LIKE 'scan:%' "
-               f"ORDER BY created_at DESC LIMIT {limit}\"")
-    return [tuple(l.split("|")) for l in out.splitlines() if "|" in l]
+    v = _api("GET", f"/api/v1/workflows?prefix=scan:&limit={limit}")
+    return [(r["workflow_id"], r["status"]) for r in v.get("workflows", [])]
 
 
 def status(wf_id: str) -> str:
-    return _ssh(f"{PSQL} \"SELECT status FROM workflow_status "
-               f"WHERE workflow_uuid='{wf_id}'\"")
+    return _api("GET", f"/api/v1/workflows/{wf_id}").get("status", "?")
 
 
 def error_of(wf_id: str) -> str:
-    return _ssh(f"{PSQL} \"SELECT LEFT(error, 400) FROM operation_outputs "
-               f"WHERE workflow_uuid='{wf_id}' AND error IS NOT NULL\"")
+    return _api("GET", f"/api/v1/workflows/{wf_id}").get("error") or "（无错误详情）"
+
+
+def pause(wf_id: str) -> dict:
+    """暂停 = DBOS cancel（步进边界停，可 resume 续）。"""
+    return _api("POST", f"/api/v1/workflows/{wf_id}/cancel")
+
+
+def resume(wf_id: str) -> dict:
+    return _api("POST", f"/api/v1/workflows/{wf_id}/resume")
+
+
+def rerun(wf_id: str) -> dict:
+    """重复任务 = fork 全量重放（同 inputs 从 step 0 重跑，新 workflow_id）。"""
+    return _api("POST", f"/api/v1/workflows/{wf_id}/rerun")
+
+
+def receipt(wf_id: str) -> dict | None:
+    """scan-done 回执（汇总元数据）；未到（任务未完成）返回 None。"""
+    try:
+        return _api("GET", f"/api/v1/scan/receipts?id={wf_id}")
+    except SystemExit:
+        return None
+
+
+# ---------------- 结果订阅（热层流经 control） ----------------
+
+def results(job: str | None = None, offset: int = 0, limit: int | None = None) -> dict:
+    """订阅任务结果：{rows, count, next_offset}。job 支持 job_id 或 workflow_id。"""
+    q = f"?offset={offset}"
+    if job:
+        q += f"&job={job}"
+    if limit:
+        q += f"&limit={limit}"
+    return _api("GET", f"/api/v1/scan/results{q}", timeout=60)
 
 
 def watch(wf_id: str, poll_s: int = 5, on_tick=None) -> str:
@@ -61,8 +116,8 @@ def watch(wf_id: str, poll_s: int = 5, on_tick=None) -> str:
         st = status(wf_id)
         if st == "SUCCESS":
             return st
-        if st == "ERROR":
-            print(f"ERROR: {error_of(wf_id)}")
+        if st in ("ERROR", "CANCELLED"):
+            print(f"\n{st}: {error_of(wf_id)}")
             return st
         if on_tick:
             on_tick(st)

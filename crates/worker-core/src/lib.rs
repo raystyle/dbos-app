@@ -20,6 +20,7 @@ pub mod app;
 pub mod avro;
 pub mod compute;
 pub mod config;
+pub mod consume;
 pub mod poller;
 pub mod publish;
 pub mod r2;

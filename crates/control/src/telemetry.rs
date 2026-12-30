@@ -31,18 +31,17 @@ pub async fn overview(State(state): State<std::sync::Arc<AppState>>) -> Json<Val
 }
 
 async fn workflow_stats(state: &AppState) -> Value {
-    let mut rows = Vec::new();
     // DBOS client 分页拉全量状态行（量级可控；后续可换 SQL 直聚）
-    match state
+    let rows = match state
         .client
         .list_workflows(&WorkflowFilter {
             ..Default::default()
         })
         .await
     {
-        Ok(all) => rows = all,
+        Ok(all) => all,
         Err(e) => return json!({"error": e.to_string()}),
-    }
+    };
     let mut by_status: std::collections::BTreeMap<String, u64> = Default::default();
     let mut by_app: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>> =
         Default::default();

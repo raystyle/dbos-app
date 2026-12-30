@@ -18,7 +18,7 @@ use nisshi_sans_io::produce_response::ProduceResponse;
 use nisshi_sans_io::{
     Ack, ProduceRequest,
     produce_request::{PartitionProduceData, TopicProduceData},
-    record::{deflated, inflated, Record},
+    record::{inflated, Record},
 };
 
 /// serde_json → avro Value（按 schema 递归；支持 nisshi 消息文档所需类型面）。
@@ -85,7 +85,7 @@ pub fn ocf_encode(schema: &Schema, doc: &serde_json::Value) -> Result<Vec<u8>, S
         return Err("avro value 不符合 schema".into());
     }
     let mut w = AvroWriter::new(&schema, Vec::new()).map_err(|e| format!("avro writer: {e}"))?;
-    w.append(value).map_err(|e| format!("avro append: {e}"))?;
+    w.append_value(value).map_err(|e| format!("avro append: {e}"))?;
     w.into_inner().map_err(|e| format!("avro flush: {e}"))
 }
 

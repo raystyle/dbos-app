@@ -10,7 +10,7 @@ use nisshi_sans_io::produce_response::ProduceResponse;
 use nisshi_sans_io::{
     Ack, ProduceRequest,
     produce_request::{PartitionProduceData, TopicProduceData},
-    record::{Record, deflated, inflated},
+    record::{Record, inflated},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -32,14 +32,16 @@ pub enum PublishError {
 
 /// 向 topic 发布 JSON 记录（key 可选）。每记录一个 batch。
 /// at-least-once：调用方（DBOS step）重试安全，幂等性由消费端按确定性 key 去重。
+/// 返回末条记录的 offset（单分区单批语义；调用方可据此预判 poller 派生的
+/// workflow_id `<prefix>:<topic>:<part>:<o>-<o>`）。
 pub async fn produce_json(
     broker: &str,
     topic: &str,
     partition: i32,
     records: Vec<(Option<String>, serde_json::Value)>,
-) -> Result<(), PublishError> {
+) -> Result<Option<i64>, PublishError> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let url: url::Url = broker
         .parse()
@@ -97,7 +99,8 @@ pub async fn produce_json(
         .map_err(|e| PublishError::Kafka(e.to_string()))?;
     tracing::debug!(?resp, topic, "produce response");
 
-    // 分区级错误检查（连接成功≠接受）
+    // 分区级错误检查（连接成功≠接受）+ 末条 offset 回传
+    let mut last_offset = None;
     for tr in resp.responses.iter().flatten() {
         for pr in tr.partition_responses.iter().flatten() {
             if pr.error_code != 0 {
@@ -111,7 +114,9 @@ pub async fn produce_json(
                         .unwrap_or_else(|| "no message".into()),
                 });
             }
+            // 批 base_offset = 首条 offset；末条 = base + count - 1
+            last_offset = Some(pr.base_offset + (records.len() as i64 - 1));
         }
     }
-    Ok(())
+    Ok(last_offset)
 }
