@@ -1,0 +1,18 @@
+[package]
+name = "worker-cleaner"
+description = "清洗 worker：消费原始产物回执 → nushell 脚本清洗（git 权威源 + 挂载现读，热更新）→ 清洗产物落 R2 cleaned/ → 回执 cleaned-done"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+object_store = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.10"

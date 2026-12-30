@@ -120,6 +120,33 @@ services:
       proxy-pool: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g}}}
 
+  worker-cleaner:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-cleaner
+    restart: unless-stopped
+    entrypoint: ["worker-cleaner"]
+    environment:
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
+      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+      DBOS__VMID: pi-worker-cleaner-1
+      KAFKA_BROKER: tcp://nisshi:9092
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      WORKER_ADMIN_PORT: "3003"
+      WORKER_TMP_DIR: /tmp/clean
+      # 清洗脚本：git 权威源 deploy/scripts/clean/ → 卷挂载 → 每次执行现读（改脚本下个任务即生效）
+      CLEAN_SCRIPT: /scripts/html-to-text.nu
+    volumes:
+      - ./deploy/scripts/clean:/scripts:ro
+      - cleantmp:/tmp/clean
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 1g}}}
+
   control:
     image: dbos-app-workers:latest
     container_name: dbos-control
@@ -209,4 +236,5 @@ services:
 volumes:
   pgdata:
   dltmp:
+  cleantmp:
   qwdata:

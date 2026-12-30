@@ -1,0 +1,25 @@
+{
+  "title": "CleanReceipt",
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._/-]*$"
+    },
+    "value": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string"},
+        "raw_key": {"type": "string"},
+        "cleaned_key": {"type": "string"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"type": "string"},
+        "title": {"type": "string"},
+        "chars": {"type": "integer", "minimum": 0},
+        "script": {"type": "string"},
+        "workflow_id": {"type": "string"}
+      },
+      "required": ["url", "raw_key", "cleaned_key", "bytes", "sha256", "title", "chars", "script", "workflow_id"]
+    }
+  }
+}
