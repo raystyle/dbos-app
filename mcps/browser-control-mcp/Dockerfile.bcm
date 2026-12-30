@@ -1,0 +1,24 @@
+# browser-control-mcp（raultov 上游深度增强 fork，ai-ccoe 会话移交）
+# musl 交叉编译死路判例（zig ld 不认 vendored-openssl 的 GNU 旗标）→ pi-server 原生构建。
+# 构建（pi-server 原生 amd64，BuildKit 缓存后增量分钟级）：
+#   rsync 本目录到 pi-server:~/bcm-build/ 后：
+#   docker build -f Dockerfile.bcm -t bcm:0.18.0 ~/bcm-build
+FROM rust:1.101 AS build
+RUN apt-get update && apt-get install -y libssl-dev pkg-config
+COPY . /src
+WORKDIR /src
+RUN --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release \
+    && mkdir -p /out && cp target/release/browser-control-mcp /out/
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /tmp
+# 运行约定（章程）：CHROME_PATH=/opt/xred/chrome（宿主卷挂载）、HOME=/tmp（headless
+# user data dir 判例）、--listen 0.0.0.0:8080 --allowed-hosts（DNS-rebinding 防护）
+COPY --from=build /out/browser-control-mcp /usr/local/bin/browser-control-mcp
+ENV HOME=/tmp RUST_LOG=info
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/browser-control-mcp"]
