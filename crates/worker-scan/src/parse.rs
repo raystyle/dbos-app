@@ -41,8 +41,10 @@ impl ScanRow {
             job_id: job_id.to_owned(), workflow_id: wf_id.to_owned(),
         };
         for f in bracket_fields(line) {
-            if f.chars().all(|c| c.is_ascii_digit()) && !f.is_empty() {
-                row.status = f.parse().unwrap_or(0);
+            if is_status_field(&f) {
+                // 单状态 "200" 或跟随链 "302,200"（-follow-redirects 输出
+                // 各跳状态链）——终态=链末
+                row.status = f.rsplit(',').next().and_then(|s| s.parse().ok()).unwrap_or(0);
             } else if let Some(ms) = parse_time_ms(&f) {
                 row.rt_ms = ms;
             } else if f.contains(',') || f.contains("HTTP") {
@@ -69,6 +71,12 @@ fn bracket_fields(line: &str) -> Vec<String> {
         }
     }
     fields
+}
+
+/// 状态字段：单状态 "200" 或跟随链 "302,200"（全数字逗号链）
+fn is_status_field(f: &str) -> bool {
+    !f.is_empty()
+        && f.split(',').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// httpx 响应时间字段两种单位（"821.654023ms" / "1.328358445s"）→ 毫秒。
@@ -204,6 +212,17 @@ https://old.gov [403] [Forbidden]
         assert_eq!(x.rt_ms, 1328.358445);
         assert!(x.techs.contains("Arkose Labs"));
         assert_eq!(rs[2].rt_ms, 0.0); // 未测=0 判例
+    }
+
+    #[test]
+    fn row_parse_follow_chain_status() {
+        // -follow-redirects 输出：各跳状态链 [302,200]——终态=链末，
+        // 勿误判为 techs（逗号判据的已知坑）
+        let rs = rows("http://a.io:8787 [302,200] [ARTEX] [Nginx:1.24.0,Ubuntu]\n");
+        let r = &rs[0];
+        assert_eq!(r.status, 200);
+        assert_eq!(r.title, "ARTEX");
+        assert_eq!(r.techs, "Nginx:1.24.0,Ubuntu");
     }
 
     #[test]
