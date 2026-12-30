@@ -27,8 +27,8 @@ services:
     deploy: {resources: {limits: {memory: 2g}}}
 
   nisshi:
-    # v0.9.2 + Iceberg catalog 鉴权透传补丁（deploy/patches/nisshi-iceberg-catalog-token.patch）
-    # 对当前 parquet 模式零影响；CF Catalog token 建好后切 iceberg 子命令即可
+    # v0.9.2 + Iceberg catalog 双补丁（token 透传 + vended-credentials 模式）
+    # deploy/patches/nisshi-iceberg-catalog-token.patch
     image: nisshi-iceberg:0.9.2
     container_name: dbos-nisshi
     restart: unless-stopped
@@ -38,7 +38,13 @@ services:
       - postgres://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/nisshi
       - --schema-registry
       - file:///schema
-      - parquet
+      # 湖写走 Cloudflare Basin Catalog（Iceberg 表）；
+      # 历史散 parquet（downloads-done/ 前缀）保留不动，两套并存可读
+      - iceberg
+      - --catalog
+      - https://catalog.cloudflarestorage.com/${R2_ACCOUNT_ID}/${R2_BUCKET:-dbos-app-data}
+      - --warehouse
+      - ${R2_ACCOUNT_ID}_${R2_BUCKET:-dbos-app-data}
       - --location
       - s3://${R2_BUCKET:-dbos-app-data}
     environment:
@@ -47,13 +53,16 @@ services:
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
       # 客户端被广告到的自地址（默认 127.0.0.1 → 容器各自 localhost 拒连）
       ADVERTISED_LISTENER_URL: tcp://nisshi:9092
+      # 静态 key 仅作非 vended catalog 的兜底；Basin 模式下被 VENDED 开关旁路
       AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       AWS_REGION: auto
-      # Iceberg catalog 鉴权透传（补丁）：parquet 模式惰性；
-      # .env 填 CF_CATALOG_TOKEN=<Cloudflare API token> 后生效
+      # Basin catalog Bearer 鉴权（补丁透传）
       ICEBERG_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
+      # vended-credentials 模式（补丁）：不注入静态 S3 props，
+      # 让 Basin loadTable 响应自带的临时凭据生效
+      ICEBERG_CATALOG_VENDED: "1"
     volumes:
       - ./etc/schema:/schema:ro
     depends_on:

@@ -13,7 +13,6 @@
         "key": {"type": ["string", "null"]},
         "bytes": {"type": "integer", "minimum": 0},
         "sha256": {"type": ["string", "null"]},
-        "etag": {"type": ["string", "null"]},
         "presigned_url": {"type": ["string", "null"]},
         "workflow_id": {"type": ["string", "null"]}
       },

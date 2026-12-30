@@ -21,7 +21,26 @@
  #[derive(Clone, Debug, Default)]
  pub struct Builder<C = PhantomData<Url>, L = PhantomData<Url>, R = PhantomData<Registry>> {
      location: L,
-@@ -187,6 +201,9 @@
+@@ -182,11 +196,27 @@
+                 catalog.to_string()
+             };
+ 
+-            let mut props: HashMap<String, String> = env_s3_props().collect();
++            // Cloudflare Basin Catalog vends SigV4 credentials (access key,
++            // secret, endpoint, addressing) in the loadTable/createTable
++            // response config, and its managed `__r2_data_catalog/` prefix
++            // rejects static bucket keys. iceberg-catalog-rest 0.10 merges
++            // that response config BEFORE the client's own props, so client
++            // props override the vended credentials. In vended mode
++            // (`ICEBERG_CATALOG_VENDED`) take no S3 props from the
++            // environment and let the catalog's table config carry them.
++            let vended = env_var_is_truthy("ICEBERG_CATALOG_VENDED");
++            let mut props: HashMap<String, String> = if vended {
++                HashMap::new()
++            } else {
++                env_s3_props().collect()
++            };
+             _ = props.insert(REST_CATALOG_PROP_URI.to_string(), uri);
              if let Some(wh) = warehouse {
                  _ = props.insert(REST_CATALOG_PROP_WAREHOUSE.to_string(), wh);
              }
@@ -31,3 +50,34 @@
              // iceberg-storage-opendal defaults to virtual-host-style S3
              // addressing. The storage built into iceberg 0.8 used
              // path-style, so keep path-style as the default rather than
+@@ -199,7 +229,7 @@
+             // S3-compatible stores) needs a way to opt out, so honour the
+             // same env var nisshi's own object_store S3 clients already
+             // read via `from_env()`.
+-            if !env_var_is_truthy("AWS_VIRTUAL_HOSTED_STYLE_REQUEST") {
++            if !vended && !env_var_is_truthy("AWS_VIRTUAL_HOSTED_STYLE_REQUEST") {
+                 _ = props
+                     .entry(S3_PATH_STYLE_ACCESS.to_string())
+                     .or_insert_with(|| "true".to_string());
+--- a/nisshi-schema/src/json/arrow.rs
++++ b/nisshi-schema/src/json/arrow.rs
+@@ -109,6 +109,19 @@
+ 
+             Value::Object(object) => object
+                 .iter()
++                // A property the schema does not declare takes no column
++                // (docs/data-lake.md). Skip it here: building an Arrow field
++                // for it leaves the field without a field id, which the
++                // Iceberg writer rejects ("Field id not found in metadata")
++                // and which leaks record-dependent columns into Parquet.
++                .filter(|(k, _)| {
++                    let child_path = {
++                        let mut path = Vec::from(path);
++                        path.push(k.as_str());
++                        path.join(".")
++                    };
++                    self.ids.contains_key(child_path.as_str())
++                })
+                 .map(|(k, v)| {
+                     let child_path = {
+                         let mut path = Vec::from(path);
