@@ -256,6 +256,12 @@ impl LaunchParams {
             .connect_timeout(std::time::Duration::from_secs(10))
             .command_timeout(std::time::Duration::from_secs(10))
             .startup_timeout(std::time::Duration::from_secs(10));
+        // hvperv:UA 覆盖（--user-agent）——HeadlessChrome 字样是反爬站
+        // （X 等）的一票否决标记，new headless 在 155 仍带它。
+        // 只在非空时设（空串会真把 UA 覆盖成空）。
+        if let Some(ua) = self.browser.user_agent.as_deref().filter(|u| !u.trim().is_empty()) {
+            builder = builder.user_agent(ua);
+        }
         // hvperv:chrome_path 只在显式非空时透传。空串会让 cdp-browser-lite
         // 把 Some("") 当显式路径、短路它自己的 discovery 直接 spawn 空路径
         // (默认实例懒启动 "failed to spawn ''" 的根因)。

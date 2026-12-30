@@ -186,6 +186,8 @@ impl OpenInstanceTool {
             enable_automation: false,
             user_profile: false,
             window_size: handler.base_params.browser.window_size,
+            // hvperv:UA 覆盖继承服务器级 --user-agent
+            user_agent: handler.base_params.browser.user_agent.clone(),
         };
         let mut params = LaunchParams::new("127.0.0.1".into(), self.port, browser);
         // hvperv:自定义端口语义 = LaunchMode::Auto(端口已有 Chrome → attach;

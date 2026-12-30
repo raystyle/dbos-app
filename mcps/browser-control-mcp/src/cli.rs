@@ -167,7 +167,7 @@ pub struct FirefoxArgs {
 }
 
 /// Launch flags shared by every browser instance.
-#[derive(clap::Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserFlags {
     /// Run Chrome in headless mode (no GUI). Required for Docker environments.
     #[arg(long)]
@@ -186,6 +186,11 @@ pub struct BrowserFlags {
     /// Firefox alike, headless too; an attached browser keeps its window).
     #[arg(long, default_value = "1920x1080", value_name = "WxH", value_parser = WindowSize::parse)]
     pub window_size: WindowSize,
+
+    /// hvperv:Override the browser user agent (e.g. to strip "HeadlessChrome",
+    /// a first-vote-down UA marker used by anti-scraping sites like X).
+    #[arg(long, value_name = "UA")]
+    pub user_agent: Option<String>,
 }
 
 /// A browser window size. The same on both browsers, so pages lay out alike

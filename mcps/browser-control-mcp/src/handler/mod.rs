@@ -1658,7 +1658,7 @@ impl McpHandler {
 
     pub fn new_with_params(options: HandlerParams) -> Self {
         let mut params =
-            chrome_instance::launch::LaunchParams::new(options.host, options.port, options.browser);
+            chrome_instance::launch::LaunchParams::new(options.host, options.port, options.browser.clone());
         let port = params.configured_port();
         params.set_enable_webmcp(options.server.enable_webmcp);
         if let Some(proxy) = &options.proxy.proxy_server {
