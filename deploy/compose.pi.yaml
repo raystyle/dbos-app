@@ -1,3 +1,7 @@
+# 共享环境块（YAML merge）：TZ 统一中国时间等
+x-shared-env: &shared-env
+  TZ: Asia/Shanghai
+
 # pi-server 生产栈（x86_64 / 4C / 15Gi）
 # 用法（pi-server 上）：
 #   docker compose -f deploy/compose.pi.yaml up -d --wait
@@ -12,7 +16,7 @@ services:
     container_name: dbos-postgres
     restart: unless-stopped
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       POSTGRES_USER: dbos
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
       POSTGRES_DB: dbos
@@ -49,7 +53,7 @@ services:
       - --location
       - s3://${R2_BUCKET:-dbos-app-data}
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       DBOS_PG_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -82,7 +86,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-metrics"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -105,7 +109,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-downloader"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -139,7 +143,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-cleaner"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -167,7 +171,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-indexer"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-indexer-1
       KAFKA_BROKER_URL: tcp://nisshi:9092
@@ -189,7 +193,7 @@ services:
     ports:
       - "8800:8800"   # 唯一对外端口（REST/MCP/SSE）
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
@@ -215,7 +219,7 @@ services:
     container_name: dbos-openobserve
     restart: unless-stopped
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       ZO_ROOT_USER_EMAIL: ${OO_ROOT_USER_EMAIL:-root@dbos.local}
       ZO_ROOT_USER_PASSWORD: ${OO_ROOT_USER_PASSWORD:-dbos-dev-password}
       ZO_DATA_DIR: /data
@@ -223,13 +227,31 @@ services:
       - oodata:/data
     deploy: {resources: {limits: {memory: 2g}}}
 
+  # OO distroless 无探针工具判例：sidecar 共享其网络名空间做健康检查，
+  # 下游（vector 等）挂本服务 service_healthy（两坑一起解）
+  oo-probe:
+    image: busybox:1.37
+    container_name: dbos-oo-probe
+    restart: unless-stopped
+    network_mode: "service:openobserve"
+    command: ["sleep", "infinity"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:5080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 5s
+    environment:
+      <<: *shared-env
+
   vector:
     image: timberio/vector:0.64.0-debian  # alpine 裁掉 otlp sink 判例
     container_name: dbos-vector
     restart: unless-stopped
     command: ["--config", "/etc/vector/vector.toml"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       # 判例：vector 0.46+ 配置内 env 插值默认关（\${VAR} 字面量→401），
       # 正确开关是此 env var（名字唬人，容器注入语义安全）
       VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION: "true"
@@ -240,7 +262,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - vectordata:/var/lib/vector
     depends_on:
-      openobserve: {condition: service_started}
+      oo-probe:
+        condition: service_healthy
+        restart: true
     deploy: {resources: {limits: {memory: 512m}}}
 
   quickwit:
@@ -249,7 +273,7 @@ services:
     restart: unless-stopped
     command: ["run"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       QW_DATA_DIR: /data
       QW_S3_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
       QW_S3_FORCE_PATH_STYLE_ACCESS: "false"
@@ -280,7 +304,7 @@ services:
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun:/dev/net/tun"]
     environment:
-      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      <<: *shared-env
       VPN_SERVICE_PROVIDER: nordvpn
       VPN_TYPE: openvpn
       OPENVPN_USER: ${NORDVPN_USER}
