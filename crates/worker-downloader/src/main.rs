@@ -286,6 +286,34 @@ async fn download_files(input: BatchInput) -> dbos::Result<BatchOutput, Download
     })
     .await?;
 
+    // step 2.5: 页面摄入清洗（nu 子进程）→ cleaned/ 落 R2 → pages Avro 流
+    // 架构判例：清洗在入流之前——总线上的 pages 流本身即清洁数据
+    // （大块全文只落 R2，流带 title/chars/sample 引用字段）
+    let uploaded_pages: Vec<(FetchItem, String)> = uploaded
+        .iter()
+        .filter(|(it, ..)| it.content.is_some())
+        .map(|(it, key, ..)| (it.clone(), key.clone()))
+        .collect();
+    let mut cleaned_count = 0usize;
+    if !uploaded_pages.is_empty() {
+        let avsc = std::fs::read_to_string(
+            std::env::var("PAGES_AVSC").unwrap_or_else(|_| "/schema/pages.avsc".into()),
+        )
+        .map_err(|e| DownloaderError::Upload(format!("read avsc: {e}")))?;
+        let up2 = uploaded_pages.clone();
+        let wf2 = wf_id.clone();
+        let tmp2 = tmp_base.clone();
+        cleaned_count = dbos::step::<usize, DownloaderError, _, _>("clean_pages", move || {
+            let pages = up2.clone();
+            let avsc = avsc.clone();
+            let wf = wf2.clone();
+            let tmp = tmp2.clone();
+            async move { clean_pages(pages, avsc, wf, tmp).await.map_err(dbos::Error::Application) }
+        })
+        .await?;
+        tracing::info!(pages = cleaned_count, "清洗入流完成");
+    }
+
     // step 3: 回执（presigned 共享链接 7 天）
     let receipts: Vec<DownloadReceipt> = uploaded
         .iter()
@@ -574,7 +602,109 @@ fn sanitize_key(k: &str) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes.iter().map(|b| format!("{b:02x}")).collect()}
+
+// ---------------------------------------------------------------------------
+// 摄入清洗：nu 子进程 → cleaned/ R2 → pages Avro 流
+// ---------------------------------------------------------------------------
+
+/// nu 脚本输出（stdout JSON）
+#[derive(Debug, Clone, serde::Deserialize)]
+struct NuOutput {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    text: String,
+}
+
+async fn run_nu(
+    script: &str,
+    job: &serde_json::Value,
+    tmp_dir: &PathBuf,
+) -> Result<NuOutput, DownloaderError> {
+    tokio::fs::create_dir_all(tmp_dir)
+        .await
+        .map_err(|e| DownloaderError::Io(e.to_string()))?;
+    let job_path = tmp_dir.join(format!("job-{}.json", std::process::id()));
+    tokio::fs::write(&job_path, serde_json::to_string(job).unwrap())
+        .await
+        .map_err(|e| DownloaderError::Io(e.to_string()))?;
+    let out = tokio::process::Command::new("nu")
+        .arg(script)
+        .arg(&job_path)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| DownloaderError::Download(format!("spawn nu: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(DownloaderError::Download(format!(
+            "nu exit {}: {}",
+            out.status,
+            stderr.chars().take(400).collect::<String>()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(stdout.trim())
+        .map_err(|e| DownloaderError::Download(format!("nu stdout 非 JSON: {e}")))
+}
+
+/// 页面批清洗：nu 抽正文 → cleaned/<key>.txt 落 R2 → pages topic（Avro OCF）
+async fn clean_pages(
+    pages: Vec<(FetchItem, String)>,
+    avsc: String,
+    wf_id: String,
+    tmp_base: PathBuf,
+) -> Result<usize, DownloaderError> {
+    let script = std::env::var("CLEAN_SCRIPT")
+        .unwrap_or_else(|_| "/scripts/html-to-text.nu".into());
+    let broker = std::env::var("KAFKA_BROKER_URL")
+        .unwrap_or_else(|_| "tcp://nisshi:9092".into());
+    let topic = std::env::var("PAGES_TOPIC").unwrap_or_else(|_| "pages".into());
+    let cfg = R2Config::from_env().map_err(|e| DownloaderError::Upload(e.to_string()))?;
+    let store = build_store(&cfg).map_err(|e| DownloaderError::Upload(e.to_string()))?;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let script_name = script.rsplit('/').next().unwrap_or("unknown").to_owned();
+    let mut docs = Vec::new();
+    for (it, raw_key) in pages {
+        let html = it.content.clone().unwrap_or_default();
+        let tmp_dir = tmp_base.join("nu");
+        tokio::fs::create_dir_all(&tmp_dir)
+            .await
+            .map_err(|e| DownloaderError::Io(e.to_string()))?;
+        let local = tmp_dir.join(format!("{}.html", sanitize_key(&raw_key).replace('/', "_")));
+        tokio::fs::write(&local, &html)
+            .await
+            .map_err(|e| DownloaderError::Io(e.to_string()))?;
+        let job = serde_json::json!({
+            "url": it.url, "key": raw_key, "local_path": local.to_string_lossy(),
+        });
+        let nu_out = run_nu(&script, &job, &tmp_dir).await?;
+        let cleaned_key = format!("{raw_key}.txt");
+        let obj = object_store::path::Path::from(format!("cleaned/{cleaned_key}").as_str());
+        store
+            .put(&obj, nu_out.text.clone().into())
+            .await
+            .map_err(|e| DownloaderError::Upload(format!("{cleaned_key}: {e}")))?;
+        use sha2::Digest;
+        let sha256 = hex(&sha2::Sha256::digest(nu_out.text.as_bytes()));
+        let sample: String = nu_out.text.chars().take(2000).collect();
+        docs.push((
+            Some(cleaned_key.clone()),
+            serde_json::json!({
+                "url": it.url, "raw_key": raw_key, "cleaned_key": cleaned_key,
+                "sha256": sha256, "title": nu_out.title,
+                "chars": nu_out.text.chars().count() as i64,
+                "sample": sample, "script": script_name, "workflow_id": wf_id,
+            }),
+        ));
+    }
+    let n = docs.len();
+    worker_core::avro::produce_avro(&broker, &topic, 0, &avsc, docs)
+        .await
+        .map_err(|e| DownloaderError::Kafka(e.to_string()))?;
+    Ok(n)
 }
 
 // ---------------------------------------------------------------------------

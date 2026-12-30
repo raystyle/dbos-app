@@ -17,6 +17,7 @@
 //! - tracing 默认写 **stdout**（不是 stderr）
 
 pub mod app;
+pub mod avro;
 pub mod compute;
 pub mod config;
 pub mod poller;

@@ -1,0 +1,22 @@
+{
+  "type": "record",
+  "name": "pages",
+  "fields": [
+    { "name": "key", "type": "string" },
+    { "name": "value", "type": {
+      "type": "record",
+      "name": "page",
+      "fields": [
+        { "name": "url", "type": "string" },
+        { "name": "raw_key", "type": "string" },
+        { "name": "cleaned_key", "type": "string" },
+        { "name": "sha256", "type": "string" },
+        { "name": "title", "type": "string" },
+        { "name": "chars", "type": "long" },
+        { "name": "sample", "type": "string" },
+        { "name": "script", "type": "string" },
+        { "name": "workflow_id", "type": "string" }
+      ]
+    } }
+  ]
+}

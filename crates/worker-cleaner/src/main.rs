@@ -107,6 +107,12 @@ async fn clean_batch(input: BatchInput) -> dbos::Result<BatchOutput, CleanerErro
         .collect();
     let skipped = input.receipts.len() - html_receipts.len();
 
+    // 全部跳过时早退：不跑任何 step、不发空批（空 records 批会被
+    // Nisshi "每分区恰一批"校验拒绝 → 毒丸批堵 poller）
+    if html_receipts.is_empty() {
+        return Ok(BatchOutput { receipts: Vec::new(), skipped });
+    }
+
     // step 0: 拉原始产物到本地
     let recs0 = html_receipts.clone();
     let tmp0 = tmp.clone();
@@ -283,7 +289,8 @@ async fn upload_all(
     for (r, nu_out, _path) in cleaned {
         let text = &nu_out.text;
         let cleaned_key = format!("{}.txt", r.key);
-        let obj = object_store::path::Path::from(cleaned_key.as_str());
+        // R2 对象落 cleaned/ 前缀；回执字段保持与 raw_key 同形的相对键
+        let obj = object_store::path::Path::from(format!("cleaned/{cleaned_key}").as_str());
         store
             .put(&obj, text.clone().into())
             .await

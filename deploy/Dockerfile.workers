@@ -13,25 +13,27 @@ COPY crates/worker-quickstats/Cargo.toml crates/worker-quickstats/Cargo.toml
 COPY crates/worker-metrics/Cargo.toml crates/worker-metrics/Cargo.toml
 COPY crates/worker-downloader/Cargo.toml crates/worker-downloader/Cargo.toml
 COPY crates/worker-cleaner/Cargo.toml crates/worker-cleaner/Cargo.toml
+COPY crates/worker-indexer/Cargo.toml crates/worker-indexer/Cargo.toml
 COPY crates/control/Cargo.toml crates/control/Cargo.toml
 # 占位 src 让依赖层可独立编译（真实 src 下一步覆盖）
 RUN --mount=type=cache,target=/app/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    mkdir -p crates/worker-core/src crates/worker-quickstats/src crates/worker-metrics/src crates/worker-downloader/src crates/worker-cleaner/src crates/control/src \
+    mkdir -p crates/worker-core/src crates/worker-quickstats/src crates/worker-metrics/src crates/worker-downloader/src crates/worker-cleaner/src crates/worker-indexer/src crates/control/src \
  && echo 'pub fn _placeholder() {}' > crates/worker-core/src/lib.rs \
  && echo 'fn main() {}' > crates/worker-quickstats/src/main.rs \
  && echo 'fn main() {}' > crates/worker-metrics/src/main.rs \
  && echo 'fn main() {}' > crates/worker-downloader/src/main.rs \
  && echo 'fn main() {}' > crates/worker-cleaner/src/main.rs \
+ && echo 'fn main() {}' > crates/worker-indexer/src/main.rs \
  && echo 'fn main() {}' > crates/control/src/main.rs \
- && cargo build --release -p worker-metrics -p worker-quickstats -p worker-downloader -p worker-cleaner -p control 2>/dev/null || true
+ && cargo build --release -p worker-metrics -p worker-quickstats -p worker-downloader -p worker-cleaner -p worker-indexer -p control 2>/dev/null || true
 
 COPY crates ./crates
 RUN --mount=type=cache,target=/app/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    touch crates/worker-core/src/lib.rs crates/worker-quickstats/src/main.rs crates/worker-metrics/src/main.rs crates/worker-downloader/src/main.rs crates/worker-cleaner/src/main.rs crates/control/src/main.rs \
- && cargo build --release -p worker-metrics -p worker-quickstats -p worker-downloader -p worker-cleaner -p control \
- && mkdir -p /bins && cp target/release/worker-metrics target/release/worker-quickstats target/release/worker-downloader target/release/worker-cleaner target/release/control /bins/
+    touch crates/worker-core/src/lib.rs crates/worker-quickstats/src/main.rs crates/worker-metrics/src/main.rs crates/worker-downloader/src/main.rs crates/worker-cleaner/src/main.rs crates/worker-indexer/src/main.rs crates/control/src/main.rs \
+ && cargo build --release -p worker-metrics -p worker-quickstats -p worker-downloader -p worker-cleaner -p worker-indexer -p control \
+ && mkdir -p /bins && cp target/release/worker-metrics target/release/worker-quickstats target/release/worker-downloader target/release/worker-cleaner target/release/worker-indexer target/release/control /bins/
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -41,6 +43,7 @@ COPY --from=builder /bins/worker-metrics /usr/local/bin/worker-metrics
 COPY --from=builder /bins/worker-quickstats /usr/local/bin/worker-quickstats
 COPY --from=builder /bins/worker-downloader /usr/local/bin/worker-downloader
 COPY --from=builder /bins/worker-cleaner /usr/local/bin/worker-cleaner
+COPY --from=builder /bins/worker-indexer /usr/local/bin/worker-indexer
 COPY --from=builder /bins/control /usr/local/bin/control
 # 运行时约定（.research 裁定）：DBOS__VMID 必设（防 local 撞名）、POLARS_MAX_THREADS=4、
 # mem_limit 由 compose 管、RUST_LOG=info

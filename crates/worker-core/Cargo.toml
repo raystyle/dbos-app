@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+apache-avro = "0.20"
 object_store = { workspace = true }
 polars = { workspace = true }
 tokio = { workspace = true }

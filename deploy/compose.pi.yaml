@@ -112,8 +112,14 @@ services:
       WORKER_TMP_DIR: /tmp/dl
       # 单一代理池入口（HAProxy 连接级轮换 gluetun 出口；本地/k8s 不配——用户裁定）
       CRAWL_PROXIES: http://proxy-pool:8888
+      # 摄入清洗（判例：流本身即清洁数据）
+      CLEAN_SCRIPT: /scripts/html-to-text.nu
+      PAGES_AVSC: /schema/pages.avsc
+      PAGES_TOPIC: pages
     volumes:
       - dltmp:/tmp/dl
+      - ./deploy/scripts/clean:/scripts:ro
+      - ./etc/schema:/schema:ro
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}
@@ -146,6 +152,24 @@ services:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g}}}
+
+  worker-indexer:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-indexer
+    restart: unless-stopped
+    entrypoint: ["worker-indexer"]
+    environment:
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      DBOS__VMID: pi-worker-indexer-1
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      KAFKA_BOOTSTRAP: nisshi:9092
+      WORKER_ADMIN_PORT: "3004"
+      QUICKWIT_URL: http://quickwit:7280
+      QUICKWIT_INDEX: pages
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m}}}
 
   control:
     image: dbos-app-workers:latest
