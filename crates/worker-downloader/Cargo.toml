@@ -10,7 +10,8 @@ worker-core = { path = "../worker-core" }
 dbos = "=0.7.0"
 object_store = { workspace = true }
 trauma = "3"
-spider = { version = "2", default-features = false, features = ["basic"] } # basic=TLS/客户端/同步基件；不要 io_uring/numa/cloud
+# 自选 feature 绕开 basic 硬带的 disk_native_tls(sqlx+native-tls+openssl)——zigbuild 零 C 依赖判例
+spider = { version = "2", default-features = false, features = ["sync", "cookies", "ua_generator", "reqwest_rustls_tls"] }
 scraper = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { workspace = true }
