@@ -1,4 +1,7 @@
-def main [job_path: path] {
+# 摄入清洗：html → {title, text}（stdout JSON；worker-downloader clean_pages 步调用）
+# 判例：nu-lint 自动 fix 会把正则/替换串的引号剥成裸词（'&amp;'→& 语义坏）
+# ——质量门只跑 check，禁 auto-fix
+def main [job_path: path]: nothing -> string {  # job_path: 任务 JSON 路径（url/key/local_path）
     let job = open $job_path
     let html = open --raw $job.local_path
 
