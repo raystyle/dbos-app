@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/src/target \
     cargo build --release \
     && mkdir -p /out && cp target/release/browser-control-mcp /out/
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # headless chrome 运行时依赖（supergateway 旧 Dockerfile.bcm xred 段同款清单）
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libglib2.0-0 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 \
@@ -23,12 +23,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # xred clean-chrome 定版（sha256 校验硬门）
 ARG XRED_URL=https://chrome.ohmygh.com/155.0.8059.39-xred-1.2.1/chromium-155.0.8059.39-xred-1.2.1-x86_64-unknown-linux-gnu.zip
 ARG XRED_SHA256=ec25361028232c08d4e375dd245d40f2c45f27bb4eb22e15ee45bba23974e4bf
+# 判例：chrome 非独立二进制——icudtl.dat/pak 资源族必须同目录；整包解开后平铺
 RUN curl -fsSL -o /tmp/xred.zip "$XRED_URL" \
     && echo "${XRED_SHA256}  /tmp/xred.zip" | sha256sum -c - \
     && mkdir -p /opt/xred && cd /opt/xred \
     && unzip -qo /tmp/xred.zip \
-    && find . -mindepth 2 -name chrome -type f -exec cp -a {} /opt/xred/chrome \; \
-    && rm /tmp/xred.zip && chmod 0755 /opt/xred/chrome
+    && cp -a chromium-*/. . && rm -rf chromium-*/ \
+    && rm /tmp/xred.zip && chmod 0755 /opt/xred/chrome \
+    && test -f /opt/xred/icudtl.dat
 
 COPY --from=build /out/browser-control-mcp /usr/local/bin/browser-control-mcp
 
@@ -38,7 +40,5 @@ RUN mkdir -p /data/downloads /tmp/.chrome-home \
 ENV CHROME_PATH=/opt/xred/chrome HOME=/tmp/.chrome-home RUST_LOG=info
 USER 1000
 EXPOSE 8080
-# 原生 streamable HTTP（fork 的 run_http）；--allowed-hosts 部署时按面配
-ENTRYPOINT ["/usr/local/bin/browser-control-mcp", "--headless", "--listen", "0.0.0.0:8080", \
-    "--max-instances", "2", "--idle-timeout", "15", "--disable-dev-shm-usage", \
-    "--tool-groups", "network,storage", "--downloads-dir", "/data/downloads"]
+# 参数全部运行时给（fork CLI 无 --idle-timeout 判例；--disable-dev-shm-usage 是 chrome 旗标）
+ENTRYPOINT ["/usr/local/bin/browser-control-mcp"]
