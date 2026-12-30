@@ -4,9 +4,13 @@
   px submit <urls.txt> [--rate N] [--tech|--rt|--ip|--tls|--cdn]
   px jobs [N]
   px watch <workflow-id>
-  px stream [--offset N]        # 热层：scan-results 流订阅
-  px analyze [--offset N]      # Polars 分析流内记录（状态/技术栈/分位）
-  px csv <out.csv> [--offset N]
+  px stream [--offset N] [--job ID]   # 热层：scan-results 流订阅（--job 按任务重读）
+  px analyze [--offset N] [--job ID]  # Polars 分析（状态/技术栈/分位）
+  px csv <out.csv> [--offset N] [--job ID]
+
+--job 接受 job_id（`<workflow-id>-job<N>`）或 workflow_id——每条流记录
+都带这两列，热层 offset 0 重消费 + 过滤即可按任务重读；冷层经 Nisshi
+已自动湖写 Basin Iceberg（永久快照读）。
 """
 from __future__ import annotations
 
@@ -19,13 +23,30 @@ import polars as pl
 from . import remote, stream
 
 
+def _load(a, empty_hint: str = "流内暂无记录（px jobs 确认任务完成）"):
+    records = stream.consume(fetch_offset=a.offset or 0)
+    if not records:
+        sys.exit(empty_hint)
+    df = stream.to_polars(records)
+    if getattr(a, "job", None):
+        # job_id 精确或 workflow_id 精确都认（job_id 形如 <wf-id>-job<N>）
+        df = df.filter(
+            (pl.col("job_id") == a.job) | (pl.col("workflow_id") == a.job)
+        )
+        if df.is_empty():
+            sys.exit(f"任务 {a.job} 在流内无记录")
+    return df
+
+
 def cmd_submit(a):
     targets = [l.strip() for l in Path(a.file).read_text().splitlines()
                if l.strip() and not l.startswith("#")]
     if not targets:
         sys.exit("输入无目标")
-    extras = [k for k in ("tech", "response-time", "ip", "tls", "cdn")
-              if getattr(a, k.replace("-", "_"))]
+    # 旗标名（tech/rt/ip/tls/cdn）→ extras 值（remote 侧 httpx 探测项）
+    flag_to_extra = {"tech": "tech", "rt": "response-time", "ip": "ip",
+                     "tls": "tls", "cdn": "cdn"}
+    extras = [v for f, v in flag_to_extra.items() if getattr(a, f)]
     print(remote.submit(targets, rate=a.rate, extras=extras))
     print(f"==> 已投递 {len(targets)} 目标（px jobs 查进度 / px watch 等终态）")
 
@@ -44,18 +65,11 @@ def cmd_watch(a):
 
 
 def cmd_stream(a):
-    records = stream.consume(fetch_offset=a.offset or 0)
-    if not records:
-        sys.exit("流内暂无记录（px jobs 确认任务完成）")
-    df = stream.to_polars(records)
-    print(df)
+    print(_load(a))
 
 
 def cmd_analyze(a):
-    records = stream.consume(fetch_offset=a.offset or 0)
-    if not records:
-        sys.exit("流内暂无记录")
-    df = stream.to_polars(records)
+    df = _load(a)
     print(f"== 共 {df.height} 行 ==")
     print("\n[状态码分布]")
     print(df.group_by("status").len().sort("len", descending=True))
@@ -79,11 +93,9 @@ def cmd_analyze(a):
 
 
 def cmd_csv(a):
-    records = stream.consume(fetch_offset=a.offset or 0)
-    if not records:
-        sys.exit("流内暂无记录")
-    stream.to_polars(records).write_csv(a.out)
-    print(f"==> {len(records)} 行 → {a.out}")
+    df = _load(a)
+    df.write_csv(a.out)
+    print(f"==> {df.height} 行 → {a.out}")
 
 
 def main(argv=None):
@@ -107,17 +119,20 @@ def main(argv=None):
     w.add_argument("id")
     w.set_defaults(fn=cmd_watch)
 
-    st = sub.add_parser("stream", help="scan-results 流订阅")
+    st = sub.add_parser("stream", help="scan-results 流订阅（--job 按任务重读）")
     st.add_argument("--offset", type=int, default=0)
+    st.add_argument("--job", help="job_id 或 workflow_id 过滤")
     st.set_defaults(fn=cmd_stream)
 
     an = sub.add_parser("analyze", help="Polars 分析流内记录")
     an.add_argument("--offset", type=int, default=0)
+    an.add_argument("--job", help="job_id 或 workflow_id 过滤")
     an.set_defaults(fn=cmd_analyze)
 
     c = sub.add_parser("csv", help="导出 CSV")
     c.add_argument("out")
     c.add_argument("--offset", type=int, default=0)
+    c.add_argument("--job", help="job_id 或 workflow_id 过滤")
     c.set_defaults(fn=cmd_csv)
 
     a = p.parse_args(argv)

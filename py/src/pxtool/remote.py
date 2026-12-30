@@ -20,15 +20,20 @@ def _ssh(cmd: str, timeout: int = 60) -> str:
 
 
 def submit(targets: list[str], rate: int = 5, extras: list[str] | None = None) -> str:
-    """投递 scan 任务（经 nisshi），返回投递回执行。"""
+    """投递 scan 任务（经 nisshi），返回投递回执行。
+
+    判例：payload 一律 base64 过 ssh——嵌套引号（shlex.quote 单引号 ×
+    sh -c '...' 外层单引号）必打穿（Unterminated quoted string 判例）。
+    """
+    import base64
     payload = json.dumps(
         {"key": f"px-{int(time.time())}",
          "value": {"targets": targets, "rate": rate, "extras": extras or []}},
         ensure_ascii=False,
     )
-    escaped = shlex.quote(payload).replace('"', '\\"')
-    cmd = (f"docker exec dbos-nisshi sh -c 'echo \"{escaped}\" "
-           f"| nisshi cat produce scan -'")
+    b64 = base64.b64encode(payload.encode()).decode()
+    cmd = (f"docker exec dbos-nisshi sh -c "
+           f"\"echo {b64} | base64 -d | nisshi cat produce scan -\"")
     return _ssh(cmd)
 
 

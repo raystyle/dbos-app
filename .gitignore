@@ -17,3 +17,5 @@
 mcps/browser-control-mcp/target/
 *.log
 px-data/
+__pycache__/
+*.pyc
