@@ -1,0 +1,3379 @@
+//! The Firefox implementation of the tools. Each function parses the same
+//! arguments as the Chrome tool (one schema per tool) and answers in the same
+//! shape where the protocols allow it.
+
+use super::debugger::{Replacing, race_pause, unless_paused, unless_paused_replacing};
+use super::page;
+use super::session::FirefoxSession;
+use crate::backend::BackendError;
+use crate::backend::BrowserKind;
+use crate::handler::audit::AuditPageTool;
+use crate::handler::cdp_domains::custom::get_custom_events::GetCustomEventsTool;
+use crate::handler::cdp_domains::input::click_element::{
+    ClickElementTool, ClickOptions, PointCheck, clicked_reply, ready_point,
+};
+use crate::handler::cdp_domains::input::drag::{
+    DRAG_STEP_PAUSE, DragTool, drag_path, dragged_reply,
+};
+use crate::handler::cdp_domains::input::fill_form::{FillFormTool, FormOps};
+use crate::handler::cdp_domains::input::fill_input::{
+    FillInputTool, FillStart, fill_reply, fill_start,
+};
+use crate::handler::cdp_domains::input::hover::{HoverTool, hovered_reply};
+use crate::handler::cdp_domains::input::keys::{Key, Modifier};
+use crate::handler::cdp_domains::input::press_key::{PressKeyTool, focused, pressed_reply};
+use crate::handler::cdp_domains::input::upload_file::UploadFileTool;
+use crate::handler::cdp_domains::log::get_console_logs::GetConsoleLogsTool;
+use crate::handler::cdp_domains::network::get_network_logs::{self, GetNetworkLogsTool};
+use crate::handler::cdp_domains::page::capture_screenshot::{self, CaptureScreenshotTool};
+use crate::handler::cdp_domains::page::emulate::EmulateTool;
+use crate::handler::cdp_domains::page::navigate::{Destination, HistoryStep, NavigateTool};
+use crate::handler::cdp_domains::page::save_pdf::SavePdfTool;
+use crate::handler::cdp_domains::page::scroll::ScrollTool;
+use crate::handler::cdp_domains::page::wait_for::WaitForTool;
+use crate::handler::cdp_domains::runtime::evaluate_js::EvaluateJsTool;
+use crate::handler::cdp_domains::runtime::find_in_snapshot::FindInSnapshotTool;
+use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
+use crate::handler::cdp_domains::runtime::snapshot::SnapshotTool;
+use crate::handler::chrome_instance::registry::InstanceDescriptor;
+use crate::handler::chrome_instance::{close_instance, open_instance, open_tab, switch_tab};
+use crate::handler::navigation::NavigationOutcome;
+use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
+use crate::util::js::FillMode;
+use crate::util::sync::{read, write};
+use bidi_browser_lite::Tab;
+use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+type ToolResult = Result<CallToolResult, CallToolError>;
+
+fn text(value: impl Into<String>) -> CallToolResult {
+    CallToolResult::text_content(vec![value.into().into()])
+}
+
+/// The session and tab a call addresses, refused while a JavaScript dialog
+/// is open on the tab (as on Chrome).
+pub(crate) async fn target(
+    handler: &McpHandler,
+    ids: &TargetArgs,
+) -> Result<(Arc<FirefoxSession>, String, super::session::FirefoxTab), CallToolError> {
+    let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    let (id, tab) = session.tab(ids.tab_id.as_deref()).await?;
+    let open = tab.dialog.lock().await.open.clone();
+    if let Some(dialog) = open {
+        return Err(CallToolError::from_message(dialog.blocking()));
+    }
+    Ok((session, id, tab))
+}
+
+/// [`target`] acting on the element `at` names: in the frame of another
+/// origin it is inside (`f2e5`, `f2 >>> css`), if any (see
+/// `handler::frames`). A bare frame (`f2`) is no element.
+pub(crate) async fn target_at(
+    handler: &McpHandler,
+    ids: &TargetArgs,
+    at: Option<&str>,
+) -> Result<(Arc<FirefoxSession>, String, super::session::FirefoxTab), CallToolError> {
+    let inside = at.and_then(crate::handler::frames::in_frame);
+    if let (Some(inside), Some(selector)) = (&inside, at) {
+        inside.element(selector)?;
+    }
+    let (session, id, tab) = target(handler, ids).await?;
+    let Some(inside) = inside else {
+        return Ok((session, id, tab));
+    };
+    let tab = super::frames::enter_frame(tab, &session.frames, &id, inside.frame).await?;
+    Ok((session, id, tab))
+}
+
+/// `handle_dialog`: `browsingContext.handleUserPrompt` on the tab.
+pub(crate) async fn handle_dialog(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    use crate::handler::cdp_domains::page::handle_dialog::HandleDialogTool;
+    let args: HandleDialogTool = parse_args(params)?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
+    // Read first: closing it makes Firefox announce it closed.
+    let dialog = tab.dialog.lock().await.open.clone();
+    let mut prompt = json!({"context": tab.tab.context_id(), "accept": args.accept});
+    let answer = crate::handler::dialogs::prompt_answer(
+        args.accept,
+        args.prompt_text.as_deref(),
+        dialog.as_ref(),
+    );
+    if let Some(text) = answer {
+        prompt["userText"] = json!(text);
+    }
+    let leaving = crate::handler::dialogs::leaving(args.accept, dialog.as_ref());
+    // Subscribed first: the navigation can commit before the reply is read.
+    let events = tab.tab.on_module("browsingContext");
+    let reply = page::command(&tab.tab, "browsingContext.handleUserPrompt", prompt).await;
+    tab.dialog.lock().await.open = None;
+    match reply {
+        Ok(_) if leaving => {
+            // Firefox answers before the navigation commits; a navigation
+            // started meanwhile would cancel it (ISSUE-76).
+            let reached = crate::handler::dialogs::left_to(events, committed_url).await;
+            Ok(crate::handler::dialogs::handled_leaving(
+                dialog.as_ref(),
+                reached.as_deref(),
+            ))
+        }
+        Ok(_) => Ok(crate::handler::dialogs::handled(
+            args.accept,
+            dialog.as_ref(),
+        )),
+        Err(e) if e.to_string().contains("no such alert") => Err(CallToolError::from_message(
+            crate::handler::dialogs::NO_DIALOG,
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The URL a `browsingContext.navigationCommitted` commits to.
+fn committed_url(
+    event: bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>,
+) -> Option<String> {
+    let event = event.ok()?;
+    (event.method.as_deref() == Some("browsingContext.navigationCommitted"))
+        .then(|| event.params?["url"].as_str().map(str::to_string))
+        .flatten()
+}
+
+pub(crate) fn ids(instance_id: &Option<String>, tab_id: &Option<String>) -> TargetArgs {
+    TargetArgs {
+        instance_id: instance_id.clone(),
+        tab_id: tab_id.clone(),
+    }
+}
+
+fn check_local(handler: &McpHandler, url: &str) -> Result<(), CallToolError> {
+    if handler.flags.local && !crate::handler::is_local_address(url) {
+        return Err(CallToolError::from_message(format!(
+            "Navigation to '{url}' is blocked. This MCP server is running with --local, which restricts navigation to local addresses only (localhost, 127.0.0.1, 192.168.x.x, or *.local)."
+        )));
+    }
+    Ok(())
+}
+
+// ---- page, runtime, input ----
+
+/// `navigate`.
+pub(crate) async fn navigate(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: NavigateTool = parse_args(params)?;
+    // Bound first: the call's error is not Send, so it must not live across an await.
+    let destination = args.destination()?;
+    let url = match destination {
+        Destination::History(step) => return traverse_history(handler, &args, step).await,
+        Destination::Url(url) => url.to_string(),
+    };
+    check_local(handler, &url)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let local = handler.flags.local;
+    let navigation = unless_auth(&tab, page::navigate(&tab.tab, &url, local));
+    let on = Replacing {
+        id: &id,
+        tab: &tab.tab,
+        local,
+    };
+    let outcome = unless_paused_replacing(&session, on, "navigate", navigation).await?;
+    let document = navigation_document(&tab, &outcome, &url).await;
+    let attachment = document.as_ref().is_some_and(NetworkRequest::is_attachment);
+    if attachment || became_download(&tab, &outcome, &url).await {
+        return Err(BackendError::Navigation {
+            reason: crate::handler::navigation::DOWNLOAD.to_string(),
+            url,
+        }
+        .into());
+    }
+    let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    Ok(outcome.reply(&format!("Navigated to {}.", outcome.url), Some(&id)))
+}
+
+/// `navigate` with `history`: one entry back or forward, reported like a
+/// URL navigation.
+async fn traverse_history(
+    handler: &McpHandler,
+    args: &NavigateTool,
+    step: HistoryStep,
+) -> ToolResult {
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    // The entry may be one a redirect left on a remote address.
+    let local = handler.flags.local;
+    let traversal = async {
+        let traversed = page::traverse(&tab.tab, step).await;
+        page::stay_local_after(&tab.tab, local, traversed).await
+    };
+    let on = Replacing {
+        id: &id,
+        tab: &tab.tab,
+        local,
+    };
+    let outcome = unless_paused_replacing(&session, on, "navigate", traversal).await?;
+    let document = navigation_document(&tab, &outcome, &outcome.url).await;
+    let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    Ok(outcome.reply(&format!("{} {}.", step.went(), outcome.url), Some(&id)))
+}
+
+/// How often a navigation checks whether its page asked for HTTP
+/// authentication ([`unless_auth`]).
+const AUTH_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Runs `navigation` on `tab` unless its page asks for HTTP authentication
+/// first: Firefox then shows its prompt and the navigation waits for it
+/// (30 s, then "Navigated to" the previous page); it fails at once instead,
+/// with the challenge and the URL of the request that met it
+/// (`network.authRequired`, noted by the pump), as on Chrome.
+async fn unless_auth<T>(
+    tab: &super::session::FirefoxTab,
+    navigation: impl std::future::Future<Output = Result<T, BackendError>>,
+) -> Result<T, BackendError> {
+    let before = tab.network.lock().await.auth_asked();
+    let asked = async {
+        loop {
+            tokio::time::sleep(AUTH_POLL).await;
+            let mut network = tab.network.lock().await;
+            if let Some(request) = network.auth_asked_since(before) {
+                let challenge = request.response_header("www-authenticate");
+                return BackendError::Navigation {
+                    reason: crate::handler::navigation::auth_required(challenge),
+                    url: request.url.clone(),
+                };
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        outcome = navigation => outcome,
+        error = asked => Err(error),
+    }
+}
+
+/// How long a navigation that did not reach its URL waits for Firefox to
+/// say it became a download.
+const DOWNLOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether Firefox turned the navigation into a download (a type it saves,
+/// with or without Content-Disposition): its `downloadWillBegin` names the
+/// navigation. Waited for a moment only when the tab is not on `url`.
+async fn became_download(
+    tab: &super::session::FirefoxTab,
+    outcome: &NavigationOutcome,
+    url: &str,
+) -> bool {
+    let Some(navigation) = outcome.browser.get("navigation").and_then(Value::as_str) else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + DOWNLOAD_WAIT;
+    loop {
+        if tab.network.lock().await.is_download(navigation) {
+            return true;
+        }
+        if outcome.url == url || tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// The logged document request of the navigation `outcome` reports (by
+/// its BiDi `navigation` id), when `url` is http(s).
+async fn navigation_document(
+    tab: &super::session::FirefoxTab,
+    outcome: &NavigationOutcome,
+    url: &str,
+) -> Option<NetworkRequest> {
+    let navigation = outcome.browser.get("navigation").and_then(Value::as_str);
+    crate::handler::navigation::document_response(&tab.network, navigation, url).await
+}
+
+/// `reload`.
+pub(crate) async fn reload(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let ids: TargetArgs = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids).await?;
+    // The page's server may now redirect elsewhere.
+    let local = handler.flags.local;
+    let reload = async {
+        let reloaded = unless_auth(&tab, page::reload(&tab.tab)).await;
+        page::stay_local_after(&tab.tab, local, reloaded).await
+    };
+    let on = Replacing {
+        id: &id,
+        tab: &tab.tab,
+        local,
+    };
+    let outcome = unless_paused_replacing(&session, on, "reload", reload).await?;
+    let document = navigation_document(&tab, &outcome, &outcome.url).await;
+    let outcome = outcome.with_status(document.and_then(|d| d.response_status));
+    Ok(outcome.reply("Page reloaded.", Some(&id)))
+}
+
+/// Runs tool `name`, which runs page code on the tab `ids` address, failing
+/// at once if the page pauses in the debugger meanwhile (`unless_paused`).
+async fn on_page(
+    handler: &McpHandler,
+    (ids, at): (&TargetArgs, Option<&str>),
+    name: &str,
+    call: impl AsyncFnOnce(&Tab) -> ToolResult,
+) -> ToolResult {
+    let (session, id, tab) = target_at(handler, ids, at).await?;
+    unless_paused(&session, &id, name, call(&tab.tab)).await
+}
+
+/// `evaluate_js`: the result in the shared shape.
+pub(crate) async fn evaluate_js(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: EvaluateJsTool = parse_args(params)?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    let gesture = args.user_gesture == Some(true);
+    on_page(handler, (&ids, None), "evaluate_js", async |tab| {
+        Ok(page::evaluate_js(tab, &args.expression, gesture)
+            .await?
+            .reply())
+    })
+    .await
+}
+
+/// `inspect_dom`: same text as on Chrome.
+pub(crate) async fn inspect_dom(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: InspectDomTool = parse_args(params)?;
+    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let (before, after) = args.context();
+    let expression = crate::util::js::dom_query(args.query.as_deref(), before, after);
+    let outcome = page::run_snippet(&tab.tab, &expression).await?;
+    let report = crate::util::text::dom_report(&outcome, args.query.as_deref(), before, after);
+    Ok(text(report))
+}
+
+/// `snapshot`: the same outline and reply as on Chrome.
+pub(crate) async fn snapshot(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: SnapshotTool = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let frames = super::frames::FirefoxFrames { page: tab.tab };
+    let (selector, depth) = (args.selector.as_deref(), args.depth);
+    let outcome = crate::handler::frames::TabFrames {
+        reader: &frames,
+        tables: &session.frames,
+        tab: &id,
+    }
+    .snapshot(selector, depth)
+    .await?;
+    args.reply(&outcome)
+}
+
+/// `find_in_snapshot`: the same search and reply as on Chrome.
+pub(crate) async fn find_in_snapshot(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: FindInSnapshotTool = parse_args(params)?;
+    args.check_arguments()?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let frames = super::frames::FirefoxFrames { page: tab.tab };
+    let search = (args.text.as_deref(), args.regex.as_deref());
+    let expression = args.expression();
+    let outcome = crate::handler::frames::TabFrames {
+        reader: &frames,
+        tables: &session.frames,
+        tab: &id,
+    }
+    .find(&expression, search)
+    .await?;
+    args.reply(&outcome)
+}
+
+/// `scroll`: the same JavaScript and reply as on Chrome.
+pub(crate) async fn scroll(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: ScrollTool = parse_args(params)?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    if args.wheel() {
+        let deltas = args.wheel_deltas()?;
+        return on_input(handler, ids, args.selector.as_deref(), async |on| {
+            let point = on.wheel_point(args.selector.as_deref()).await?;
+            page::wheel_at(on.tab, point, deltas).await?;
+            Ok(args.wheel_reply(point, deltas))
+        })
+        .await;
+    }
+    on_page(
+        handler,
+        (&ids, args.selector.as_deref()),
+        "scroll",
+        async |tab| {
+            let outcome = page::run_snippet(tab, &args.expression()).await?;
+            args.reply(&outcome)
+        },
+    )
+    .await
+}
+
+/// `emulate`: the viewport and device pixel ratio through
+/// `browsingContext.setViewport`, the user agent, locale, time zone and
+/// geolocation through `emulation.*` (each leaves what it does not give
+/// as it was, so calls add up as on Chrome). Firefox has no BiDi media or
+/// touch emulation: those options fail naming them.
+pub(crate) async fn emulate(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: EmulateTool = parse_args(params)?;
+    args.check_arguments()?;
+    let unsupported = args.chrome_only();
+    if !unsupported.is_empty() {
+        return Err(CallToolError::from_message(format!(
+            "{} not available on Firefox: WebDriver BiDi has no media, touch, throttling or CPU performance tier emulation yet, and Firefox has no navigator.cpuPerformance (Firefox emulates the viewport, device_scale_factor, user_agent, locale, timezone and geolocation)",
+            unsupported.join(", ")
+        )));
+    }
+    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    if let Some(check) = args.names_check() {
+        EmulateTool::names_error(&page::run_snippet(&tab.tab, &check).await?)?;
+    }
+    let context = tab.tab.context_id();
+    if let Some(viewport) = args.bidi_viewport(context) {
+        page::command(&tab.tab, "browsingContext.setViewport", viewport).await?;
+    }
+    for (method, params) in args.bidi_overrides(context) {
+        page::command(&tab.tab, method, params).await?;
+    }
+    if args.geolocation.is_some() || args.resets() {
+        geolocation_permission(&tab.tab, args.geolocation.is_some()).await?;
+    }
+    let seen = page::run_snippet(&tab.tab, &args.measure()).await?;
+    Ok(args.reply(&seen))
+}
+
+/// Grants (or, on a reset, takes back to asking) the geolocation permission
+/// of the page's origin: without it the page is asked, and waits.
+async fn geolocation_permission(
+    tab: &bidi_browser_lite::Tab,
+    grant: bool,
+) -> Result<(), BackendError> {
+    let origin = page::run_snippet(tab, "location.origin").await?;
+    let Some(origin) = origin.as_str().filter(|o| o.starts_with("http")) else {
+        return Ok(());
+    };
+    let state = if grant { "granted" } else { "prompt" };
+    let params = json!({"descriptor": {"name": "geolocation"}, "state": state, "origin": origin});
+    page::command(tab, "permissions.setPermission", params).await?;
+    Ok(())
+}
+
+/// `save_pdf`: `browsingContext.print`, then the shared delivery.
+pub(crate) async fn save_pdf(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: SavePdfTool = parse_args(params)?;
+    let path = args.checked(&handler.upload_roots)?;
+    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let print = args.bidi_params(tab.tab.context_id());
+    let printed = page::command(&tab.tab, "browsingContext.print", print).await?;
+    args.deliver(printed["data"].as_str(), path).await
+}
+
+/// `wait_for`: the shared checks, the whole wait raced against a dialog
+/// or a debugger pause (as on Chrome).
+pub(crate) async fn wait_for(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: WaitForTool = parse_args(params)?;
+    args.check_arguments()?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    let (session, id, tab) = target_at(handler, &ids, args.selector.as_deref()).await?;
+    let expression = args.expression();
+    // "no such frame" answers since the last check that answered.
+    let gone = std::sync::atomic::AtomicU32::new(0);
+    let checks = args.poll(|| page::poll_snippet(&tab.tab, &expression, &gone));
+    // Ends at once when Firefox destroys the tab (ISSUE-107), as on Chrome.
+    let destroyed = page::destroyed(&tab.tab);
+    let checks = async {
+        tokio::select! {
+            outcome = checks => outcome,
+            () = destroyed => {
+                let closed = crate::handler::interruption::Interruption::Closed;
+                Err(CallToolError::from_message(closed.during("wait_for")))
+            }
+        }
+    };
+    let waiting = page::unless_prompt(&tab.tab, "wait_for", checks);
+    unless_paused(&session, &id, "wait_for", async { waiting.await? }).await
+}
+
+/// `click_element`: real pointer input at the point the shared snippet
+/// checked, with the same checks and replies as on Chrome.
+pub(crate) async fn click_element(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: ClickElementTool = parse_args(params)?;
+    let options = args.options()?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    on_input(handler, ids, Some(&args.selector), async |on| {
+        on.click(&args.selector, &options).await
+    })
+    .await
+}
+
+/// Runs `act` on the tab an input tool addresses (`ids`), in the frame
+/// `selector` is inside (see [`target_at`]).
+async fn on_input(
+    handler: &McpHandler,
+    ids: TargetArgs,
+    selector: Option<&str>,
+    act: impl AsyncFnOnce(OnTab<'_>) -> ToolResult,
+) -> ToolResult {
+    let input = InputTab::of(handler, ids, selector).await?;
+    act(input.on()).await
+}
+
+/// `hover`: the mouse moves to the point the shared snippet checked.
+pub(crate) async fn hover(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: HoverTool = parse_args(params)?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    on_input(handler, ids, Some(&args.selector), async |on| {
+        on.hover(&args.selector).await
+    })
+    .await
+}
+
+/// `press_key`: BiDi key actions, the modifiers wrapping the key.
+pub(crate) async fn press_key(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: PressKeyTool = parse_args(params)?;
+    let (key, held) = args.pressed()?;
+    let selector = args.selector.as_deref();
+    let ids = ids(&args.instance_id, &args.tab_id);
+    on_input(handler, ids, selector, async |on| {
+        on.press(selector, &key, &held).await
+    })
+    .await
+}
+
+/// `fill_input`: replaces the element's content by typing, with the same
+/// checks and replies as on Chrome.
+pub(crate) async fn fill_input(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: FillInputTool = parse_args(params)?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    on_input(handler, ids, Some(&args.selector), async |on| {
+        on.fill(&args.selector, &args.text, args.mode()).await
+    })
+    .await
+}
+
+/// What `drag` says on Firefox when it replayed an HTML5 drag by script,
+/// and whether the target took the drop.
+fn replayed_note(dropped: bool) -> String {
+    let outcome = if dropped {
+        "the target accepted the drop"
+    } else {
+        "the target did not accept the drop (its dragover handler did not call preventDefault)"
+    };
+    format!(
+        "Firefox's WebDriver input cannot drop an HTML5 drag, so dragstart, dragenter, dragover, drop and dragend were dispatched by script along the path; {outcome}."
+    )
+}
+
+/// `drag`: see [`OnTab::drag`].
+pub(crate) async fn drag(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: DragTool = parse_args(params)?;
+    args.check_frames()?;
+    let input = InputTab::of(
+        handler,
+        ids(&args.instance_id, &args.tab_id),
+        Some(&args.from),
+    )
+    .await?;
+    let on = input.on();
+    on.drag(&args).await
+}
+
+/// `upload_file`: the same checks and reply as on Chrome; the files go
+/// through `input.setFiles`.
+pub(crate) async fn upload_file(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: UploadFileTool = parse_args(params)?;
+    let files = args.checked_paths(&handler.upload_roots)?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    let (session, id, tab) = target_at(handler, &ids, Some(&args.selector)).await?;
+    let selector = &args.selector;
+    let setting = async {
+        let input = crate::util::js::file_input(selector);
+        args.check_input(&page::run_snippet(&tab.tab, &input).await?)?;
+        page::set_files(&tab.tab, selector, files).await?;
+        let names = crate::util::js::file_names(selector);
+        Ok(args.reply(&page::run_snippet(&tab.tab, &names).await?))
+    };
+    unless_paused(&session, &id, "upload_file", setting).await
+}
+
+/// `fill_form`: the shared field loop over this tab's fill and click.
+pub(crate) async fn fill_form(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: FillFormTool = parse_args(params)?;
+    args.check_arguments()?;
+    let at = crate::handler::frames::one_frame(args.fields.iter().map(|f| f.selector.as_str()))?;
+    let ids = ids(&args.instance_id, &args.tab_id);
+    let input = InputTab::of(handler, ids, at).await?;
+    let on = input.on();
+    args.fill_all(&on).await
+}
+
+impl FormOps for OnTab<'_> {
+    async fn snippet(&self, expression: &str) -> Result<Value, CallToolError> {
+        Ok(page::run_snippet(self.tab, expression).await?)
+    }
+
+    async fn fill(&self, selector: &str, text: &str) -> ToolResult {
+        OnTab::fill(self, selector, text, FillMode::Replace).await
+    }
+
+    async fn click(&self, selector: &str) -> ToolResult {
+        OnTab::click(self, selector, &ClickOptions::default()).await
+    }
+}
+
+/// The Firefox tab an input tool addresses, owned: [`InputTab::on`] lends
+/// it as the [`OnTab`] the tool acts through.
+pub(crate) struct InputTab {
+    session: Arc<FirefoxSession>,
+    id: String,
+    tab: super::session::FirefoxTab,
+}
+
+impl InputTab {
+    /// The tab `ids` address, in the frame `at` is inside (see
+    /// [`target_at`]).
+    pub(crate) async fn of(
+        handler: &McpHandler,
+        ids: TargetArgs,
+        at: Option<&str>,
+    ) -> Result<Self, CallToolError> {
+        let (session, id, tab) = target_at(handler, &ids, at).await?;
+        Ok(Self { session, id, tab })
+    }
+
+    /// The tab, as the input tools act on it.
+    pub(crate) fn on(&self) -> OnTab<'_> {
+        OnTab {
+            session: &self.session,
+            id: &self.id,
+            tab: &self.tab.tab,
+        }
+    }
+}
+
+/// A Firefox tab and its click check for `action` (named if a debugger
+/// pause interrupts it).
+struct PointOnTab<'a> {
+    on: &'a OnTab<'a>,
+    expression: String,
+    action: &'a str,
+}
+
+impl PointCheck for PointOnTab<'_> {
+    async fn check(&self) -> Result<Value, CallToolError> {
+        let checked = page::run_snippet(self.on.tab, &self.expression);
+        Ok(unless_paused(self.on.session, self.on.id, self.action, checked).await?)
+    }
+
+    async fn reveal(&self, at: (f64, f64)) -> Result<(), CallToolError> {
+        Ok(page::hover_at(self.on.tab, at).await?)
+    }
+}
+
+/// A Firefox tab the input tools act on, with what the pause race needs.
+pub(crate) struct OnTab<'a> {
+    pub(crate) session: &'a FirefoxSession,
+    pub(crate) id: &'a str,
+    pub(crate) tab: &'a Tab,
+}
+
+impl OnTab<'_> {
+    /// The viewport point where `selector`'s element can be `action`
+    /// (clicked, hovered, dragged), checked as on Chrome (`ready_point`).
+    /// Where a wheel turns: the element's checked point, or the viewport's
+    /// centre without a `selector` (ISSUE-81).
+    async fn wheel_point(&self, selector: Option<&str>) -> Result<(f64, f64), CallToolError> {
+        use crate::handler::cdp_domains::page::scroll::{VIEWPORT_CENTRE, centre};
+        match selector {
+            Some(selector) => self.point(selector, "scrolled with the wheel").await,
+            None => Ok(centre(&page::run_snippet(self.tab, VIEWPORT_CENTRE).await?)),
+        }
+    }
+
+    async fn point(&self, selector: &str, action: &str) -> Result<(f64, f64), CallToolError> {
+        let expression = crate::util::js::click_point(selector);
+        let check = PointOnTab {
+            on: self,
+            expression,
+            action,
+        };
+        ready_point(&check, selector, action).await
+    }
+
+    /// Clicks the element `selector` names as `options` say, at the point
+    /// the shared snippet checked (`click_element`, `fill_form`).
+    pub(crate) async fn click(&self, selector: &str, options: &ClickOptions) -> ToolResult {
+        let point = self.point(selector, "clicked").await?;
+        // The click happened even when a dialog or a pause interrupted it.
+        let clicking = page::click_at(self.tab, point, options);
+        let interrupted = match race_pause(self.session, self.id, clicking).await {
+            Ok(clicked) => clicked?,
+            Err(paused) => Some(paused),
+        };
+        Ok(clicked_reply(
+            selector,
+            point,
+            options,
+            interrupted.as_ref(),
+        ))
+    }
+
+    /// Drags `args.from` onto `args.to` (`drag`) with pointer actions. A
+    /// native HTML5 drag the press starts is cancelled and replayed by
+    /// script along the rest of the path (`util::js::DRAG_ARM`): Firefox's
+    /// WebDriver input never drops it and leaves the page mid-drag.
+    pub(crate) async fn drag(&self, args: &DragTool) -> ToolResult {
+        let settling = page::run_snippet(self.tab, crate::util::js::ANIMATIONS_DONE);
+        unless_paused(self.session, self.id, "drag", settling).await?;
+        let start = self.point(&args.from, "dragged").await?;
+        let drop = crate::util::js::drop_point(&args.to);
+        let measuring = page::run_snippet(self.tab, &drop);
+        let end =
+            args.drop_point(&unless_paused(self.session, self.id, "drag", measuring).await?)?;
+        let path = drag_path(start, end);
+        let (first, rest) = path.split_at(1);
+        let dragging = async {
+            page::run_snippet(self.tab, crate::util::js::DRAG_ARM).await?;
+            page::drag_press(self.tab, start, first).await?;
+            let replay = crate::util::js::html5_drag(rest, DRAG_STEP_PAUSE.as_millis());
+            let replayed = page::run_snippet(self.tab, &replay).await?;
+            let simulated = replayed["status"].as_str() == Some("simulated");
+            // A replayed drag only needs the button back up, at the target.
+            let release = if simulated {
+                &path[path.len() - 1..]
+            } else {
+                rest
+            };
+            page::drag_release(self.tab, release).await?;
+            Ok::<_, BackendError>(simulated.then(|| replayed["dropped"].as_bool() == Some(true)))
+        };
+        let note = unless_paused(self.session, self.id, "drag", dragging)
+            .await?
+            .map(replayed_note);
+        Ok(dragged_reply(args, start, end, note.as_deref()))
+    }
+
+    /// Moves the mouse over the element `selector` names (`hover`).
+    pub(crate) async fn hover(&self, selector: &str) -> ToolResult {
+        let point = self.point(selector, "hovered").await?;
+        let moving = page::hover_at(self.tab, point);
+        unless_paused(self.session, self.id, "hover", moving).await?;
+        Ok(hovered_reply(selector, point))
+    }
+
+    /// Presses `key` with `held` down, in the element `selector` names
+    /// (focused first) or the focused one (`press_key`).
+    pub(crate) async fn press(
+        &self,
+        selector: Option<&str>,
+        key: &Key,
+        held: &[Modifier],
+    ) -> ToolResult {
+        if let Some(selector) = selector {
+            let expression = crate::util::js::focus(selector);
+            let focus = page::run_snippet(self.tab, &expression);
+            focused(
+                &unless_paused(self.session, self.id, "press_key", focus).await?,
+                selector,
+            )?;
+        }
+        let pressing = page::press_key(self.tab, key, held);
+        let interrupted = match race_pause(self.session, self.id, pressing).await {
+            Ok(pressed) => pressed?,
+            Err(paused) => Some(paused),
+        };
+        Ok(pressed_reply(selector, key, held, interrupted.as_ref()))
+    }
+
+    /// Fills the element `selector` names with `text` by typing
+    /// (`fill_input`, each field of `fill_form`).
+    pub(crate) async fn fill(&self, selector: &str, text: &str, mode: FillMode) -> ToolResult {
+        let filling = async {
+            let prepare = crate::util::js::prepare_fill(selector, text, mode);
+            let prepared = page::run_snippet(self.tab, &prepare).await?;
+            let (click, prefix, keys, multiline) = match fill_start(&prepared, selector)? {
+                FillStart::Type {
+                    click,
+                    prefix,
+                    keys,
+                    multiline,
+                } => (click, prefix, keys, multiline),
+                FillStart::Done(reply) => return Ok(reply),
+            };
+            if let Some(point) = click {
+                page::click_at(self.tab, point, &ClickOptions::default()).await?;
+            }
+            for (key, held) in &keys {
+                page::press_key(self.tab, key, held).await?;
+            }
+            page::type_text(self.tab, &format!("{prefix}{text}"), multiline).await?;
+            let check = crate::util::js::fill_result(selector, text, mode);
+            fill_reply(&page::run_snippet(self.tab, &check).await?, selector)
+        };
+        unless_paused(self.session, self.id, "fill_input", filling).await
+    }
+}
+
+/// `capture_screenshot`: image content.
+pub(crate) async fn capture_screenshot(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: CaptureScreenshotTool = parse_args(params)?;
+    args.check_frame()?;
+    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let format = capture_screenshot::image_format(args.format.as_deref())?;
+    let full_page = args.full_page.unwrap_or(false);
+    let (clip, note) = match (args.selector.as_deref(), full_page) {
+        (Some(_), true) => return Err(capture_screenshot::selector_or_full_page()),
+        (Some(selector), false) => {
+            let expression = crate::util::js::element_box(selector);
+            let measured = page::run_snippet(&tab.tab, &expression).await;
+            let measured = measured.map_err(|e| e.to_string());
+            let clip = measured.and_then(|m| {
+                capture_screenshot::element_clip(&m, selector).map_err(|e| e.to_string())
+            });
+            match clip {
+                Ok((clip, note)) => (Some(clip), note),
+                Err(e) => {
+                    // The scroll is put back on every way out (ISSUE-89).
+                    let _ = page::run_snippet(&tab.tab, crate::util::js::RESTORE_SCROLL).await;
+                    return Err(CallToolError::from_message(e));
+                }
+            }
+        }
+        (None, true) => full_page_clip(&tab.tab).await?,
+        (None, false) => (None, None),
+    };
+    let request = page::ShotRequest {
+        format,
+        quality: args.quality,
+        // Document coordinates for a whole page and for one element.
+        full_page: full_page || clip.is_some(),
+        clip,
+    };
+    let data = page::screenshot(&tab.tab, &request).await;
+    // The element's scroll is put back, whatever the capture did (ISSUE-89).
+    if args.selector.is_some() {
+        let _ = page::run_snippet(&tab.tab, crate::util::js::RESTORE_SCROLL).await;
+    }
+    Ok(capture_screenshot::image_reply(data?, format, note))
+}
+
+/// The clip and note of a full-page capture on Firefox: none when the
+/// document fits [`capture_screenshot::FULL_PAGE_MAX`], else its top left.
+async fn full_page_clip(
+    tab: &bidi_browser_lite::Tab,
+) -> Result<(Option<capture_screenshot::Clip>, Option<String>), BackendError> {
+    let size = page::run_snippet(tab, crate::util::js::DOCUMENT_SIZE).await?;
+    let side = |key: &str| size[key].as_f64().unwrap_or_default();
+    let (width, height) = (side("width"), side("height"));
+    let max = capture_screenshot::FULL_PAGE_MAX;
+    Ok(match capture_screenshot::full_page_note(width, height) {
+        Some(note) => (
+            Some((0.0, 0.0, width.min(max), height.min(max))),
+            Some(note),
+        ),
+        None => (None, None),
+    })
+}
+
+// ---- observation ----
+
+/// `get_console_logs`.
+pub(crate) async fn console_logs(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: GetConsoleLogsTool = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    // Page errors and CSS warnings come from the tab's watcher.
+    super::debugger::watch_session_tab(&session, &id, &tab).await;
+    Ok(args.report(&tab.log, session.lag_note()).await)
+}
+
+/// `audit_page`: the shared checks in the page, and the tab's console
+/// (its page errors come from the tab's watcher, as for `get_console_logs`).
+pub(crate) async fn audit_page(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: AuditPageTool = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    super::debugger::watch_session_tab(&session, &id, &tab).await;
+    let found = page::run_snippet(&tab.tab, &args.snippet()).await?;
+    Ok(args.report(found, &tab.log).await)
+}
+
+/// `get_network_logs`: REST requests (bodies through `network.getData`)
+/// and WebSocket frames (from the tab's RDP watcher, see `watch.rs`).
+pub(crate) async fn network_logs(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: GetNetworkLogsTool = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let watched = super::debugger::watch_session_tab(&session, &id, &tab).await;
+    let mut snapshot = args.collect(&tab.network).await;
+    let mut notes = Vec::new();
+    if args.wants_bodies() {
+        notes.extend(get_network_logs::still_loading_note(
+            fetch_bodies(&tab.tab, &mut snapshot).await,
+        ));
+    }
+    let wants_frames = args
+        .type_filter
+        .as_deref()
+        .is_none_or(|t| !t.eq_ignore_ascii_case("rest"));
+    if wants_frames && !watched {
+        notes.push(frames_note(session.spec.lock().await.has_debugger()).to_string());
+    }
+    notes.extend(session.lag_note());
+    args.finish(snapshot, notes)
+}
+
+/// What `get_issues` says on Firefox, which has no Issues panel.
+const FIREFOX_ISSUES: &str = "Firefox has no Issues panel: these are its security console messages (cookies, Content-Security-Policy, mixed content, CORS) and deprecation warnings; Chrome's other issue codes (form problems, LazyLoadImageIssue...) have no Firefox equivalent";
+
+/// `get_issues`: the tab's security console messages, read as issues
+/// (ISSUE-60); they come from Firefox's debugger.
+pub(crate) async fn issues(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: crate::handler::issues::GetIssuesTool = parse_args(params)?;
+    let (session, id, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    let watched = super::debugger::watch_session_tab(&session, &id, &tab).await;
+    let found = crate::handler::issues::firefox_issues(&args, &mut *tab.log.lock().await);
+    let mut notes = vec![FIREFOX_ISSUES.to_string()];
+    if !watched {
+        notes.push("Firefox reports these messages through its debugger port, which this tab does not have: none can be listed".to_string());
+    }
+    Ok(args.reply(&found, &notes))
+}
+
+/// Why a Firefox tab has no WebSocket frames: they come from its debugger.
+fn frames_note(has_debugger: bool) -> &'static str {
+    if has_debugger {
+        "WebSocket frames of this tab are not captured yet: Firefox's debugger could not find the tab (still opening, or closed); the next get_network_logs or debugger tool on it retries"
+    } else {
+        "WebSocket frames on Firefox need its debugger port (the server runs with --no-firefox-debugger, or the attached Firefox has no --firefox-rdp-port)"
+    }
+}
+
+/// Response bodies of the requests `get_network_logs::wants_body` picks
+/// (spike H11), and request bodies of the current navigation's requests
+/// that have one (ISSUE-78); how many are still loading (Firefox answers
+/// `network.getData` for those only once they end).
+async fn fetch_bodies(
+    tab: &bidi_browser_lite::Tab,
+    snapshot: &mut get_network_logs::NetworkSnapshot,
+) -> usize {
+    let current = &snapshot.current_ids;
+    let loading = get_network_logs::still_loading(&snapshot.requests, current);
+    for (id, request) in snapshot.requests.iter_mut() {
+        let sent = current.contains(id) && request.has_request_body;
+        if sent && request.request_post_data.is_none() {
+            let (body, encoding) = get_data(tab, id, "request").await.unzip();
+            request.request_post_data = body;
+            request.request_post_data_encoding = encoding.flatten();
+        }
+        if get_network_logs::wants_body(id, request, current) {
+            let (body, encoding) = get_data(tab, id, "response").await.unzip();
+            request.response_body = body;
+            request.response_body_encoding = encoding.flatten();
+        }
+    }
+    loading
+}
+
+/// The `kind` body (`request` or `response`) Firefox kept for request
+/// `id`, with `Some("base64")` when it is binary.
+async fn get_data(
+    tab: &bidi_browser_lite::Tab,
+    id: &str,
+    kind: &str,
+) -> Option<(String, Option<String>)> {
+    let params = json!({"dataType": kind, "request": id});
+    let ask = page::command(tab, "network.getData", params);
+    let Ok(Ok(reply)) = tokio::time::timeout(get_network_logs::BODY_WAIT, ask).await else {
+        // Kind only: the error text could quote the request.
+        tracing::debug!(request = %id, kind, "no body kept by Firefox");
+        return None;
+    };
+    let body = reply.pointer("/bytes/value").and_then(Value::as_str)?;
+    let base64 = reply.pointer("/bytes/type").and_then(Value::as_str) == Some("base64");
+    Some((body.to_string(), base64.then(|| "base64".to_string())))
+}
+
+/// `get_custom_events`: events of modules subscribed with `send_bidi_command`.
+pub(crate) async fn custom_events(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: GetCustomEventsTool = parse_args(params)?;
+    let (_, _, tab) = target(handler, &ids(&args.instance_id, &args.tab_id)).await?;
+    Ok(args.report(&tab.custom).await)
+}
+
+// ---- tabs ----
+
+/// `open_tab`.
+pub(crate) async fn open_tab(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: open_tab::OpenTabTool = parse_args(params)?;
+    let url = args.url.clone().unwrap_or_else(|| "about:blank".into());
+    crate::handler::navigation::checked_url(&url).map_err(CallToolError::from_message)?;
+    check_local(handler, &url)?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let browser = session.browser().await?;
+    // Checked before creating the page; a page that still fails to
+    // register is closed, so none is left open without a tab id.
+    read(&session.tabs)
+        .check_new(args.label.as_deref())
+        .map_err(CallToolError::from_message)?;
+    // Created blank and registered before navigating (as on Chrome), so the
+    // page's first events reach its buffers.
+    let tab = browser
+        .new_tab("about:blank")
+        .await
+        .map_err(super::lifecycle_error)?;
+    let context = tab.context_id().to_string();
+    let registered = write(&session.tabs).register(tab.clone(), args.label.clone(), &url);
+    let tab_id = match registered {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = tab.close().await;
+            return Err(CallToolError::from_message(e));
+        }
+    };
+    // The browser shows the new tab: it becomes the tab the tools act on.
+    write(&session.tabs).activate(&tab_id);
+    super::session::front_active(&session.tabs).await;
+    // Watched before it loads anything, so the first WebSocket frames count.
+    if let Ok((_, entry)) = session.tab(Some(&tab_id)).await {
+        super::debugger::watch_session_tab(&session, &tab_id, &entry).await;
+    }
+    let url = match url.as_str() {
+        "about:blank" => url,
+        _ => {
+            page::navigate(&tab, &url, handler.flags.local)
+                .await
+                .map_err(|e| {
+                    CallToolError::from_message(
+                        crate::handler::navigation::open_tab_navigation_failed(
+                            &e.to_string(),
+                            &tab_id,
+                        ),
+                    )
+                })?
+                .url
+        }
+    };
+    let reply = json!({"tab_id": tab_id, "target_id": context, "url": url, "label": args.label});
+    Ok(text(reply.to_string()))
+}
+
+/// `close_tab`.
+pub(crate) async fn close_tab(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: crate::handler::chrome_instance::close_tab::CloseTabTool = parse_args(params)?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let (id, tab) = match args.tab_id.as_deref() {
+        Some(tab_id) => session.tab(Some(tab_id)).await?,
+        None if read(&session.tabs).active.is_none() => {
+            return Err(CallToolError::from_message(
+                crate::handler::chrome_instance::close_tab::NO_TAB,
+            ));
+        }
+        None => session.tab(None).await?,
+    };
+    // Forgotten only once Firefox closed it: a tab whose close failed
+    // stays reachable.
+    tab.tab
+        .close()
+        .await
+        .map_err(|e| super::protocol_error("browsingContext.close", &e))?;
+    super::debugger::detach_tab(&session, &id).await;
+    write(&session.tabs).remove(&id);
+    super::session::front_active(&session.tabs).await;
+    let active = read(&session.tabs).active.clone();
+    Ok(text(
+        json!({"closed_tab_id": id, "active_tab_id": active}).to_string(),
+    ))
+}
+
+/// `list_tabs`.
+pub(crate) async fn list_tabs(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let ids: TargetArgs = parse_args(params)?;
+    let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    session.browser().await?;
+    let tabs = read(&session.tabs);
+    let mut entries: Vec<_> = tabs.tabs.iter().collect();
+    entries.sort_by_key(|(id, _)| crate::handler::chrome_instance::tab_registry::tab_number(id));
+    let rows: Vec<Value> = entries
+        .into_iter()
+        .map(|(id, t)| json!({"tab_id": id, "label": t.label, "target_id": t.tab.context_id(), "url": t.url}))
+        .collect();
+    Ok(text(
+        json!({"active_tab_id": tabs.active, "tabs": rows}).to_string(),
+    ))
+}
+
+/// `switch_tab`.
+pub(crate) async fn switch_tab(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let args: switch_tab::SwitchTabTool = parse_args(params)?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let (id, tab) = session.tab(Some(&args.tab_id)).await?;
+    write(&session.tabs).activate(&id);
+    let activate = args.activate.unwrap_or(true);
+    if activate {
+        tab.tab
+            .activate()
+            .await
+            .map_err(|e| super::protocol_error("browsingContext.activate", &e))?;
+    }
+    Ok(text(
+        json!({"active_tab_id": id, "activated_in_browser": activate}).to_string(),
+    ))
+}
+
+// ---- instances ----
+
+/// `open_instance` with `browser: "firefox"`.
+pub(crate) async fn open_instance(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: open_instance::OpenInstanceTool = parse_args(params)?;
+    let args = args.with_checked_proxy()?;
+    let id = match &args.label {
+        Some(label) => label.clone(),
+        None => handler.registry.generate_id(BrowserKind::Firefox),
+    };
+    let mut spec = handler.firefox_spec.clone();
+    spec.browser.headless = args.headless_for(handler);
+    spec.browser.user_profile = false;
+    spec.firefox.firefox_port = None;
+    spec.firefox.firefox_rdp_port = None;
+    spec.downloads_dir = handler.downloads_root(&id);
+    if let Some(proxy) = &args.proxy {
+        spec.proxy = Some(proxy.clone());
+    }
+    let mut desc = InstanceDescriptor::default_instance(0, Vec::new());
+    (desc.id, desc.label, desc.is_default, desc.browser) =
+        (id.clone(), args.label.clone(), false, BrowserKind::Firefox);
+    handler
+        .registry
+        .can_add(&desc)
+        .map_err(CallToolError::from_message)?;
+    handler.check_downloads_folder(&id)?;
+    let session = Arc::new(FirefoxSession::new(spec));
+    session.browser().await?;
+    let (host, port, profile_dir) = session.address().await.unwrap_or_default();
+    (desc.host, desc.port, desc.profile_dir) = (host, port, profile_dir);
+    if let Err(e) = handler.registry.add_firefox(desc.clone(), session.clone()) {
+        let _ = session.stop().await;
+        return Err(CallToolError::from_message(e));
+    }
+    let reply = json!({"instance_id": id, "browser": "firefox", "host": desc.host, "port": desc.port, "profile_dir": desc.profile_dir});
+    Ok(text(reply.to_string()))
+}
+
+/// `close_instance` on a Firefox instance.
+pub(crate) async fn close_instance(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: close_instance::CloseInstanceTool = parse_args(params)?;
+    let session = handler.firefox(Some(&args.instance_id)).await?;
+    let stopped = session.stop().await;
+    let is_default = args.instance_id == "default";
+    if !is_default {
+        handler.registry.remove_session(&args.instance_id);
+    }
+    stopped?;
+    let reply = json!({"instance_id": args.instance_id, "stopped": true, "removed_from_registry": !is_default});
+    Ok(text(reply.to_string()))
+}
+
+/// `stop_browser` on a Firefox instance (ends its BiDi session).
+pub(crate) async fn stop_browser(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let ids: TargetArgs = parse_args(params)?;
+    let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    session.stop().await?;
+    Ok(text(
+        "Firefox instance stopped successfully (its automation session was ended).",
+    ))
+}
+
+/// `restart_browser` on a Firefox instance.
+pub(crate) async fn restart_browser(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: crate::handler::chrome_instance::restart_chrome::RestartChromeTool =
+        parse_args(params)?;
+    let args = args.with_checked_proxy()?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    session.stop().await?;
+    if let Some(proxy) = &args.proxy_server {
+        session.spec.lock().await.proxy = Some(proxy.clone());
+    }
+    session.browser().await?;
+    if let Some((host, port, profile_dir)) = session.address().await {
+        let id = args.instance_id.clone().unwrap_or_else(|| "default".into());
+        handler.registry.update_descriptor(&id, |d| {
+            (d.host, d.port, d.profile_dir) = (host, port, profile_dir)
+        });
+    }
+    Ok(text("Firefox instance restarted successfully."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, arguments: Value) -> CallToolRequestParams {
+        serde_json::from_value(json!({"name": name, "arguments": arguments})).unwrap()
+    }
+
+    /// BID-13: --local blocks Firefox navigation like Chrome (before any launch).
+    #[tokio::test]
+    async fn local_mode_blocks_firefox_navigation() {
+        let mut handler = crate::handler::test_handler();
+        handler.flags.local = true;
+        handler.default_browser = BrowserKind::Firefox;
+        let err = navigate(
+            call("navigate", json!({"url": "https://example.com"})),
+            &handler,
+        )
+        .await;
+        assert!(format!("{:?}", err.unwrap_err()).contains("--local"));
+        let err = open_tab(
+            call("open_tab", json!({"url": "https://example.com"})),
+            &handler,
+        )
+        .await;
+        assert!(format!("{:?}", err.unwrap_err()).contains("--local"));
+    }
+
+    use super::super::test_support::{self as ts, evaluate_success};
+    use bidi_browser_lite::test_support::MockFirefox;
+
+    /// PDF-03 (Firefox): browsingContext.print on the tab, the PDF written
+    /// to the path.
+    #[tokio::test]
+    async fn firefox_writes_the_pdf() {
+        use base64::Engine;
+        let mock = MockFirefox::start(false).await.unwrap();
+        let pdf = b"%PDF-1.4\n1 0 obj <</Type /Page>>\n%%EOF";
+        let data = base64::engine::general_purpose::STANDARD.encode(pdf);
+        mock.bidi().respond_with(
+            "browsingContext.print",
+            move |_| json!({"data": data.clone()}),
+        );
+        let mut handler = ts::handler(&mock);
+        let root = tempfile::tempdir().unwrap();
+        handler.upload_roots = vec![root.path().to_path_buf()];
+        let path = root.path().join("page.pdf");
+        let args = json!({"path": path.display().to_string(), "page_ranges": "1"});
+        let reply = save_pdf(call("save_pdf", args), &handler).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), pdf);
+        assert!(
+            ts::text(&reply).contains("of 1 page(s)"),
+            "{}",
+            ts::text(&reply)
+        );
+        let sent = &mock.bidi().commands_named("browsingContext.print")[0].params;
+        assert_eq!(
+            *sent,
+            json!({"context": "ctx-0", "orientation": "portrait", "background": false,
+                "scale": 1.0, "pageRanges": ["1"]})
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// #125 (Firefox): with --downloads-dir, a label whose folder name would
+    /// pass the 255 bytes file systems take is refused before launching.
+    #[tokio::test]
+    async fn firefox_refuses_a_label_too_long_for_a_downloads_folder() {
+        // Given a server with --downloads-dir
+        let mock = MockFirefox::start(false).await.unwrap();
+        let mut handler = ts::handler(&mock);
+        handler.downloads_dir = Some(std::path::PathBuf::from("dl"));
+        // When a Firefox instance gets a label of 30 '数' (270 bytes)
+        let args = json!({"browser": "firefox", "label": "数".repeat(30)});
+        let error = open_instance(call("open_instance", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it is refused naming the length, and no session started
+        assert!(error.contains("270 bytes"), "{error}");
+        assert_eq!(mock.bidi().count("session.new"), 0);
+    }
+
+    /// #125 (Firefox): a downloads directory that cannot be created denies
+    /// every download, so none lands in Firefox's default folder (outside
+    /// the directory the operator chose).
+    #[tokio::test]
+    async fn firefox_denies_downloads_without_a_directory() {
+        // Given --downloads-dir under a file, where no folder can be made
+        let mock = MockFirefox::start(false).await.unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut handler = ts::handler(&mock);
+        handler.downloads_dir = Some(file.path().to_path_buf());
+        // When the instance starts
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        // Then Firefox is told to deny downloads
+        let set = mock.bidi().commands_named("browser.setDownloadBehavior");
+        assert_eq!(
+            set[0].params,
+            json!({"downloadBehavior": {"type": "denied"}})
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// A Firefox whose navigation `n1` got a document response with
+    /// `status` and `headers` (BiDi header list).
+    async fn navigation_answered(status: i64, headers: Value) -> (MockFirefox, McpHandler) {
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.navigate",
+            |_| json!({"navigation": "n1", "url": "http://127.0.0.1:8/page"}),
+        );
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        let request = json!({"request": "r1", "url": "http://127.0.0.1:8/page", "method": "GET", "headers": []});
+        let sent = json!({"context": "ctx-0", "navigation": "n1", "request": request.clone()});
+        mock.bidi().emit("network.beforeRequestSent", sent);
+        let response = json!({"status": status, "statusText": "", "headers": headers});
+        let done = json!({"context": "ctx-0", "navigation": "n1", "request": request, "response": response});
+        mock.bidi().emit("network.responseCompleted", done);
+        (mock, handler)
+    }
+
+    /// AUD-EV-11 (Firefox): the document's HTTP status is in the reply.
+    #[tokio::test]
+    async fn navigate_reports_the_http_status() {
+        let (_mock, handler) = navigation_answered(404, json!([])).await;
+        let args = json!({"url": "http://127.0.0.1:8/page"});
+        let reply = navigate(call("navigate", args), &handler).await.unwrap();
+        let body = ts::json_of(&reply);
+        assert_eq!(body["status"], 404, "{body}");
+        assert_eq!(body["notes"][0], "the server answered HTTP 404");
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-21 (Firefox): a URL Firefox downloads fails, saying so (it
+    /// used to answer "Navigated to <previous URL>").
+    #[tokio::test]
+    async fn download_fails_saying_so() {
+        let attachment = json!([{"name": "Content-Disposition", "value": {"type": "string", "value": "attachment; filename=a.bin"}}]);
+        let (_mock, handler) = navigation_answered(200, attachment).await;
+        let args = json!({"url": "http://127.0.0.1:8/page"});
+        let error = navigate(call("navigate", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        let download = crate::handler::navigation::DOWNLOAD;
+        assert_eq!(
+            error,
+            format!("Navigation failed: {download} (http://127.0.0.1:8/page)")
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// The error of `tool` (`navigate` to `url`, or `reload`) on a Firefox
+    /// that will not finish the navigation (its prompt waits) and asks for
+    /// authentication at `url` a moment after it starts, failing if it took
+    /// more than a few seconds.
+    async fn asked_for_auth(tool: &str, url: &str) -> String {
+        let (mock, handler) = navigation_answered(200, json!([])).await;
+        mock.bidi().stop_replying();
+        let bidi = mock.bidi();
+        let asks = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let request = json!({"request": "r9", "url": url, "method": "GET", "headers": []});
+            bidi.emit(
+                "network.beforeRequestSent",
+                json!({"context": "ctx-0", "navigation": "n9", "request": request}),
+            );
+            let header = json!([{"name": "WWW-Authenticate", "value": {"type": "string", "value": "Basic realm=\"bench\""}}]);
+            let response = json!({"status": 401, "headers": header, "authChallenges": [{"scheme": "Basic", "realm": "bench"}]});
+            bidi.emit("network.authRequired", json!({"context": "ctx-0", "navigation": "n9", "request": request, "response": response, "isBlocked": false}));
+        };
+        let started = std::time::Instant::now();
+        let navigation = async {
+            match tool {
+                "reload" => reload(call("reload", json!({})), &handler).await,
+                _ => navigate(call("navigate", json!({"url": url})), &handler).await,
+            }
+        };
+        let (outcome, ()) = tokio::join!(navigation, asks);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        outcome.unwrap_err().to_string()
+    }
+
+    /// ISSUE-50 (Firefox): a navigation that asks for HTTP authentication
+    /// fails at once saying so (Firefox showed its prompt, and navigate
+    /// waited 30 s and answered the previous page).
+    #[tokio::test]
+    async fn authentication_fails_at_once() {
+        // Given a page behind HTTP authentication
+        let url = "http://127.0.0.1:8/auth";
+        // When navigate goes there, Then it fails at once, naming it
+        let error = asked_for_auth("navigate", url).await;
+        let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
+        assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+    }
+
+    /// ISSUE-50 (Firefox): a reload that meets HTTP authentication (the
+    /// page now asks for it) fails at once too, with the request's URL.
+    #[tokio::test]
+    async fn reload_behind_authentication_fails_at_once() {
+        // Given a page that now asks for HTTP authentication
+        let url = "http://127.0.0.1:8/page";
+        // When it is reloaded, Then the reload fails at once, naming it
+        let error = asked_for_auth("reload", url).await;
+        let expected = crate::handler::navigation::auth_required(Some("Basic realm=\"bench\""));
+        assert_eq!(error, format!("Navigation failed: {expected} ({url})"));
+    }
+
+    /// ISSUE-39 (Firefox): a navigation Firefox turns into a download (a
+    /// type it saves, without Content-Disposition) fails as on Chrome; it
+    /// answered "Navigated to <previous URL>".
+    #[tokio::test]
+    async fn saved_types_fail_as_downloads() {
+        let (mock, handler) = navigation_answered(200, json!([])).await;
+        let download = json!({"context": "ctx-0", "navigation": "n1", "url": "http://127.0.0.1:8/file.csv", "suggestedFilename": "file.csv"});
+        mock.bidi()
+            .emit("browsingContext.downloadWillBegin", download);
+        let args = json!({"url": "http://127.0.0.1:8/file.csv"});
+        let error = navigate(call("navigate", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        let expected = crate::handler::navigation::DOWNLOAD;
+        assert_eq!(
+            error,
+            format!("Navigation failed: {expected} (http://127.0.0.1:8/file.csv)")
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// BID-12 / NAV-01 / NAV-02: navigate waits for completion and answers
+    /// the committed URL (after redirects) in the shared shape.
+    #[tokio::test]
+    async fn navigate_waits_for_complete() {
+        // Given a Firefox instance whose navigation to /start ends on /final
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.1:8/final", "children": null}]})
+        });
+        let handler = ts::handler(&mock);
+        // When navigate runs
+        let url = "http://127.0.0.1:8/start";
+        let reply = navigate(call("navigate", json!({"url": url})), &handler)
+            .await
+            .unwrap();
+        // Then browsingContext.navigate waited for "complete"
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["wait"], "complete");
+        assert_eq!(sent[0].params["url"], url);
+        // And the reply has the final URL, the tab and the BiDi ids
+        assert!(ts::text(&reply).starts_with("Navigated to http://127.0.0.1:8/final."));
+        let body = ts::json_of(&reply);
+        assert_eq!(body["url"], "http://127.0.0.1:8/final");
+        assert_eq!(body["tab_id"], "tab-1");
+        assert!(body["browser"]["navigation"].is_string(), "{body}");
+        assert_eq!(
+            mock.bidi()
+                .commands_named("browsingContext.getTree")
+                .last()
+                .unwrap()
+                .params,
+            json!({"root": "ctx-0", "maxDepth": 0})
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// NAV-05 (#105, Firefox): with --local, a navigation that a redirect
+    /// takes to an address that is not local fails naming --local and that
+    /// URL, and the tab is sent back to about:blank.
+    #[tokio::test]
+    async fn local_mode_refuses_a_redirect_to_a_remote_address() {
+        // Given a --local Firefox whose navigation to a local URL ends remote
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.2:8/m.html", "children": null}]})
+        });
+        let mut handler = ts::handler(&mock);
+        handler.flags.local = true;
+        // When navigate runs
+        let args = json!({"url": "http://127.0.0.1:8/redirect"});
+        let error = navigate(call("navigate", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails naming --local and the remote origin (not its path)
+        assert!(
+            error.contains("--local") && error.ends_with("(http://127.0.0.2:8)"),
+            "{error}"
+        );
+        // And the tab was sent back to about:blank, waiting for it
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].params["url"], "about:blank");
+        assert_eq!(sent[1].params["wait"], "complete");
+        ts::stop(&handler).await;
+    }
+
+    /// NAV-06 / NAV-07 (#105, Firefox): with --local, a history move or a
+    /// reload that ends on an address that is not local fails the same way.
+    #[tokio::test]
+    async fn local_mode_refuses_history_and_reload_that_end_remote() {
+        // Given a --local Firefox tab whose page is now remote
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.traverseHistory",
+            |_| json!({"type": "success", "result": {}}),
+        );
+        mock.bidi().respond_with(
+            "browsingContext.reload",
+            |_| json!({"navigation": "n2", "url": "http://127.0.0.2:8/m.html"}),
+        );
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.2:8/m.html", "children": null}]})
+        });
+        page_with_point(&mock, json!(true));
+        let mut handler = ts::handler(&mock);
+        handler.flags.local = true;
+        // When it goes back, then reloads
+        let back = navigate(call("navigate", json!({"history": "back"})), &handler).await;
+        let reloaded = reload(call("reload", json!({})), &handler).await;
+        // Then both fail naming --local, and the tab is sent to about:blank
+        for result in [back, reloaded] {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("--local") && error.ends_with("(http://127.0.0.2:8)"),
+                "{error}"
+            );
+        }
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|c| c.params["url"] == "about:blank"));
+        ts::stop(&handler).await;
+    }
+
+    /// A --local Firefox whose navigations, history moves and reloads fail
+    /// (as a prompt the page opens while loading fails them) on a tab that
+    /// is then on `landed`; about:blank loads.
+    fn failing_on(mock: &MockFirefox, landed: &'static str) -> McpHandler {
+        let failed = || json!({"type": "error", "error": "unknown error", "message": "Error: X"});
+        let bidi = mock.bidi();
+        bidi.respond_with(
+            "browsingContext.navigate",
+            move |params| match params["url"].as_str() {
+                Some("about:blank") => json!({"navigation": "n2", "url": "about:blank"}),
+                _ => failed(),
+            },
+        );
+        bidi.respond_with("browsingContext.traverseHistory", move |_| failed());
+        bidi.respond_with("browsingContext.reload", move |_| failed());
+        bidi.respond_with("browsingContext.handleUserPrompt", |_| json!({}));
+        bidi.respond_with(
+            "browsingContext.getTree",
+            move |_| json!({"contexts": [{"context": "ctx-0", "url": landed, "children": null}]}),
+        );
+        let mut handler = ts::handler(mock);
+        handler.flags.local = true;
+        handler
+    }
+
+    /// The `navigate` (to a URL, then back) and `reload` errors on `handler`.
+    async fn navigation_errors(handler: &McpHandler) -> Vec<String> {
+        let to = json!({"url": "http://127.0.0.1:8/redirect"});
+        let results = [
+            navigate(call("navigate", to), handler).await,
+            navigate(call("navigate", json!({"history": "back"})), handler).await,
+            reload(call("reload", json!({})), handler).await,
+        ];
+        results
+            .into_iter()
+            .map(|r| r.unwrap_err().to_string())
+            .collect()
+    }
+
+    /// NAV-08 (#117, Firefox): with --local, a navigation, history move or
+    /// reload that fails (a prompt of the page) once the tab is on an
+    /// address that is not local fails as --local, not with its own error
+    /// (the prompt's text): the prompt is dismissed and the tab sent back
+    /// to about:blank, so no later tool reads the page.
+    #[tokio::test]
+    async fn local_mode_refuses_a_failed_navigation_that_ends_remote() {
+        // Given a --local Firefox whose navigations fail on a remote page
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = failing_on(&mock, "http://127.0.0.2:8/alert.html");
+        // When navigate, history back and reload run
+        for error in navigation_errors(&handler).await {
+            // Then each fails naming --local and the remote origin
+            assert!(
+                error.contains("--local") && error.ends_with("(http://127.0.0.2:8)"),
+                "{error}"
+            );
+        }
+        // And each dismissed the prompt, then sent the tab to about:blank
+        let dismissed = mock
+            .bidi()
+            .commands_named("browsingContext.handleUserPrompt");
+        assert_eq!(dismissed.len(), 3);
+        assert_eq!(
+            dismissed[0].params,
+            json!({"context": "ctx-0", "accept": false})
+        );
+        let blank = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(
+            blank
+                .iter()
+                .filter(|c| c.params["url"] == "about:blank")
+                .count(),
+            3
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// NAV-08 (#117, Firefox): a failure on a local page keeps its error.
+    #[tokio::test]
+    async fn local_mode_keeps_a_local_pages_failure() {
+        // Given a --local Firefox whose navigations fail on a local page
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = failing_on(&mock, "http://127.0.0.1:8/alert.html");
+        // When navigate, history back and reload run
+        for error in navigation_errors(&handler).await {
+            // Then each fails with its own error
+            assert!(!error.contains("--local"), "{error}");
+        }
+        // And nothing was dismissed or blanked
+        assert_eq!(mock.bidi().count("browsingContext.handleUserPrompt"), 0);
+        assert_eq!(
+            mock.bidi().commands_named("browsingContext.navigate").len(),
+            1
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// Firefox's reply to a navigation to an unknown host (Firefox 157).
+    fn unknown_host(mock: &MockFirefox) {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/bidi/navigate-unknown-host.json"
+        ))
+        .unwrap();
+        mock.bidi()
+            .respond_with("browsingContext.navigate", move |_| fixture.clone());
+    }
+
+    /// NAV-03: a network error fails with the same wording as on Chrome.
+    #[tokio::test]
+    async fn unknown_host_fails_navigation() {
+        // Given a host Firefox cannot resolve
+        let mock = MockFirefox::start(false).await.unwrap();
+        unknown_host(&mock);
+        let handler = ts::handler(&mock);
+        // When navigate runs
+        let args = json!({"url": "http://nonexistent-host.invalid/"});
+        let error = navigate(call("navigate", args), &handler)
+            .await
+            .unwrap_err();
+        // Then it fails with Firefox's code and the URL
+        assert_eq!(
+            error.to_string(),
+            "Navigation failed: NS_ERROR_UNKNOWN_HOST (http://nonexistent-host.invalid/)"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// NAV-04: open_tab to an unreachable host fails and names the tab,
+    /// created blank and registered before the navigation.
+    #[tokio::test]
+    async fn open_tab_with_bad_url_fails_naming_the_tab() {
+        // Given a host Firefox cannot resolve
+        let mock = MockFirefox::start(false).await.unwrap();
+        unknown_host(&mock);
+        let handler = ts::handler(&mock);
+        // When open_tab opens it
+        let args = json!({"url": "http://nonexistent-host.invalid/"});
+        let error = open_tab(call("open_tab", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then the error names the tab that stays open
+        assert_eq!(
+            error,
+            "Navigation failed: NS_ERROR_UNKNOWN_HOST (http://nonexistent-host.invalid/). The tab stays open as tab-2 (close it with close_tab)."
+        );
+        let created = mock.bidi().commands_named("browsingContext.create");
+        assert_eq!(created.len(), 1);
+        let navigated = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(navigated[0].params["wait"], "complete");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-58 (Firefox): a reload aborted as NS_BINDING_ABORTED (a page
+    /// mounting iframes right after load) is retried once after a pause.
+    #[tokio::test]
+    async fn aborted_reload_is_retried_once() {
+        // Given a Firefox that aborts the first reload and answers the second
+        let mock = MockFirefox::start(false).await.unwrap();
+        let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let aborted = first.clone();
+        mock.bidi().respond_with("browsingContext.reload", move |_| {
+            if aborted.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                json!({"type": "error", "error": "unknown error", "message": "Error: NS_BINDING_ABORTED"})
+            } else {
+                json!({"navigation": "n2", "url": "http://127.0.0.1:8/page"})
+            }
+        });
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.1:8/page", "children": null}]})
+        });
+        let handler = ts::handler(&mock);
+        // When reload runs, Then it answers the second attempt, only two sent
+        let reply = reload(call("reload", json!({})), &handler).await.unwrap();
+        assert!(ts::text(&reply).starts_with("Page reloaded."));
+        assert_eq!(mock.bidi().count("browsingContext.reload"), 2);
+    }
+
+    /// NAV-05: reload answers the same shape as navigate.
+    #[tokio::test]
+    async fn reload_reports_url() {
+        // Given a Firefox tab
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.reload",
+            |_| json!({"navigation": "n2", "url": "http://127.0.0.1:8/page"}),
+        );
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.1:8/page", "children": null}]})
+        });
+        let handler = ts::handler(&mock);
+        // When reload runs
+        let reply = reload(call("reload", json!({})), &handler).await.unwrap();
+        // Then it reports the URL in the shared shape
+        assert!(ts::text(&reply).starts_with("Page reloaded."));
+        let body = ts::json_of(&reply);
+        assert_eq!(body["url"], "http://127.0.0.1:8/page");
+        assert_eq!(body["tab_id"], "tab-1");
+        assert_eq!(body["browser"]["navigation"], "n2");
+        assert_eq!(
+            mock.bidi().commands_named("browsingContext.reload")[0].params["wait"],
+            "complete"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-31 (Firefox): history 'back' traverses one entry back, waits
+    /// for the document to finish loading and reports its URL; at the
+    /// first entry it fails without moving.
+    #[tokio::test]
+    async fn history_back_traverses_one_entry() {
+        // Given a Firefox tab with a previous page
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with(
+            "browsingContext.traverseHistory",
+            |_| json!({"type": "success", "result": {}}),
+        );
+        mock.bidi().respond_with("browsingContext.getTree", |_| {
+            json!({"contexts": [{"context": "ctx-0", "url": "http://127.0.0.1:8/one", "children": null}]})
+        });
+        page_with_point(&mock, json!(true));
+        let handler = ts::handler(&mock);
+        // When it goes back
+        let reply = navigate(call("navigate", json!({"history": "back"})), &handler)
+            .await
+            .unwrap();
+        // Then one entry back is traversed and reported
+        let sent = &mock
+            .bidi()
+            .commands_named("browsingContext.traverseHistory")[0]
+            .params;
+        assert_eq!(sent, &json!({"context": "ctx-0", "delta": -1}));
+        assert!(ts::text(&reply).starts_with("Went back to http://127.0.0.1:8/one."));
+        assert!(ts::json_of(&reply).get("notes").is_none());
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-31 (Firefox): no entry there is a clear error.
+    #[tokio::test]
+    async fn history_without_an_entry_fails() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("browsingContext.traverseHistory", |_| {
+            json!({"type": "error", "error": "no such history entry", "message": "No history entry at delta 1"})
+        });
+        let handler = ts::handler(&mock);
+        let error = navigate(call("navigate", json!({"history": "forward"})), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no next page"), "{error}");
+        ts::stop(&handler).await;
+    }
+
+    /// A Firefox page where the element to drag is at (10, 20), the drop
+    /// target at (110, 220), and the HTML5 replay answers `html5`.
+    fn drag_page(mock: &MockFirefox, html5: Value) {
+        mock.bidi().respond_with("script.evaluate", move |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            let value = if expression.contains("labelOf") {
+                json!({"status": "ok", "x": 10, "y": 20})
+            } else if expression.contains("DataTransfer") {
+                html5.clone()
+            } else if expression.contains("'dragstart', stop") {
+                json!(true)
+            } else {
+                json!({"status": "ok", "x": 110, "y": 220})
+            };
+            evaluate_success(ts::remote(&value))
+        });
+    }
+
+    /// ISSUE-81 (Firefox): `wheel: true` dispatches a BiDi wheel action at
+    /// the element's point.
+    #[tokio::test]
+    async fn wheel_dispatches_a_wheel_action() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        drag_page(&mock, json!(false));
+        let handler = ts::handler(&mock);
+        let args = json!({"selector": "#map", "wheel": true, "x": 5, "y": -120});
+        let reply = scroll(call("scroll", args), &handler).await.unwrap();
+        let sent = mock.bidi().commands_named("input.performActions");
+        let wheel = &sent[0].params["actions"][0];
+        assert_eq!(
+            (wheel["type"].clone(), wheel["id"].clone()),
+            (json!("wheel"), json!("wheel"))
+        );
+        let expected = json!({"type": "scroll", "x": 10, "y": 20, "deltaX": 5, "deltaY": -120, "origin": "viewport"});
+        assert_eq!(wheel["actions"][0], expected);
+        assert!(ts::text(&reply).starts_with("Dispatched a wheel event (deltaX 5, deltaY -120)"));
+        ts::stop(&handler).await;
+    }
+
+    /// The pointer actions of every `input.performActions` the mock got.
+    fn pointer_actions(mock: &MockFirefox) -> Vec<Value> {
+        mock.bidi()
+            .commands_named("input.performActions")
+            .iter()
+            .flat_map(|c| {
+                c.params["actions"][0]["actions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// ISSUE-30 (Firefox): without an HTML5 drag the element is dragged
+    /// with pointer actions: press, moves (each after a pause) with the
+    /// button held, release on the target.
+    #[tokio::test]
+    async fn drag_uses_pointer_actions() {
+        // Given a pointer-driven element
+        let mock = MockFirefox::start(false).await.unwrap();
+        drag_page(&mock, json!({"status": "pointer"}));
+        let handler = ts::handler(&mock);
+        // When it is dragged
+        let args = json!({"from": "#knob", "to": "#zone"});
+        let reply = drag(call("drag", args), &handler).await.unwrap();
+        // Then the pointer presses, moves every step and releases
+        let actions = pointer_actions(&mock);
+        let kinds: Vec<&str> = actions.iter().filter_map(|a| a["type"].as_str()).collect();
+        assert_eq!(&kinds[..2], ["pointerMove", "pointerDown"]);
+        assert_eq!(kinds.last(), Some(&"pointerUp"));
+        assert_eq!(kinds.iter().filter(|k| **k == "pointerMove").count(), 11);
+        assert_eq!(kinds.iter().filter(|k| **k == "pause").count(), 11);
+        let last_move = actions
+            .iter()
+            .rev()
+            .find(|a| a["type"] == "pointerMove")
+            .unwrap();
+        assert_eq!(
+            (last_move["x"].clone(), last_move["y"].clone()),
+            (json!(110), json!(220))
+        );
+        assert!(ts::text(&reply).starts_with("Dragged '#knob' onto '#zone'"));
+        assert!(!ts::text(&reply).contains("Note:"));
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-30 (Firefox): an HTML5 drag the press started is replayed by
+    /// script; the button is only moved to the target and released, and
+    /// the reply says so.
+    #[tokio::test]
+    async fn drag_replays_html5_on_firefox() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        drag_page(&mock, json!({"status": "simulated", "dropped": true}));
+        let handler = ts::handler(&mock);
+        let args = json!({"from": "#card", "to": "#column"});
+        let reply = drag(call("drag", args), &handler).await.unwrap();
+        let actions = pointer_actions(&mock);
+        let moves = actions
+            .iter()
+            .filter(|a| a["type"] == "pointerMove")
+            .count();
+        assert_eq!(moves, 3, "start, first step, target: {actions:?}");
+        let text = ts::text(&reply);
+        assert!(
+            text.contains("dispatched by script along the path; the target accepted the drop"),
+            "{text}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-27 (Firefox): a click on an element of a frame of another
+    /// origin is checked and performed in the frame's browsing context
+    /// (found from its iframe's window), in the frame's coordinates.
+    #[tokio::test]
+    async fn clicks_in_a_frame_go_to_its_context() {
+        // Given frame f1 of the tab, shown by the iframe e2 (context ctx-9)
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            if expression.contains(".contentWindow") {
+                return evaluate_success(json!({"type": "window", "value": {"context": "ctx-9"}}));
+            }
+            evaluate_success(ts::remote(&json!({"status": "ok", "x": 5, "y": 7})))
+        });
+        mock.bidi().respond_with(
+            "browsingContext.getTree",
+            |_| json!({"contexts": [{"context": "ctx-9", "url": "http://b/", "children": null}]}),
+        );
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (id, _) = session.tab(None).await.unwrap();
+        let entry = crate::handler::frames::FrameEntry {
+            key: "ctx-9".into(),
+            parent: 0,
+            owner: "e2".into(),
+        };
+        session.frames.with(&id, |table| table.register(entry));
+        // When f1e5 is clicked
+        click_element(call("click_element", json!({"selector": "f1e5"})), &handler)
+            .await
+            .unwrap();
+        // Then the frame was marked, and the click checked and sent in it
+        let evaluated = mock.bidi().commands_named("script.evaluate");
+        let last = &evaluated.last().unwrap().params;
+        assert_eq!(last["target"], json!({"context": "ctx-9"}));
+        assert!(evaluated.iter().any(|c| {
+            c.params["expression"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("browser-control-mcp.frame')] = 1")
+        }));
+        let clicked = &mock.bidi().commands_named("input.performActions")[0].params;
+        assert_eq!(clicked["context"], "ctx-9");
+        assert_eq!(clicked["actions"][0]["actions"][0]["x"], 5);
+        ts::stop(&handler).await;
+    }
+
+    /// A mock page whose click snippet answers `point`.
+    fn page_with_point(mock: &MockFirefox, point: Value) {
+        mock.bidi().respond_with("script.evaluate", move |_| {
+            evaluate_success(ts::remote(&point))
+        });
+    }
+
+    /// A mock page where `#go` is visible at (5, 7).
+    fn page_with_button(mock: &MockFirefox) {
+        page_with_point(mock, json!({"status": "ok", "x": 5, "y": 7}));
+    }
+
+    /// The script and input commands the mock received, in order.
+    fn script_and_input(mock: &MockFirefox) -> Vec<String> {
+        mock.bidi()
+            .commands()
+            .into_iter()
+            .map(|c| c.method)
+            .filter(|m| m.starts_with("script.") || m.starts_with("input."))
+            .collect()
+    }
+
+    /// BID-16 / AUD-IN-01: click_element clicks, through input actions, the
+    /// viewport point the shared snippet checked (scrolled into view, not
+    /// covered), so both browsers click the same point.
+    #[tokio::test]
+    async fn click_uses_the_checked_viewport_point() {
+        // Given a page where "#go" is visible at (5, 7)
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_button(&mock);
+        let handler = ts::handler(&mock);
+        // When click_element "#go" runs
+        let reply = click_element(call("click_element", json!({"selector": "#go"})), &handler)
+            .await
+            .unwrap();
+        // Then one check, pointer actions at that viewport point, release
+        assert!(ts::text(&reply).contains("(5, 7)"), "{}", ts::text(&reply));
+        assert_eq!(
+            script_and_input(&mock),
+            [
+                "script.evaluate",
+                "input.performActions",
+                "input.releaseActions"
+            ]
+        );
+        let actions = &mock.bidi().commands_named("input.performActions")[0].params;
+        let first = &actions["actions"][0]["actions"][0];
+        assert_eq!(
+            (&first["origin"], &first["x"], &first["y"]),
+            (&json!("viewport"), &json!(5), &json!(7))
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-90 (Firefox): a click whose handler closes its own tab
+    /// (`window.close()`) happened: releasing the input state then fails
+    /// with "no such frame", which is not reported as an error (it was a
+    /// raw protocol error).
+    #[tokio::test]
+    async fn a_click_that_closes_its_tab_is_a_click() {
+        // Given a button whose click closes the tab
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_button(&mock);
+        mock.bidi().respond_with("input.releaseActions", |_| {
+            json!({"type": "error", "error": "no such frame", "message": "Browsing Context with id ctx-0 not found"})
+        });
+        let handler = ts::handler(&mock);
+        // When it is clicked
+        let reply =
+            click_element(call("click_element", json!({"selector": "#go"})), &handler).await;
+        // Then the click is reported
+        let reply = reply.unwrap();
+        assert!(
+            ts::text(&reply).starts_with("Successfully clicked"),
+            "{}",
+            ts::text(&reply)
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// The arguments of a wait that never ends by itself (30 s).
+    fn never_ending_wait() -> Value {
+        json!({"text": "NeverThere", "timeout_ms": 30000})
+    }
+
+    /// ISSUE-107 (Firefox): a wait_for whose instance is closed (the
+    /// connection drops) ends at once saying so; it retried until its
+    /// timeout and blamed a 256 MB reply.
+    #[tokio::test]
+    async fn wait_for_ends_at_once_when_the_instance_closes() {
+        // Given a page where the text never shows
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_point(&mock, json!({"href": "http://a/", "text": false}));
+        let handler = ts::handler(&mock);
+        // When the connection drops while wait_for runs (close_instance)
+        let waiting = wait_for(call("wait_for", never_ending_wait()), &handler);
+        let dropping = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            mock.bidi().drop_connections();
+        };
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(waiting, dropping);
+        // Then it fails at once, saying the connection dropped and why
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        let dropped =
+            "The connection to Firefox dropped while running wait_for: the instance was closed";
+        assert!(error.starts_with(dropped), "{error}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-107 (Firefox): a wait_for whose tab is gone ("no such frame"
+    /// three checks in a row) ends at once, as on Chrome.
+    #[tokio::test]
+    async fn wait_for_ends_at_once_when_the_tab_is_gone() {
+        // Given a tab whose browsing context no longer exists
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_point(&mock, json!({"href": "http://a/", "text": false}));
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            json!({"type": "error", "error": "no such frame", "message": "Browsing Context with id ctx-0 not found"})
+        });
+        // When wait_for runs
+        let started = std::time::Instant::now();
+        let outcome = wait_for(call("wait_for", never_ending_wait()), &handler).await;
+        // Then it fails at once, saying the tab closed
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.starts_with("The tab closed while running wait_for"),
+            "{error}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-107 (Firefox): a tab Firefox destroys
+    /// (`browsingContext.contextDestroyed`: close_tab, window.close()) ends
+    /// a wait_for at once, while its checks still answer.
+    #[tokio::test]
+    async fn wait_for_ends_when_firefox_destroys_the_tab() {
+        // Given a page where the text never shows
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_point(&mock, json!({"href": "http://a/", "text": false}));
+        let handler = ts::handler(&mock);
+        // When Firefox destroys the tab while wait_for runs
+        let waiting = wait_for(call("wait_for", never_ending_wait()), &handler);
+        let destroying = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let destroyed = json!({"context": "ctx-0", "url": "http://a/", "children": null});
+            mock.bidi()
+                .emit("browsingContext.contextDestroyed", destroyed);
+        };
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(waiting, destroying);
+        // Then it fails at once, saying the tab closed
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.starts_with("The tab closed while running wait_for"),
+            "{error}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-107 (Firefox): a "no such frame" now and then (a navigation
+    /// replacing the context) and other failed checks are checked again:
+    /// the wait goes on and answers once the page shows the text.
+    #[tokio::test]
+    async fn wait_for_checks_again_after_passing_failures() {
+        // Given a page whose checks fail twice "no such frame" with another
+        // error between, then show the text
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        mock.bidi().respond_with("script.evaluate", move |_| {
+            let error = |code: &str| json!({"type": "error", "error": code, "message": "m"});
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 2 => error("no such frame"),
+                1 => error("unknown error"),
+                _ => evaluate_success(ts::remote(&json!({"href": "http://a/", "text": true}))),
+            }
+        });
+        // When wait_for runs
+        let reply = wait_for(call("wait_for", never_ending_wait()), &handler).await;
+        // Then it answered once the text showed
+        assert!(ts::text(&reply.unwrap()).starts_with("Waited "));
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-2 (Firefox): wait_for evaluates the shared check without
+    /// awaiting promises and answers from its outcome, as on Chrome.
+    #[tokio::test]
+    async fn wait_for_answers_from_the_shared_check() {
+        // Given a page where the text shows
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_point(&mock, json!({"href": "http://a/", "text": true}));
+        let handler = ts::handler(&mock);
+        // When wait_for runs
+        let args = json!({"text": "Welcome"});
+        let reply = wait_for(call("wait_for", args), &handler).await.unwrap();
+        // Then it answered from one check
+        assert!(
+            ts::text(&reply).starts_with("Waited "),
+            "{}",
+            ts::text(&reply)
+        );
+        assert_eq!(ts::json_of(&reply)["url"], "http://a/");
+        let sent = &mock.bidi().commands_named("script.evaluate")[0].params;
+        assert_eq!(sent["awaitPromise"], false);
+        assert!(
+            sent["expression"]
+                .as_str()
+                .unwrap()
+                .contains("const text = \"Welcome\"")
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-7 (Firefox): a double click with Shift holds the key while the
+    /// pointer presses twice; press_key wraps the key in its modifiers.
+    #[tokio::test]
+    async fn click_options_and_keys_become_actions() {
+        // Given a page where "#go" is visible at (5, 7) and focusable
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let focus = params["expression"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("el.focus()");
+            let value = if focus {
+                json!({"status": "focused"})
+            } else {
+                json!({"status": "ok", "x": 5, "y": 7})
+            };
+            evaluate_success(ts::remote(&value))
+        });
+        let handler = ts::handler(&mock);
+        // When it is double-clicked with Shift, then gets Control+Enter
+        let args = json!({"selector": "#go", "click_count": 2, "modifiers": ["Shift"]});
+        click_element(call("click_element", args), &handler)
+            .await
+            .unwrap();
+        let args = json!({"selector": "#go", "key": "Enter", "modifiers": ["Control"]});
+        let reply = press_key(call("press_key", args), &handler).await.unwrap();
+        // Then the click's pointer and key sources, and the key's actions
+        let sent = mock.bidi().commands_named("input.performActions");
+        let pointer: Vec<&str> = sent[0].params["actions"][0]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            pointer,
+            [
+                "pause",
+                "pointerMove",
+                "pointerDown",
+                "pointerUp",
+                "pointerDown",
+                "pointerUp"
+            ]
+        );
+        assert_eq!(
+            sent[0].params["actions"][1]["actions"][0]["value"],
+            "\u{E008}"
+        );
+        let keys = &sent[1].params["actions"][0]["actions"];
+        assert_eq!(
+            (keys[0]["value"].clone(), keys[1]["value"].clone()),
+            (json!("\u{E009}"), json!("\u{E007}"))
+        );
+        assert_eq!(ts::text(&reply), "Pressed Control+Enter in '#go'.");
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-15: on Firefox too, scroll reports the positions and says when
+    /// the window did not move.
+    #[tokio::test]
+    async fn scroll_reports_when_the_window_did_not_move() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let still =
+            json!({"status": "done", "before": {"x": 0, "y": 0}, "after": {"x": 0, "y": 0}});
+        page_with_point(&mock, still);
+        let handler = ts::handler(&mock);
+        let reply = scroll(call("scroll", json!({"y": 500})), &handler)
+            .await
+            .unwrap();
+        assert!(ts::text(&reply).starts_with("The window did not move"));
+        assert_eq!(ts::json_of(&reply)["after"], json!({"x": 0, "y": 0}));
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-37 (Firefox): a control that stays disabled is waited for,
+    /// then refused without a pointer action.
+    #[tokio::test]
+    async fn disabled_controls_are_refused() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        page_with_point(
+            &mock,
+            json!({"status": "ok", "x": 5, "y": 7, "disabled": true}),
+        );
+        let handler = ts::handler(&mock);
+        let error = click_element(call("click_element", json!({"selector": "#b"})), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Element '#b' is disabled"), "{error}");
+        assert!(
+            mock.bidi()
+                .commands_named("input.performActions")
+                .is_empty()
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-03: on Firefox too, a covered element is not clicked.
+    #[tokio::test]
+    async fn click_on_covered_element_sends_no_input() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let covered = json!({"status": "covered", "by": "div#overlay", "x": 81, "y": 240});
+        page_with_point(&mock, covered);
+        let handler = ts::handler(&mock);
+        let error = click_element(call("click_element", json!({"selector": "#b"})), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Element '#b' is covered by 'div#overlay'"),
+            "{error}"
+        );
+        // The mouse moved there to reveal a hover control (ISSUE-26), nothing was pressed
+        let sent = script_and_input(&mock);
+        assert_eq!(
+            sent,
+            [
+                "script.evaluate",
+                "input.performActions",
+                "input.releaseActions",
+                "script.evaluate"
+            ]
+        );
+        let moved = mock.bidi().commands_named("input.performActions")[0]
+            .params
+            .to_string();
+        assert!(
+            moved.contains("pointerMove") && !moved.contains("pointerDown"),
+            "{moved}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// BID-16: a missing element fails and sends no input action.
+    #[tokio::test]
+    async fn click_on_missing_element_sends_no_input() {
+        // Given a page without "#go"
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "null"}))
+        });
+        let handler = ts::handler(&mock);
+        // When click_element "#go" runs
+        let error = click_element(call("click_element", json!({"selector": "#go"})), &handler)
+            .await
+            .unwrap_err();
+        // Then it names the selector and no input action was sent (it was
+        // checked again meanwhile, in case it appears: ISSUE-37)
+        assert!(error.to_string().contains("#go"), "{error}");
+        assert!(
+            script_and_input(&mock)
+                .iter()
+                .all(|m| m == "script.evaluate")
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// A mock page whose fill preparation answers `prepared` and whose
+    /// result snippet answers `typed`.
+    fn fill_page(mock: &MockFirefox, prepared: Value, typed: Value) {
+        mock.bidi().respond_with("script.evaluate", move |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            let value = if expression.contains("'ready'") {
+                &prepared
+            } else {
+                &typed
+            };
+            evaluate_success(ts::remote(value))
+        });
+    }
+
+    /// AUD-EV-05 (Firefox): an open prompt blocks page tools with its text;
+    /// handle_dialog answers it through browsingContext.handleUserPrompt.
+    #[tokio::test]
+    async fn open_prompt_blocks_tools_until_handled() {
+        // Given a tab that opened a confirm
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi()
+            .respond_with("browsingContext.handleUserPrompt", |_| json!({}));
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let opened =
+            json!({"context": "ctx-0", "type": "confirm", "message": "Sure?", "handler": "ignore"});
+        mock.bidi().emit("browsingContext.userPromptOpened", opened);
+        let (_, tab) = session.tab(None).await.unwrap();
+        for _ in 0..100 {
+            if tab.dialog.lock().await.open.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // When evaluate_js runs, it fails naming the dialog
+        let evaluate = || call("evaluate_js", json!({"expression": "1"}));
+        let error = evaluate_js(evaluate(), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("A JavaScript confirm dialog is open on this tab (\"Sure?\")"),
+            "{error}"
+        );
+        // And handle_dialog dismisses it
+        let reply = handle_dialog(call("handle_dialog", json!({"accept": false})), &handler)
+            .await
+            .unwrap();
+        assert!(ts::text(&reply).starts_with("Dialog dismissed."));
+        let sent = &mock
+            .bidi()
+            .commands_named("browsingContext.handleUserPrompt")[0]
+            .params;
+        assert_eq!(sent, &json!({"context": "ctx-0", "accept": false}));
+        assert!(tab.dialog.lock().await.open.is_none());
+        ts::stop(&handler).await;
+    }
+
+    /// Waits until the pump recorded the dialog `tab` opened.
+    async fn opened(tab: &crate::backend::bidi::session::FirefoxTab) {
+        for _ in 0..100 {
+            if tab.dialog.lock().await.open.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// ISSUE-80 (Firefox): accepting a `prompt` without `prompt_text`
+    /// answers its default (`userText`), as a user pressing OK does.
+    #[tokio::test]
+    async fn accepted_prompts_answer_their_default() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi()
+            .respond_with("browsingContext.handleUserPrompt", |_| json!({}));
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        let prompt = json!({"context": "ctx-0", "type": "prompt", "message": "Name?", "handler": "ignore", "defaultValue": "default-name"});
+        mock.bidi().emit("browsingContext.userPromptOpened", prompt);
+        opened(&tab).await;
+        handle_dialog(call("handle_dialog", json!({"accept": true})), &handler)
+            .await
+            .unwrap();
+        let sent = mock
+            .bidi()
+            .commands_named("browsingContext.handleUserPrompt");
+        assert_eq!(sent[0].params["userText"], "default-name");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-76 (Firefox): accepting a `beforeunload` returns once the
+    /// navigation it allowed committed, so a navigation right after does
+    /// not cancel it ("Beforeunload prompt was rejected"); dismissing one,
+    /// or accepting another dialog, does not wait.
+    #[tokio::test]
+    async fn accepted_beforeunload_waits_for_the_navigation() {
+        // Given a tab with a beforeunload open, whose navigation commits 300 ms
+        // after the dialog is answered
+        let mock = std::sync::Arc::new(MockFirefox::start(false).await.unwrap());
+        mock.bidi()
+            .respond_with("browsingContext.handleUserPrompt", |_| json!({}));
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        let open = |kind: &str| json!({"context": "ctx-0", "type": kind, "message": "Leave?", "handler": "ignore"});
+        mock.bidi()
+            .emit("browsingContext.userPromptOpened", open("beforeunload"));
+        opened(&tab).await;
+        let firefox = mock.clone();
+        tokio::spawn(async move {
+            let bidi = firefox.bidi();
+            while bidi.count("browsingContext.handleUserPrompt") == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let committed = json!({"context": "ctx-0", "navigation": "n9", "timestamp": 1, "url": "http://a/next"});
+            bidi.emit("browsingContext.navigationCommitted", committed);
+        });
+        // When it is accepted
+        let start = std::time::Instant::now();
+        let accept = call("handle_dialog", json!({"accept": true}));
+        let reply = handle_dialog(accept, &handler).await.unwrap();
+        // Then the call returned once the navigation committed, naming it
+        let waited = start.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(300),
+            "{waited:?}"
+        );
+        assert!(waited < std::time::Duration::from_secs(3), "{waited:?}");
+        assert!(
+            ts::text(&reply).contains("http://a/next"),
+            "{}",
+            ts::text(&reply)
+        );
+        // And a dismissed one answers at once
+        mock.bidi()
+            .emit("browsingContext.userPromptOpened", open("beforeunload"));
+        opened(&tab).await;
+        let start = std::time::Instant::now();
+        handle_dialog(call("handle_dialog", json!({"accept": false})), &handler)
+            .await
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-22 (Firefox): a full-page capture of a tall page is clipped
+    /// to FULL_PAGE_MAX and the reply says so.
+    #[tokio::test]
+    async fn tall_full_page_is_cut_with_a_note() {
+        use crate::handler::cdp_domains::page::capture_screenshot::FULL_PAGE_MAX;
+        // Given a page 1905 x 30000 px
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(ts::remote(&json!({"width": 1905, "height": 30000})))
+        });
+        mock.bidi().respond_with(
+            "browsingContext.captureScreenshot",
+            |_| json!({"type": "success", "result": {"data": "iVBO"}}),
+        );
+        let handler = ts::handler(&mock);
+        // When the whole page is captured
+        let args = json!({"full_page": true});
+        let reply = capture_screenshot(call("capture_screenshot", args), &handler)
+            .await
+            .unwrap();
+        // Then the capture is a box clip of the document's top, with a note
+        let sent = &mock
+            .bidi()
+            .commands_named("browsingContext.captureScreenshot")[0]
+            .params;
+        assert_eq!(sent["origin"], "document");
+        assert_eq!(
+            sent["clip"],
+            json!({"type": "box", "x": 0.0, "y": 0.0, "width": 1905.0, "height": FULL_PAGE_MAX})
+        );
+        let note = &reply.content[1].as_text_content().unwrap().text;
+        assert!(note.contains("16384 of 30000"), "{note}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-33 (Firefox): with a selector the capture is a box clip of the
+    /// document, at the element.
+    #[tokio::test]
+    async fn an_element_is_captured_alone() {
+        // Given an element at (10, 2000) of 123 x 45 px in the document
+        let mock = MockFirefox::start(false).await.unwrap();
+        let measured = json!({"status": "ok", "x": 10, "y": 2000, "width": 123, "height": 45});
+        page_with_point(&mock, measured);
+        mock.bidi().respond_with(
+            "browsingContext.captureScreenshot",
+            |_| json!({"type": "success", "result": {"data": "iVBO"}}),
+        );
+        let handler = ts::handler(&mock);
+        // When it is captured
+        let args = json!({"selector": "#chart"});
+        capture_screenshot(call("capture_screenshot", args), &handler)
+            .await
+            .unwrap();
+        // Then the capture is clipped to its box
+        let sent = &mock
+            .bidi()
+            .commands_named("browsingContext.captureScreenshot")[0]
+            .params;
+        assert_eq!(sent["origin"], "document");
+        assert_eq!(
+            sent["clip"],
+            json!({"type": "box", "x": 10.0, "y": 2000.0, "width": 123.0, "height": 45.0})
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-12 (Firefox): an object result is held by reference and
+    /// measured in the page; one over the limit is described, never sent
+    /// whole, and the reference is released.
+    #[tokio::test]
+    async fn large_objects_are_measured_in_the_page() {
+        // Given a page where the expression is an array too large to return
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |_| {
+            evaluate_success(json!({"type": "array", "handle": "h1"}))
+        });
+        mock.bidi().respond_with("script.callFunction", |_| {
+            evaluate_success(ts::remote(&json!({"__bcm_too_large__": 25_000_000})))
+        });
+        let handler = ts::handler(&mock);
+        // When evaluate_js runs
+        let args = json!({"expression": "big"});
+        let reply = evaluate_js(call("evaluate_js", args), &handler)
+            .await
+            .unwrap();
+        // Then the reply describes it
+        let body: Value = serde_json::from_str(&ts::text(&reply)).unwrap();
+        assert_eq!(body["value"], Value::Null);
+        assert_eq!(body["subtype"], "array");
+        assert_eq!(body["truncated"], true);
+        assert!(
+            body["description"].as_str().unwrap().contains("25000000"),
+            "{body}"
+        );
+        // And the evaluation was by reference, the read measured, the handle released
+        let sent = &mock.bidi().commands_named("script.evaluate")[0].params;
+        assert_eq!(sent["resultOwnership"], "root");
+        assert_eq!(sent["serializationOptions"]["maxObjectDepth"], 0);
+        let read = &mock.bidi().commands_named("script.callFunction")[0].params;
+        assert_eq!(read["this"], json!({"handle": "h1"}));
+        assert!(
+            read["functionDeclaration"]
+                .as_str()
+                .unwrap()
+                .contains("JSON.stringify")
+        );
+        let released = &mock.bidi().commands_named("script.disown")[0].params;
+        assert_eq!(released["handles"], json!(["h1"]));
+        ts::stop(&handler).await;
+    }
+
+    /// #121 (Firefox): `user_gesture: true` runs the expression with user
+    /// activation (`userActivation`, also when it runs again as an async
+    /// function); without it, and for the server's own reads, none is sent.
+    #[tokio::test]
+    async fn user_activation_is_sent_only_when_asked() {
+        // Given a page that refuses top-level await
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            if expression.starts_with("(async () =>") {
+                return evaluate_success(json!({"type": "object", "handle": "h1"}));
+            }
+            let syntax = json!({"type": "error", "handle": "e1"});
+            let details = json!({"text": "SyntaxError: await is only valid in async functions and the top level bodies of modules", "lineNumber": 0, "columnNumber": 0, "exception": syntax, "stackTrace": {"callFrames": []}});
+            json!({"type": "success", "result": {"type": "exception", "exceptionDetails": details, "realm": "r1"}})
+        });
+        mock.bidi().respond_with("script.callFunction", |_| {
+            evaluate_success(ts::remote(&json!({"a": 1})))
+        });
+        let handler = ts::handler(&mock);
+        // When evaluate_js runs with user_gesture true, then without it
+        let expression = "await navigator.clipboard.writeText('x')";
+        for args in [
+            json!({"expression": expression, "user_gesture": true}),
+            json!({"expression": expression}),
+        ] {
+            evaluate_js(call("evaluate_js", args), &handler)
+                .await
+                .unwrap();
+        }
+        // Then only the first call's evaluations carried user activation
+        let sent = |method: &str| -> Vec<Value> {
+            let commands = mock.bidi().commands_named(method);
+            commands
+                .iter()
+                .map(|c| c.params["userActivation"].clone())
+                .collect()
+        };
+        assert_eq!(
+            sent("script.evaluate"),
+            [json!(true), json!(true), Value::Null, Value::Null]
+        );
+        // And the server's own reads of the result never did
+        assert!(sent("script.callFunction").iter().all(Value::is_null));
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-02 (Firefox): an object is read through MEASURE (its JSON
+    /// form, named by its class when not a plain one); ISSUE-88: one
+    /// without a JSON form (a Map) is previewed in the page, and a function
+    /// is described by its source, as on Chrome.
+    #[tokio::test]
+    async fn objects_are_read_as_json_and_named() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", |params| {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            let kind = match expression {
+                "m" => "map",
+                "f" => "function",
+                _ => "object",
+            };
+            evaluate_success(json!({"type": kind, "handle": "h1"}))
+        });
+        mock.bidi().respond_with("script.callFunction", |params| {
+            let declaration = params["functionDeclaration"].as_str().unwrap_or_default();
+            if declaration.contains("JSON.parse(json)") {
+                evaluate_success(ts::remote(
+                    &json!({"__bcm_class__": "URL", "__bcm_value__": "http://a/"}),
+                ))
+            } else if declaration.contains("__bcm_preview__") {
+                evaluate_success(ts::remote(
+                    &json!({"__bcm_preview__": [[1, 2]], "__bcm_class__": "Map(1)"}),
+                ))
+            } else {
+                evaluate_success(
+                    json!({"type": "string", "value": "function foo(a) { return a; }"}),
+                )
+            }
+        });
+        let handler = ts::handler(&mock);
+        let body = async |expression: &str| -> Value {
+            let args = json!({"expression": expression});
+            let reply = evaluate_js(call("evaluate_js", args), &handler)
+                .await
+                .unwrap();
+            serde_json::from_str(&ts::text(&reply)).unwrap()
+        };
+        let url = json!({"value": "http://a/", "type": "object", "description": "URL"});
+        assert_eq!(body("u").await, url);
+        let map = json!({"value": [[1, 2]], "type": "object", "subtype": "map", "description": "Map(1)", "preview": true});
+        assert_eq!(body("m").await, map);
+        let function = body("f").await;
+        assert_eq!(function["description"], "function foo(a) { return a; }");
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-20 (Firefox): a bad format fails before any capture (Firefox
+    /// answered a PNG, labelled `image/gif`).
+    #[tokio::test]
+    async fn bad_format_sends_nothing() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        let args = json!({"format": "gif"});
+        let error = capture_screenshot(call("capture_screenshot", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Unsupported image format 'gif'"), "{error}");
+        assert!(
+            mock.bidi()
+                .commands_named("browsingContext.captureScreenshot")
+                .is_empty()
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-14: a long text is typed in batches of KEYS_PER_ACTION
+    /// characters, so no `input.performActions` outlasts the command timeout
+    /// (20 000 characters timed out half typed).
+    #[tokio::test]
+    async fn long_text_is_typed_in_batches() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let typed = json!({"status": "done", "matches": true, "empty": false});
+        fill_page(&mock, json!({"status": "ready"}), typed);
+        let handler = ts::handler(&mock);
+        let text = "x".repeat(page::KEYS_PER_ACTION * 2 + 1);
+        let args = json!({"selector": "#a", "text": text});
+        fill_input(call("fill_input", args), &handler)
+            .await
+            .unwrap();
+        let batches = mock.bidi().commands_named("input.performActions");
+        assert_eq!(batches.len(), 3);
+        let keys = |i: usize| {
+            batches[i].params["actions"][0]["actions"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            (keys(0), keys(1), keys(2)),
+            (page::KEYS_PER_ACTION * 2, page::KEYS_PER_ACTION * 2, 2)
+        );
+        assert_eq!(mock.bidi().commands_named("input.releaseActions").len(), 1);
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-08: on Firefox too, a non-editable element fails and no key is typed.
+    #[tokio::test]
+    async fn fill_non_editable_sends_no_keys() {
+        // Given a page where "#d" is read-only
+        let mock = MockFirefox::start(false).await.unwrap();
+        let prepared = json!({"status": "not_editable", "reason": "read-only"});
+        fill_page(&mock, prepared, json!(null));
+        let handler = ts::handler(&mock);
+        // When fill_input targets it
+        let args = json!({"selector": "#d", "text": "x"});
+        let error = fill_input(call("fill_input", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails like on Chrome and no input action was sent
+        assert_eq!(
+            error,
+            "Element '#d' is not editable (read-only); nothing was typed."
+        );
+        assert_eq!(script_and_input(&mock), ["script.evaluate"]);
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-IN-10: on Firefox too, a field left empty after typing is an error.
+    #[tokio::test]
+    async fn fill_rejected_text_is_an_error() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let typed = json!({"status": "done", "matches": false, "empty": true});
+        fill_page(&mock, json!({"status": "ready"}), typed);
+        let handler = ts::handler(&mock);
+        let args = json!({"selector": "#num", "text": "abc"});
+        let error = fill_input(call("fill_input", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("'#num' is empty after typing"), "{error}");
+        ts::stop(&handler).await;
+    }
+
+    /// BID-17: fill_input focuses and clears, then types every character.
+    #[tokio::test]
+    async fn fill_replaces_value() {
+        // Given a page where "#q" exists
+        let mock = MockFirefox::start(false).await.unwrap();
+        let typed = json!({"status": "done", "matches": true, "empty": false});
+        fill_page(&mock, json!({"status": "ready"}), typed);
+        let handler = ts::handler(&mock);
+        // When fill_input types "ñandú"
+        let args = json!({"selector": "#q", "text": "ñandú"});
+        fill_input(call("fill_input", args), &handler)
+            .await
+            .unwrap();
+        // Then the clear snippet ran before the key actions, one down/up per char
+        let commands = mock.bidi().commands();
+        let clear = commands
+            .iter()
+            .position(|c| c.method == "script.evaluate")
+            .unwrap();
+        let typed = commands
+            .iter()
+            .position(|c| c.method == "input.performActions")
+            .unwrap();
+        assert!(clear < typed);
+        assert!(
+            commands[clear].params["expression"]
+                .as_str()
+                .unwrap()
+                .contains("focus()")
+        );
+        let keys = commands[typed].params["actions"][0]["actions"]
+            .as_array()
+            .unwrap();
+        let downs: String = keys
+            .iter()
+            .filter(|k| k["type"] == "keyDown")
+            .map(|k| k["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(downs, "ñandú");
+        assert_eq!(keys.len(), 10);
+        assert_eq!(mock.bidi().count("input.releaseActions"), 1);
+        ts::stop(&handler).await;
+    }
+
+    /// BID-19: inspect_dom works on Firefox with the same output as Chrome.
+    #[tokio::test]
+    async fn inspect_dom_same_output_as_chrome() {
+        use crate::handler::cdp_domains::runtime::inspect_dom::InspectDomTool;
+        use crate::handler::cdp_domains::tests::{mock_handler, spawn_mock_chrome_server};
+        // Given the HTML the Chrome mock serves, also served by the Firefox mock
+        let html = "<html><body><h1>Hello World</h1><div id='test'>This is a test</div><input id='test-input' value='' /></body></html>";
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("script.evaluate", move |_| {
+            evaluate_success(json!({"type": "string", "value": html}))
+        });
+        let firefox = ts::handler(&mock);
+        let chrome = mock_handler(spawn_mock_chrome_server().await);
+        // When inspect_dom looks for "test" on both
+        let args = json!({"query": "test", "before": 10, "after": 10});
+        let on_firefox = inspect_dom(call("inspect_dom", args.clone()), &firefox)
+            .await
+            .unwrap();
+        let on_chrome = InspectDomTool::handle(call("inspect_dom", args), &chrome)
+            .await
+            .unwrap();
+        // Then the replies are identical
+        assert_eq!(ts::text(&on_firefox), ts::text(&on_chrome));
+        ts::stop(&firefox).await;
+    }
+
+    /// The `get_network_logs` reply (and the mock) for one answered request
+    /// of the current navigation whose `network.getData` answers `bytes`.
+    async fn body_reply(bytes: Value) -> (MockFirefox, CallToolResult) {
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi()
+            .respond_with("network.getData", move |_| json!({"bytes": bytes.clone()}));
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        {
+            let mut network = tab.network.lock().await;
+            for (method, fixture) in [
+                (
+                    "network.beforeRequestSent",
+                    include_str!("../../../tests/fixtures/bidi/event-before-request-sent.json"),
+                ),
+                (
+                    "network.responseCompleted",
+                    include_str!("../../../tests/fixtures/bidi/event-response-completed.json"),
+                ),
+            ] {
+                let event: Value = serde_json::from_str(fixture).unwrap();
+                super::super::pump::on_network(method, &event["params"], &mut network);
+            }
+        }
+        let args = json!({"include_details": true, "type_filter": "rest"});
+        let reply = network_logs(call("get_network_logs", args), &handler)
+            .await
+            .unwrap();
+        ts::stop(&handler).await;
+        (mock, reply)
+    }
+
+    /// What the mock Firefox kept: request `BIN`'s body is binary.
+    fn kept_body(params: &Value) -> Value {
+        let bytes = match params["dataType"].as_str() {
+            Some("request") if params["request"] == "BIN" => {
+                json!({"type": "base64", "value": "AP8B"})
+            }
+            Some("request") => json!({"type": "string", "value": "{\"a\":1}"}),
+            _ => json!({"type": "string", "value": "ok"}),
+        };
+        json!({"bytes": bytes})
+    }
+
+    /// ISSUE-78 (Firefox): request bodies are collected too and fetched
+    /// with `network.getData {dataType: "request"}` for a request that has
+    /// one (it was always null); a binary one says it is base64.
+    #[tokio::test]
+    async fn request_bodies_are_fetched() {
+        // Given a session collecting request and response bodies
+        let mock = MockFirefox::start(false).await.unwrap();
+        mock.bidi().respond_with("network.getData", kept_body);
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        let collectors = mock.bidi().commands_named("network.addDataCollector");
+        assert_eq!(
+            collectors[0].params["dataTypes"],
+            json!(["request", "response"])
+        );
+        // And two answered POSTs with a body, and a GET without one
+        {
+            let mut network = tab.network.lock().await;
+            for (id, method, size) in [("TXT", "POST", 7), ("BIN", "POST", 3), ("GET", "GET", 0)] {
+                let request = json!({"request": id, "url": "http://a/echo", "method": method, "headers": [], "bodySize": size});
+                let answer =
+                    json!({"request": request, "response": {"status": 200, "headers": []}});
+                super::super::pump::on_network(
+                    "network.beforeRequestSent",
+                    &json!({"request": request}),
+                    &mut network,
+                );
+                super::super::pump::on_network("network.responseCompleted", &answer, &mut network);
+            }
+        }
+        // When get_network_logs asks for details with the bodies shown
+        let args = json!({"include_details": true, "type_filter": "rest", "include_sensitive_headers": true});
+        let reply = network_logs(call("get_network_logs", args), &handler)
+            .await
+            .unwrap();
+        // Then each request body was asked once, and is in the reply
+        let asked: Vec<String> = mock
+            .bidi()
+            .commands_named("network.getData")
+            .into_iter()
+            .filter(|c| c.params["dataType"] == "request")
+            .map(|c| c.params["request"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        let requests = &ts::json_of(&reply)["requests"];
+        assert_eq!(requests["TXT"]["request_post_data"], "{\"a\":1}");
+        assert_eq!(requests["BIN"]["request_post_data"], "AP8B");
+        assert_eq!(requests["BIN"]["request_post_data_encoding"], "base64");
+        assert!(
+            requests["GET"]
+                .get("request_post_data")
+                .is_none_or(Value::is_null)
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// BID-22: response bodies are fetched with network.getData (spike H11 ✅).
+    #[tokio::test]
+    async fn response_bodies_follow_spike() {
+        // Given one answered request of the current navigation on tab-1
+        // When get_network_logs asks for details
+        let (mock, reply) = body_reply(json!({"type": "string", "value": "{\"ok\":true}"})).await;
+        // Then the body came from network.getData for that request
+        let sent = mock.bidi().commands_named("network.getData");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["dataType"], "response");
+        assert!(sent[0].params["request"].is_string());
+        assert!(
+            ts::text(&reply).contains("{\\\"ok\\\":true}"),
+            "{}",
+            ts::text(&reply)
+        );
+        assert!(!ts::text(&reply).contains("response_body_encoding"));
+    }
+
+    /// AUD-OB-14 (Firefox): a response still loading (only
+    /// responseStarted) is not asked for its body, and the reply says so
+    /// (network.getData waited 10 s for an open event stream).
+    #[tokio::test]
+    async fn unfinished_responses_are_noted_not_fetched() {
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(None).await.unwrap();
+        {
+            let mut network = tab.network.lock().await;
+            for (method, fixture) in [
+                (
+                    "network.beforeRequestSent",
+                    include_str!("../../../tests/fixtures/bidi/event-before-request-sent.json"),
+                ),
+                (
+                    "network.responseStarted",
+                    include_str!("../../../tests/fixtures/bidi/event-response-completed.json"),
+                ),
+            ] {
+                let event: Value = serde_json::from_str(fixture).unwrap();
+                super::super::pump::on_network(method, &event["params"], &mut network);
+            }
+        }
+        let args = json!({"include_details": true, "type_filter": "rest"});
+        let reply = network_logs(call("get_network_logs", args), &handler)
+            .await
+            .unwrap();
+        assert!(mock.bidi().commands_named("network.getData").is_empty());
+        let notes = &ts::json_of(&reply)["notes"];
+        assert!(
+            notes[0]
+                .as_str()
+                .unwrap()
+                .starts_with("1 response still loading"),
+            "{notes}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-OB-15 (Firefox): a binary body says it is base64.
+    #[tokio::test]
+    async fn base64_bodies_are_marked() {
+        let (_mock, reply) = body_reply(json!({"type": "base64", "value": "iVBORw0K"})).await;
+        let body = ts::json_of(&reply);
+        let request = body["requests"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(request["response_body"], "iVBORw0K");
+        assert_eq!(request["response_body_encoding"], "base64");
+    }
+
+    /// The resources of a Firefox 157 fixture packet.
+    fn fixture_resources(fixture: &str) -> Vec<Value> {
+        let packet: Value = serde_json::from_str(fixture).unwrap();
+        packet["array"][0][1].as_array().unwrap().clone()
+    }
+
+    /// Calls `name` until its reply contains `needle` (the watcher's
+    /// resources arrive asynchronously); the last reply.
+    async fn until_contains(handler: &McpHandler, name: &str, args: Value, needle: &str) -> String {
+        let mut reply = String::new();
+        for _ in 0..100 {
+            let result = match name {
+                "get_network_logs" => network_logs(call(name, args.clone()), handler).await,
+                "audit_page" => audit_page(call(name, args.clone()), handler).await,
+                _ => console_logs(call(name, args.clone()), handler).await,
+            };
+            reply = ts::text(&result.unwrap());
+            if reply.contains(needle) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        reply
+    }
+
+    /// FWS-01 / FWS-02 / FWS-07: frames are recorded both ways, the filters
+    /// work, and frames keep flowing after a navigation.
+    #[tokio::test]
+    async fn firefox_websocket_frames_are_captured() {
+        use bidi_browser_lite::test_support::fixtures::RDP_RESOURCES_WEBSOCKET;
+        // Given a Firefox tab watched since the session started
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        // When the page exchanges frames
+        rdp.emit_resources("websocket", fixture_resources(RDP_RESOURCES_WEBSOCKET));
+        // Then get_network_logs filters them like on Chrome
+        let args = json!({"type_filter": "websocket", "ws_content_filter": "echo", "url_filter": "8808", "include_details": true});
+        let reply = until_contains(&handler, "get_network_logs", args, "echo:").await;
+        let body: Value = serde_json::from_str(&reply).unwrap();
+        let frames = body["websocket_frames"]["38"].as_array().unwrap();
+        assert_eq!(frames.len(), 1, "{reply}");
+        assert!(body.get("notes").is_none(), "{reply}");
+        // And after a navigation (new target) frames keep coming
+        rdp.navigate();
+        let mut later = fixture_resources(RDP_RESOURCES_WEBSOCKET);
+        later[0]["httpChannelId"] = json!(41);
+        later[1]["httpChannelId"] = json!(41);
+        rdp.emit_resources("websocket", later[..2].to_vec());
+        let args = json!({"type_filter": "websocket"});
+        let reply = until_contains(&handler, "get_network_logs", args, "\n41 sent").await;
+        assert!(reply.contains("\n41 sent ws://127.0.0.1:8808/"), "{reply}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-55 (Firefox): the shared checks run in the tab's page, and
+    /// its console errors fail best practices.
+    #[tokio::test]
+    async fn audit_runs_the_checks_in_the_page() {
+        // Given a page whose checks find nothing, and a script error
+        let mock = MockFirefox::start(false).await.unwrap();
+        let found = json!({"type": "object", "value": [
+            ["url", {"type": "string", "value": "http://a/"}],
+            ["notes", {"type": "array", "value": []}],
+            ["audits", {"type": "array", "value": []}]]});
+        mock.bidi()
+            .respond_with("script.evaluate", move |_| evaluate_success(found.clone()));
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        let error = json!({"type": "javascript", "level": "error", "text": "boom",
+            "timestamp": 1_791_822_789_737_u64, "source": {"context": "ctx-0", "realm": "r"}});
+        mock.bidi().emit("log.entryAdded", error);
+        // When the page is audited, Then the error fails best practices
+        let reply = until_contains(&handler, "audit_page", json!({}), "boom").await;
+        assert!(
+            reply.starts_with("Audit of http://a/: 1 failing check(s)"),
+            "{reply}"
+        );
+        let sent = mock.bidi().commands_named("script.evaluate");
+        let expression = sent[0].params["expression"].as_str().unwrap();
+        assert!(
+            expression.contains("const audit = (wanted, maxElements)"),
+            "{expression}"
+        );
+    }
+
+    /// FWS-03 / FWS-04: page errors reach the console with honest labels,
+    /// once even when BiDi reports them too.
+    #[tokio::test]
+    async fn firefox_page_errors_reach_the_console_once() {
+        use bidi_browser_lite::test_support::fixtures::RDP_RESOURCES_ERROR_MESSAGE;
+        // Given a watched Firefox tab
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        handler
+            .firefox(None)
+            .await
+            .unwrap()
+            .browser()
+            .await
+            .unwrap();
+        // When BiDi and the watcher both report one script error
+        let text = "ReferenceError: nonExistentFunctionCallHere is not defined";
+        let bidi = json!({"type": "javascript", "level": "error", "text": text,
+            "timestamp": 1_791_822_789_737_u64, "source": {"context": "ctx-0", "realm": "r"}});
+        mock.bidi().emit("log.entryAdded", bidi);
+        let errors = fixture_resources(RDP_RESOURCES_ERROR_MESSAGE);
+        rdp.emit_resources("error-message", errors);
+        // Then it is listed once, as a javascript error, next to the cookie warning
+        let details = json!({"include_details": true});
+        let reply = until_contains(&handler, "get_console_logs", details, "security").await;
+        let body: Value = serde_json::from_str(&reply).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let script: Vec<&Value> = messages.iter().filter(|m| m["text"] == text).collect();
+        assert_eq!(script.len(), 1, "{reply}");
+        assert_eq!(script[0]["source"], "javascript");
+        assert!(
+            messages.iter().any(|m| m["source"] == "security"),
+            "{reply}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// BKD-06: Tab ids are MCP-level and map to native ids.
+    #[tokio::test]
+    async fn tab_ids_map_to_native_ids() {
+        // Given a Firefox instance over the mock (tab-1 is its first context)
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        // When open_tab creates a page
+        let opened = ts::json_of(
+            &open_tab(call("open_tab", json!({})), &handler)
+                .await
+                .unwrap(),
+        );
+        // Then the reply has an MCP tab id and the native context id
+        assert_eq!(opened["tab_id"], "tab-2");
+        let context = opened["target_id"].as_str().unwrap().to_string();
+        // And a later call with that tab id reaches the native context
+        let args = json!({"tab_id": "tab-2", "url": "http://127.0.0.1:8/"});
+        navigate(call("navigate", args), &handler).await.unwrap();
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.last().unwrap().params["context"], context.as_str());
+        ts::stop(&handler).await;
+    }
+
+    /// The contexts `browsingContext.activate` was sent for, in order.
+    fn activated(mock: &MockFirefox) -> Vec<String> {
+        mock.bidi()
+            .commands_named("browsingContext.activate")
+            .iter()
+            .filter_map(|c| c.params["context"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The native context of tab `id`.
+    async fn context_of(handler: &McpHandler, id: &str) -> String {
+        let session = handler.firefox(None).await.unwrap();
+        let (_, tab) = session.tab(Some(id)).await.unwrap();
+        tab.tab.context_id().to_string()
+    }
+
+    /// ISSUE-68 (Firefox): open_tab makes the new tab the active one, in
+    /// front, as the browser shows it.
+    #[tokio::test]
+    async fn opened_tab_becomes_active_in_front() {
+        // Given a Firefox instance with tab-1
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        // When open_tab creates a page
+        let reply = open_tab(call("open_tab", json!({})), &handler).await;
+        let opened = ts::json_of(&reply.unwrap());
+        // Then it is the active tab and in front
+        let session = handler.firefox(None).await.unwrap();
+        assert_eq!(read(&session.tabs).active.as_deref(), Some("tab-2"));
+        let context = opened["target_id"].as_str().unwrap().to_string();
+        assert_eq!(activated(&mock).last(), Some(&context));
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-68 (Firefox): closing the active tab brings the next active
+    /// one to the front, so its page is not left hidden.
+    #[tokio::test]
+    async fn closing_the_active_tab_fronts_the_next_one() {
+        // Given tab-1 and the active tab-2
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        open_tab(call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        let args = json!({"tab_id": "tab-2"});
+        switch_tab(call("switch_tab", args.clone()), &handler)
+            .await
+            .unwrap();
+        // When the active tab is closed
+        close_tab(call("close_tab", args), &handler).await.unwrap();
+        // Then tab-1 is active and in front
+        let first = context_of(&handler, "tab-1").await;
+        let session = handler.firefox(None).await.unwrap();
+        assert_eq!(read(&session.tabs).active.as_deref(), Some("tab-1"));
+        assert_eq!(activated(&mock).last(), Some(&first));
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-69 (Firefox): close_tab without tab_id closes the active tab,
+    /// and the next active one is the most recently active (tab-2, not the
+    /// highest id), as on Chrome; list_tabs lists them by number.
+    #[tokio::test]
+    async fn close_tab_defaults_to_the_active_tab() {
+        // Given tab-1..tab-3, used in the order 1, 2, 3, 2
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        for _ in 0..2 {
+            open_tab(call("open_tab", json!({})), &handler)
+                .await
+                .unwrap();
+        }
+        let to = |id: &str| call("switch_tab", json!({"tab_id": id}));
+        switch_tab(to("tab-2"), &handler).await.unwrap();
+        // When close_tab runs without tab_id
+        let reply = close_tab(call("close_tab", json!({})), &handler).await;
+        // Then tab-2 is closed and tab-3, used before it, is active
+        let body = ts::json_of(&reply.unwrap());
+        assert_eq!(body["closed_tab_id"], "tab-2");
+        assert_eq!(body["active_tab_id"], "tab-3");
+        let listed = ts::json_of(
+            &list_tabs(call("list_tabs", json!({})), &handler)
+                .await
+                .unwrap(),
+        );
+        let ids: Vec<&str> = listed["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["tab_id"].as_str())
+            .collect();
+        assert_eq!(ids, ["tab-1", "tab-3"]);
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-68 (Firefox): when the page or the user closes the active tab,
+    /// the next active one is brought to the front.
+    #[tokio::test]
+    async fn a_tab_closed_by_the_page_fronts_the_next_one() {
+        // Given tab-1 and the active tab-2
+        let mock = MockFirefox::start(false).await.unwrap();
+        let handler = ts::handler(&mock);
+        open_tab(call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        let (first, second) = (
+            context_of(&handler, "tab-1").await,
+            context_of(&handler, "tab-2").await,
+        );
+        // When Firefox reports tab-2's context destroyed
+        mock.bidi().emit(
+            "browsingContext.contextDestroyed",
+            json!({"context": second, "url": "about:blank", "children": [], "userContext": "default"}),
+        );
+        // Then tab-1 is brought to the front
+        for _ in 0..100 {
+            if activated(&mock).last() == Some(&first) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(activated(&mock).last(), Some(&first));
+        ts::stop(&handler).await;
+    }
+
+    /// BID-10: Lost events are reported, not hidden.
+    #[test]
+    fn lagged_events_are_reported() {
+        let session = FirefoxSession::new(Default::default());
+        session
+            .lagged
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            session.lag_note().as_deref(),
+            Some("7 browser events were lost (the server fell behind)")
+        );
+        assert_eq!(session.lag_note(), None, "reported once");
+    }
+}

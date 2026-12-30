@@ -1,0 +1,2381 @@
+//! The JavaScript debugger of Firefox tabs, over RDP (`bidi_lite::rdp`).
+//!
+//! One `Debugger` per tab. It is attached when the tab is registered (so
+//! its WebSocket frames and page errors are watched from the start, see
+//! `watch.rs`) through Firefox's own mapping of the BiDi context to its RDP
+//! tab (`Debugger::attach_to_context`), never activating it. A background
+//! task follows its thread state, so the tools know whether and where the
+//! page is paused (each pause is announced twice: tracked once). Frames of
+//! another origin, which Firefox runs in their own process, have their own
+//! thread and sources (bidi-lite 0.1.5): their scripts are searched and break
+//! like the page's (the watcher's breakpoints cover them), and a pause in one
+//! is evaluated, stepped and resumed in its thread.
+
+use super::session::{FirefoxSession, FirefoxTab};
+use crate::backend::error::BackendError;
+use crate::handler::cdp_domains::debugger::evaluate_on_call_frame::EvaluateOnCallFrameTool;
+use crate::handler::cdp_domains::debugger::remove_breakpoint::RemoveBreakpointTool;
+use crate::handler::cdp_domains::debugger::search_scripts::{
+    ScriptText, SearchReport, SearchScriptsTool,
+};
+use crate::handler::cdp_domains::debugger::set_breakpoint::SetBreakpointTool;
+use crate::handler::cdp_domains::event_pump::ListenerHandles;
+use crate::handler::debugging::{self, BreakpointIds, BreakpointSet, PauseLocation, Paused, Step};
+use crate::handler::interruption::Interruption;
+use crate::handler::navigation::NavigationOutcome;
+use crate::handler::{McpHandler, TargetArgs, parse_args};
+use bidi_browser_lite::bidi_lite::error::codes;
+use bidi_browser_lite::bidi_lite::rdp::debugger::{
+    BreakpointLocation, SourceInfo, TargetThread, ThreadState, parse_thread_states,
+};
+use bidi_browser_lite::bidi_lite::rdp::resources::FrameInfo;
+use bidi_browser_lite::{BidiError, Browser, Debugger};
+use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use serde_json::Value;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio_stream::StreamExt;
+
+type ToolResult = Result<CallToolResult, CallToolError>;
+
+/// Where a thread is stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PauseInfo {
+    /// The target actor whose thread paused: the tab's top-level document,
+    /// or one of its frames of another origin.
+    pub(crate) target: Option<String>,
+    /// Frame actor of the top frame.
+    pub(crate) frame: Option<String>,
+    /// Why (`breakpoint`, `resumeLimit`, `debuggerStatement`...).
+    pub(crate) why: String,
+    /// What was thrown, when it paused on an exception (ISSUE-67).
+    pub(crate) exception: Option<String>,
+    /// Source actor, 1-based line and 0-based column of the top frame (RDP's).
+    pub(crate) location: Option<(String, u32, u32)>,
+    /// Which pause this is: a thread that resumes and stops at the same
+    /// place again (a breakpoint in a loop) pauses anew (ISSUE-63).
+    pub(crate) seq: u64,
+}
+
+/// The number of the last pause, across tabs (see [`PauseInfo::seq`]).
+static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A debugger attached to one tab.
+pub(crate) struct TabDebugger {
+    pub(crate) debugger: Debugger,
+    /// MCP breakpoint ids → locations.
+    pub(crate) breakpoints: BreakpointIds<BreakpointLocation>,
+    /// Current pause, kept by the state task.
+    pub(crate) pause: Arc<StdMutex<Option<PauseInfo>>>,
+    /// When the tab pauses on exceptions (`pause_on_exceptions`).
+    pub(crate) pause_on_exceptions: debugging::PauseOnExceptions,
+    _task: ListenerHandles,
+    /// The resource watch (WebSocket frames, page errors), see `watch.rs`.
+    _watch: ListenerHandles,
+}
+
+/// A tab's debugger, locked on its own: the session's map of debuggers is
+/// only locked to look one up, so a long call on one tab does not block
+/// the other tabs' tools.
+pub(crate) type SharedDebugger = Arc<tokio::sync::Mutex<TabDebugger>>;
+
+/// Applies thread states of `target`'s thread to the tracked pause (latest
+/// wins: after a step `resumed` and the new `paused` arrive in one packet;
+/// a thread resuming ends only its own pause).
+pub(crate) fn apply_states(
+    pause: &StdMutex<Option<PauseInfo>>,
+    target: Option<&str>,
+    states: Vec<ThreadState>,
+) {
+    let mut slot = pause
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for state in states {
+        match state {
+            ThreadState::Paused { why, frame } => {
+                let mut next = PauseInfo {
+                    target: target.map(str::to_string),
+                    frame: frame.as_ref().map(|f| f.actor.clone()),
+                    why: why
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    exception: why
+                        .get("exception")
+                        .map(|thrown| super::grip::thrown(&Value::Null, thrown)),
+                    location: frame
+                        .and_then(|f| f.location)
+                        .map(|l| (l.actor, l.line, l.column)),
+                    seq: 0,
+                };
+                // Firefox announces a pause twice: the second is the same one.
+                next.seq = match slot.as_ref() {
+                    Some(now)
+                        if PauseInfo {
+                            seq: now.seq,
+                            ..next.clone()
+                        } == *now =>
+                    {
+                        now.seq
+                    }
+                    _ => PAUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                };
+                *slot = Some(next);
+            }
+            ThreadState::Resumed => {
+                if slot.as_ref().is_some_and(|p| p.target.as_deref() == target) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_state_task(
+    debugger: &Debugger,
+    pause: Arc<StdMutex<Option<PauseInfo>>>,
+) -> ListenerHandles {
+    // The frames' threads too: each packet comes from its target.
+    let mut states = debugger.on_any_thread_state();
+    let mut handles = ListenerHandles::default();
+    handles.push(tokio::spawn(async move {
+        while let Some(packet) = states.next().await {
+            if let Ok(packet) = packet {
+                let target = packet.from.as_deref();
+                apply_states(&pause, target, parse_thread_states(&packet));
+            }
+        }
+    }));
+    handles
+}
+
+/// Attaches a debugger to `tab` and starts its pause tracking and its
+/// resource watch (WebSocket frames, page errors). The tab's RDP descriptor
+/// is found from its BiDi context through Firefox's Remote Agent
+/// (`Debugger::attach_to_context`, bidi-lite 0.1.3): no activation, no focus
+/// change, same-URL tabs told apart.
+async fn attach(browser: &Browser, tab: &FirefoxTab) -> Result<TabDebugger, BackendError> {
+    let rdp = browser.rdp_client().await.map_err(super::lifecycle_error)?;
+    let debugger = Debugger::attach_to_context(&rdp, tab.tab.context_id())
+        .await
+        .map_err(|e| attach_error(&e))?;
+    let pause = Arc::new(StdMutex::new(None));
+    let task = spawn_state_task(&debugger, pause.clone());
+    let buffers = super::watch::TabBuffers {
+        network: tab.network.clone(),
+        log: tab.log.clone(),
+    };
+    // Without the watch the debugger still works: only frames are missing.
+    let watch = super::watch::watch(&debugger, &buffers)
+        .await
+        .inspect_err(|e| tracing::debug!(error = %e, "watchResources failed"))
+        .unwrap_or_default();
+    let entry = TabDebugger {
+        debugger,
+        breakpoints: BreakpointIds::default(),
+        pause,
+        pause_on_exceptions: debugging::PauseOnExceptions::None,
+        _task: task,
+        _watch: watch,
+    };
+    sync_pauses(&entry).await;
+    Ok(entry)
+}
+
+/// Pauses on the page's `debugger;` statements only while the tab has a
+/// breakpoint or pauses on exceptions, as on Chrome (ISSUE-67): the
+/// debugger is always attached, and anti-debugging pages
+/// loop on `debugger;` to freeze every tool (thread configuration
+/// `shouldPauseOnDebuggerStatement`; breakpoints and steps are unaffected).
+/// Best effort: an older Firefox without the option keeps pausing.
+async fn sync_pauses(entry: &TabDebugger) {
+    let pause = !entry.breakpoints.is_empty()
+        || entry.pause_on_exceptions != debugging::PauseOnExceptions::None;
+    let params = serde_json::json!({
+        "configuration": { "shouldPauseOnDebuggerStatement": pause }
+    });
+    let debugger = &entry.debugger;
+    let actor = debugger.thread_configuration_actor();
+    let _ = debugger
+        .client()
+        .request(actor, "updateConfiguration", params)
+        .await;
+}
+
+/// An attach failure as the agent should read it.
+fn attach_error(error: &BidiError) -> BackendError {
+    match error {
+        BidiError::ProtocolError { error, .. } if error == codes::NO_SUCH_FRAME => {
+            BackendError::InvalidArgument(
+                "Firefox's debugger does not know this tab (closed, or still opening): try again, or call list_tabs".into(),
+            )
+        }
+        other => rdp_error("attach", other),
+    }
+}
+
+/// Attaches the debugger of tab `id` in the background, so its WebSocket frames and page errors are captured from now on.
+/// `true` when the tab is watched (it may have been already). The attach
+/// runs without the debuggers lock (it takes several RDP round trips); a
+/// debugger another call attached meanwhile wins, and this one is detached.
+pub(crate) async fn watch_tab(
+    session: &FirefoxSession,
+    browser: &Browser,
+    id: &str,
+    tab: &FirefoxTab,
+) -> bool {
+    if prune_and_check(session, id).await {
+        return true;
+    }
+    let Ok(entry) = attach(browser, tab).await else {
+        return false;
+    };
+    insert_or_detach(session, id, entry).await;
+    true
+}
+
+/// Keeps `entry` as tab `id`'s debugger, unless another call attached one
+/// meanwhile (that one wins, this one is detached); the tab's debugger.
+async fn insert_or_detach(
+    session: &FirefoxSession,
+    id: &str,
+    entry: TabDebugger,
+) -> SharedDebugger {
+    let mut debuggers = session.debuggers.lock().await;
+    if let Some(existing) = debuggers.get(id) {
+        let existing = existing.clone();
+        drop(debuggers);
+        let _ = entry.debugger.detach().await;
+        return existing;
+    }
+    let shared: SharedDebugger = Arc::new(tokio::sync::Mutex::new(entry));
+    debuggers.insert(id.to_string(), shared.clone());
+    shared
+}
+
+/// Forgets the debuggers of tabs that are gone (the page or the user closed
+/// them); whether tab `id` has one.
+async fn prune_and_check(session: &FirefoxSession, id: &str) -> bool {
+    let open: Vec<String> = crate::util::sync::read(&session.tabs)
+        .tabs
+        .keys()
+        .cloned()
+        .collect();
+    let mut debuggers = session.debuggers.lock().await;
+    let gone: Vec<String> = debuggers
+        .keys()
+        .filter(|tab_id| !open.contains(tab_id))
+        .cloned()
+        .collect();
+    let detached: Vec<SharedDebugger> = gone.iter().filter_map(|g| debuggers.remove(g)).collect();
+    let watched = debuggers.contains_key(id);
+    drop(debuggers);
+    for entry in detached {
+        let debugger = entry.lock().await.debugger.clone();
+        let _ = debugger.detach().await;
+    }
+    watched
+}
+
+/// [`watch_tab`] for a session's tab, when the session has a debugger port.
+pub(crate) async fn watch_session_tab(
+    session: &FirefoxSession,
+    id: &str,
+    tab: &FirefoxTab,
+) -> bool {
+    if !session.spec.lock().await.has_debugger() {
+        return false;
+    }
+    let Ok(browser) = session.browser().await else {
+        return false;
+    };
+    watch_tab(session, &browser, id, tab).await
+}
+
+/// Runs `f` with the tab's debugger, attaching it first if needed. Lock
+/// order: the browser (session slot), then the map of debuggers (only to
+/// look the tab's up), then the tab's debugger, held while `f` runs.
+async fn with_debugger<T>(
+    session: &FirefoxSession,
+    tab_id: Option<&str>,
+    f: impl AsyncFnOnce(&mut TabDebugger) -> Result<T, BackendError>,
+) -> Result<T, BackendError> {
+    let (id, tab) = session.tab(tab_id).await?;
+    let browser = session.browser().await?;
+    prune_and_check(session, &id).await;
+    let found = session.debuggers.lock().await.get(&id).cloned();
+    let shared = match found {
+        Some(shared) => shared,
+        None => insert_or_detach(session, &id, attach(&browser, &tab).await?).await,
+    };
+    let mut entry = shared.lock().await;
+    f(&mut entry).await
+}
+
+fn rdp_error(request: &str, error: &bidi_browser_lite::BidiError) -> BackendError {
+    super::rdp_protocol_error(request, error)
+}
+
+/// Whether Firefox refused a resume because nothing is paused.
+fn not_paused_refusal(error: &BidiError) -> bool {
+    matches!(error, BidiError::ProtocolError { error, .. } if error == "wrongState")
+}
+
+fn current_pause(entry: &TabDebugger) -> Option<PauseInfo> {
+    read_pause(&entry.pause)
+}
+
+fn read_pause(pause: &StdMutex<Option<PauseInfo>>) -> Option<PauseInfo> {
+    pause
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn not_paused() -> BackendError {
+    BackendError::InvalidArgument(debugging::NOT_PAUSED.into())
+}
+
+/// The sources of the tab's document and of its frames of another origin.
+/// The announcements alone miss scripts (inline ones, modules, those loaded
+/// after the first: ISSUE-62), so each thread is also asked for its
+/// `sources`; a thread that does not answer keeps what was announced.
+async fn every_source(debugger: &Debugger) -> Vec<SourceInfo> {
+    let mut known = announced_sources(debugger);
+    let frames = debugger.frame_targets().into_iter().map(|f| f.thread_actor);
+    let threads = std::iter::once(debugger.thread_actor()).chain(frames);
+    for thread in threads {
+        let listed = debugger
+            .client()
+            .request(&thread, "sources", serde_json::json!({}))
+            .await;
+        if let Ok(reply) = listed {
+            merge_sources(&mut known, &reply.body);
+        }
+    }
+    known
+}
+
+/// The sources Firefox announced for the tab's document and its frames.
+fn announced_sources(debugger: &Debugger) -> Vec<SourceInfo> {
+    let frames = debugger.frame_targets();
+    let in_frames = frames.iter().flat_map(|f| debugger.frame_sources(&f.actor));
+    debugger.sources().into_iter().chain(in_frames).collect()
+}
+
+/// Adds the scripts of a thread's `sources` reply that `known` lacks,
+/// leaving out debugger evaluations (as the announcements do).
+fn merge_sources(known: &mut Vec<SourceInfo>, reply: &Value) {
+    let listed = reply["sources"].as_array().into_iter().flatten();
+    for source in listed.filter_map(|s| serde_json::from_value::<SourceInfo>(s.clone()).ok()) {
+        let evaluation = source.introduction_type.as_deref() == Some("debugger eval");
+        if !evaluation && !known.iter().any(|seen| seen.actor == source.actor) {
+            known.push(source);
+        }
+    }
+}
+
+/// The thread a pause is in: its frame's, or the tab's (also when the tab
+/// is not paused: the tools then fail as they did).
+fn paused_thread(debugger: &Debugger, pause: Option<&PauseInfo>) -> TargetThread {
+    pause
+        .and_then(|p| p.target.as_deref())
+        .and_then(|target| debugger.thread_of(target))
+        .unwrap_or_else(|| debugger.thread())
+}
+
+/// Where a pause stopped, 0-based as every tool reports it, with the URL of
+/// its source (the threads are asked only when it was not announced).
+async fn pause_location(debugger: &Debugger, pause: &PauseInfo) -> Option<PauseLocation> {
+    let (actor, line, column) = pause.location.clone()?;
+    let sources = sources_of(debugger, std::iter::once(actor.as_str())).await;
+    Some(located(&sources, &actor, line, column))
+}
+
+/// The sources the debugger knows, the threads asked too when one of
+/// `actors` was not announced.
+async fn sources_of<'a>(
+    debugger: &Debugger,
+    mut actors: impl Iterator<Item = &'a str>,
+) -> Vec<SourceInfo> {
+    let announced = announced_sources(debugger);
+    match actors.all(|actor| announced.iter().any(|s| s.actor == actor)) {
+        true => announced,
+        false => every_source(debugger).await,
+    }
+}
+
+/// RDP's place (`actor`, 1-based `line`, `column`) as every tool reports
+/// it: 0-based, with its source's URL from `sources`.
+fn located(sources: &[SourceInfo], actor: &str, line: u32, column: u32) -> PauseLocation {
+    let url = sources
+        .iter()
+        .find(|s| s.actor == actor)
+        .and_then(|s| s.url.clone());
+    PauseLocation {
+        url,
+        script_id: None,
+        line: line.saturating_sub(1),
+        column,
+    }
+}
+
+/// The paused stack (ISSUE-67): `frames` innermost first, a frame with an
+/// `asyncCause` starting an async caller.
+async fn stack_of(
+    debugger: &Debugger,
+    pause: &PauseInfo,
+    frames: &[FrameInfo],
+) -> debugging::CallStack {
+    let actors = frames
+        .iter()
+        .filter_map(|f| f.location.as_ref())
+        .map(|l| l.actor.as_str());
+    let sources = sources_of(debugger, actors).await;
+    let mut stack = debugging::CallStack {
+        reason: debugging::pause_reason(&pause.why),
+        exception: pause.exception.clone(),
+        truncated: frames.len() > debugging::MAX_STACK_FRAMES,
+        ..Default::default()
+    };
+    for frame in frames.iter().take(debugging::MAX_STACK_FRAMES) {
+        let Some(place) = &frame.location else {
+            continue;
+        };
+        let entry = debugging::StackFrame {
+            function_name: frame.display_name.clone().unwrap_or_default(),
+            location: located(&sources, &place.actor, place.line, place.column),
+            scopes: Vec::new(),
+        };
+        match frame.raw["asyncCause"].as_str() {
+            Some(cause) if stack.async_parents.len() < debugging::MAX_ASYNC_CALLERS => {
+                stack.async_parents.push(debugging::AsyncSegment {
+                    description: cause.to_string(),
+                    frames: vec![entry],
+                });
+            }
+            _ => match stack.async_parents.last_mut() {
+                Some(segment) => segment.frames.push(entry),
+                None => stack.frames.push(entry),
+            },
+        }
+    }
+    stack
+}
+
+/// Where tab `tab_id` of `session` is stopped in the debugger, if it is (a
+/// tab without a debugger never is).
+pub(crate) async fn paused(session: &FirefoxSession, tab_id: Option<&str>) -> Option<Paused> {
+    let (id, _) = session.tab(tab_id).await.ok()?;
+    let shared = session.debuggers.lock().await.get(&id).cloned()?;
+    let entry = shared.lock().await;
+    let pause = current_pause(&entry)?;
+    Some(Paused(pause_location(&entry.debugger, &pause).await))
+}
+
+/// Waits up to `limit` for a pause other than `before`.
+async fn next_pause(
+    entry: &TabDebugger,
+    before: Option<&PauseInfo>,
+    limit: Duration,
+) -> Option<PauseLocation> {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(PAUSE_POLL).await;
+        if let Some(now) = current_pause(entry).filter(|p| Some(p) != before) {
+            return pause_location(&entry.debugger, &now).await;
+        }
+    }
+    None
+}
+
+/// Runs `operation`, a `call` that runs page code on tab `id` (a click, an
+/// evaluation, a navigation), unless the tab's debugger pauses first: the
+/// page answers nothing until it is resumed, so the call fails at once
+/// saying where it stopped, as on Chrome. A tab without a debugger (no RDP
+/// port, or not attached yet) just runs it.
+pub(crate) async fn unless_paused<T, E: From<BackendError>>(
+    session: &FirefoxSession,
+    id: &str,
+    call: &str,
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    race_pause(session, id, operation)
+        .await
+        .unwrap_or_else(|paused| Err(BackendError::InvalidArgument(paused.during(call)).into()))
+}
+
+/// The tab whose document a navigation, a history step or a reload
+/// replaces ([`unless_paused_replacing`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Replacing<'a> {
+    /// The tab's MCP id (`tab-1`), which its debugger is kept under.
+    pub(crate) id: &'a str,
+    pub(crate) tab: &'a bidi_browser_lite::Tab,
+    /// The server runs with `--local`: a page that is not local must not
+    /// stay on the tab, paused or not.
+    pub(crate) local: bool,
+}
+
+/// [`unless_paused`] for a `call` that replaces the document of tab `on`:
+/// a navigation, a history step, a reload. A pause kept from before it was
+/// in the replaced document: once the call succeeds it is forgotten, as
+/// the thread's resumed state can come after the reply and input tools
+/// would refuse to run meanwhile (ISSUE-83). A pause of the new document
+/// is another one (its own `seq`) and is kept, unless the server runs with
+/// `--local` and that page is not local (a redirect's target): see
+/// [`paused_while_loading`].
+pub(crate) async fn unless_paused_replacing(
+    session: &FirefoxSession,
+    on: Replacing<'_>,
+    call: &str,
+    operation: impl std::future::Future<Output = Result<NavigationOutcome, BackendError>>,
+) -> Result<NavigationOutcome, BackendError> {
+    let found = session.debuggers.lock().await.get(on.id).cloned();
+    let slot = match found {
+        Some(shared) => Some(shared.lock().await.pause.clone()),
+        None => None,
+    };
+    let before = slot.as_deref().and_then(read_pause);
+    let outcome = match race_pause(session, on.id, operation).await {
+        Ok(outcome) => outcome?,
+        Err(paused) => return Err(paused_while_loading(session, on, &paused, call).await),
+    };
+    if let (Some(slot), Some(before)) = (slot, before) {
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.as_ref() == Some(&before) {
+            *kept = None;
+        }
+    }
+    Ok(outcome)
+}
+
+/// The error of `call`, a navigation of tab `on` that the page's pause
+/// (`paused`) left unfinished: the pause, for the agent to inspect. With
+/// `--local`, a page that is not local (a redirect's target) does not
+/// stay: its thread is resumed and the tab sent back to about:blank, and
+/// the error is the `--local` one, never the pause (#124: `resume` let the
+/// page load and every tool read it), as on Chrome.
+async fn paused_while_loading(
+    session: &FirefoxSession,
+    on: Replacing<'_>,
+    paused: &Interruption,
+    call: &str,
+) -> BackendError {
+    if on.local {
+        let landed = super::page::landed(on.tab).await;
+        if crate::handler::navigation::left_local(on.local, &landed) {
+            let blanked = blank_unpaused(session, on).await;
+            return crate::handler::navigation::left_local_error(&landed, blanked);
+        }
+    }
+    BackendError::InvalidArgument(paused.during(call))
+}
+
+/// How many times [`blank_unpaused`] tries: the page can pause again (a
+/// second `debugger;`) once resumed, before about:blank replaces it.
+const BLANK_TRIES: usize = 3;
+
+/// Sends tab `on`, whose page paused, to about:blank: each try first
+/// resumes the pause (the page would hold the navigation), and a pause
+/// during the navigation ends that try. Whether it got there.
+async fn blank_unpaused(session: &FirefoxSession, on: Replacing<'_>) -> bool {
+    for _ in 0..BLANK_TRIES {
+        resume_pause(session, on.id).await;
+        if let Ok(blanked) = race_pause(session, on.id, super::page::blank(on.tab)).await {
+            return blanked;
+        }
+    }
+    false
+}
+
+/// Resumes the pause of tab `id`, in the thread it is in (the tab's when
+/// none is known yet: the state task may not have seen it). Best effort:
+/// Firefox refuses with `wrongState` when nothing is paused.
+async fn resume_pause(session: &FirefoxSession, id: &str) {
+    let found = session.debuggers.lock().await.get(id).cloned();
+    if let Some(shared) = found {
+        let entry = shared.lock().await;
+        let pause = current_pause(&entry);
+        let _ = paused_thread(&entry.debugger, pause.as_ref())
+            .resume()
+            .await;
+    }
+}
+
+/// Runs `operation` on tab `id` unless the tab's debugger pauses first:
+/// then the pause, for input actions whose effect happened anyway (see
+/// [`unless_paused`]).
+pub(crate) async fn race_pause<T>(
+    session: &FirefoxSession,
+    id: &str,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, Interruption> {
+    let found = session.debuggers.lock().await.get(id).cloned();
+    let Some(shared) = found else {
+        return Ok(operation.await);
+    };
+    let (debugger, pause) = {
+        let entry = shared.lock().await;
+        (entry.debugger.clone(), entry.pause.clone())
+    };
+    let before = read_pause(&pause);
+    let paused = async {
+        loop {
+            tokio::time::sleep(PAUSE_POLL).await;
+            if let Some(now) = read_pause(&pause).filter(|p| Some(p) != before.as_ref()) {
+                return pause_location(&debugger, &now).await;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        outcome = operation => Ok(outcome),
+        location = paused => Err(Interruption::Paused(location)),
+    }
+}
+
+/// Runs `operation` on tab `id` unless the tab pauses in the debugger or
+/// opens a JavaScript dialog (`dialog`, kept by the event pump) first: then
+/// what blocked it. For the wait after an input action, which a handler
+/// blocking the page after an async step (an `await`, a timer) would keep
+/// waiting for its limit (ISSUE-65).
+pub(crate) async fn race_blockers<T>(
+    session: &FirefoxSession,
+    id: &str,
+    dialog: &tokio::sync::Mutex<crate::handler::dialogs::DialogState>,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, Interruption> {
+    let opened = async {
+        loop {
+            tokio::time::sleep(PAUSE_POLL).await;
+            if let Some(open) = dialog.lock().await.open.clone() {
+                return open;
+            }
+        }
+    };
+    let raced = async {
+        tokio::select! {
+            biased;
+            outcome = operation => Ok(outcome),
+            open = opened => Err(open),
+        }
+    };
+    match race_pause(session, id, raced).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(open)) => Err(Interruption::Dialog(open)),
+        Err(paused) => Err(paused),
+    }
+}
+
+/// How often a call racing a pause ([`race_pause`]) reads the thread
+/// state the state task keeps.
+const PAUSE_POLL: Duration = Duration::from_millis(25);
+
+/// `set_breakpoint`: Firefox breakpoints are set by URL (spike H17).
+/// `line_number` is 0-based as on Chrome.
+pub(crate) async fn set_breakpoint(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: SetBreakpointTool = parse_args(params)?;
+    let Some(url) = args.url.clone() else {
+        return Err(CallToolError::from_message(
+            "On Firefox set breakpoints by `url` (script_id and script_hash are Chrome concepts)",
+        ));
+    };
+    // RDP lines are 1-based.
+    let Some(line) = args.line_number.checked_add(1) else {
+        return Err(CallToolError::from_message("line_number is out of range"));
+    };
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let set = with_debugger(&session, args.tab_id.as_deref(), async |entry| {
+        let url = source_url(&entry.debugger, &url).await?;
+        let target = BreakpointTarget {
+            url: &url,
+            line,
+            agent_line: args.line_number,
+        };
+        let column = bound_column(&entry.debugger, &target, args.column_number).await?;
+        let location = BreakpointLocation {
+            source_url: url.clone(),
+            line,
+            column: Some(column),
+        };
+        not_set_yet(entry, &location, args.line_number)?;
+        let condition = args.condition_at(&url);
+        let bound = entry
+            .debugger
+            .set_breakpoint_resolved(&location, condition.as_deref())
+            .await
+            .map_err(|e| breakpoint_error(&e, &url, args.line_number))?;
+        let id = entry.breakpoints.add(bound.location.clone());
+        sync_pauses(entry).await;
+        Ok(BreakpointSet {
+            id,
+            url: Some(url.clone()),
+            line: args.line_number,
+            column: bound.location.column,
+            resolved: bound.resolved,
+            condition: args.condition.clone(),
+            log: args.log.clone(),
+        })
+    })
+    .await?;
+    Ok(set.reply())
+}
+
+/// The URL of the loaded source a breakpoint `url` names: itself when
+/// absolute, else the one source whose URL ends with it (ISSUE-87).
+/// Firefox binds by exact URL, so a relative one no source ends with is
+/// refused.
+async fn source_url(debugger: &Debugger, url: &str) -> Result<String, BackendError> {
+    let sources = every_source(debugger).await;
+    let loaded = sources.iter().filter_map(|source| source.url.as_deref());
+    match debugging::resolve_script_url(url, loaded) {
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Err(BackendError::InvalidArgument(format!(
+            "no loaded script's URL ends with '{url}': give the script's absolute URL ('search_scripts' lists them)"
+        ))),
+        Err(several) => Err(BackendError::InvalidArgument(several)),
+    }
+}
+
+/// Fails when a breakpoint of the tab is at `location` already: Firefox
+/// keeps one per location (`line` is the agent's 0-based line).
+fn not_set_yet(
+    entry: &TabDebugger,
+    location: &BreakpointLocation,
+    line: u32,
+) -> Result<(), BackendError> {
+    let Some(id) = entry.breakpoints.id_of(location) else {
+        return Ok(());
+    };
+    let column = location.column.unwrap_or_default();
+    let url = &location.source_url;
+    Err(BackendError::InvalidArgument(format!(
+        "Breakpoint {id} is already set there (line_number {line}, column_number {column} of {url}): Firefox keeps one breakpoint per location. Use {id}, or remove it first."
+    )))
+}
+
+/// A line a breakpoint is asked for.
+struct BreakpointTarget<'a> {
+    url: &'a str,
+    /// 1-based, as RDP counts.
+    line: u32,
+    /// 0-based, as the agent gave it (for messages).
+    agent_line: u32,
+}
+
+/// The column a breakpoint binds to. Firefox silently ignores a breakpoint
+/// at a column it cannot break on, so once a script with the URL is loaded
+/// the column is the first breakable one at or after the asked one (as
+/// Chrome does), or the first of the line when none is asked. Without a
+/// loaded script a given column is kept (it binds when the script loads).
+async fn bound_column(
+    debugger: &Debugger,
+    target: &BreakpointTarget<'_>,
+    asked: Option<u32>,
+) -> Result<u32, BackendError> {
+    let BreakpointTarget {
+        url, agent_line, ..
+    } = *target;
+    match (breakable_columns(debugger, url, target.line).await?, asked) {
+        (None, Some(asked)) => Ok(asked),
+        (None, None) => Err(BackendError::InvalidArgument(format!(
+            "no loaded script has the URL {url}: give column_number, or set the breakpoint once the script is loaded"
+        ))),
+        (Some(columns), asked) => {
+            let from = asked.unwrap_or(0);
+            columns
+                .into_iter()
+                .filter(|c| *c >= from)
+                .min()
+                .ok_or_else(|| {
+                    let after =
+                        asked.map_or(String::new(), |c| format!(" at or after column_number {c}"));
+                    BackendError::InvalidArgument(format!(
+                        "line_number {agent_line} of {url} has no breakable position{after}"
+                    ))
+                })
+        }
+    }
+}
+
+/// The breakable columns of `line` (1-based) in every loaded source with
+/// `url` (a page has one source per inline script), or `None` when none is
+/// loaded.
+async fn breakable_columns(
+    debugger: &Debugger,
+    url: &str,
+    line: u32,
+) -> Result<Option<Vec<u32>>, BackendError> {
+    let sources: Vec<_> = every_source(debugger)
+        .await
+        .into_iter()
+        .filter(|source| source.url.as_deref() == Some(url))
+        .collect();
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let query = serde_json::json!({ "query": {
+        "start": { "line": line, "column": 0 },
+        "end": { "line": line.saturating_add(1), "column": 0 },
+    } });
+    let mut columns = Vec::new();
+    for source in sources {
+        let reply = debugger
+            .client()
+            .request(&source.actor, "getBreakpointPositionsCompressed", &query)
+            .await
+            .map_err(|e| rdp_error("getBreakpointPositionsCompressed", &e))?;
+        let positions = reply.body["positions"][line.to_string()].as_array();
+        columns.extend(
+            positions
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .filter_map(|c| u32::try_from(c).ok()),
+        );
+    }
+    Ok(Some(columns))
+}
+
+/// A refused breakpoint, worded with the agent's 0-based line (bidi-lite's
+/// messages count lines from 1).
+fn breakpoint_error(error: &BidiError, url: &str, line: u32) -> BackendError {
+    match error {
+        BidiError::ProtocolError { error, message, .. } if error == codes::INVALID_ARGUMENT => {
+            let reason = if message.contains("no breakable position") {
+                format!("line_number {line} of {url} has no breakable position")
+            } else if message.contains("no loaded source") {
+                format!(
+                    "no loaded script has the URL {url}: give column_number, or set the breakpoint once the script is loaded"
+                )
+            } else {
+                message.clone()
+            };
+            BackendError::InvalidArgument(reason)
+        }
+        other => rdp_error("setBreakpoint", other),
+    }
+}
+
+/// `remove_breakpoint` by MCP id.
+pub(crate) async fn remove_breakpoint(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: RemoveBreakpointTool = parse_args(params)?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    with_debugger(&session, args.tab_id.as_deref(), async |entry| {
+        let location = entry
+            .breakpoints
+            .get(&args.breakpoint_id)
+            .map_err(BackendError::InvalidArgument)?
+            .clone();
+        entry
+            .debugger
+            .remove_breakpoint(&location)
+            .await
+            .map_err(|e| rdp_error("removeBreakpoint", &e))?;
+        entry.breakpoints.remove(&args.breakpoint_id);
+        sync_pauses(entry).await;
+        Ok(())
+    })
+    .await?;
+    Ok(debugging::removed(&args.breakpoint_id))
+}
+
+/// `resume`: reports a pause that follows right away (another breakpoint).
+pub(crate) async fn resume(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let ids: TargetArgs = parse_args(params)?;
+    let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
+        let before = current_pause(entry);
+        match paused_thread(&entry.debugger, before.as_ref())
+            .resume()
+            .await
+        {
+            Ok(()) => {}
+            // Nothing paused: the same answer as Chrome (ISSUE-66).
+            Err(e) if not_paused_refusal(&e) => return Ok(None),
+            Err(e) => return Err(rdp_error("resume", &e)),
+        }
+        Ok(Some(
+            next_pause(entry, before.as_ref(), debugging::RESUME_WAIT).await,
+        ))
+    })
+    .await?;
+    match location {
+        Some(location) => Ok(debugging::resumed(location.as_ref())),
+        None => Ok(debugging::nothing_to_resume()),
+    }
+}
+
+/// `step_over`: steps, then reports where the thread stopped (0-based).
+pub(crate) async fn step_over(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    step(params, handler, Step::Over).await
+}
+
+/// `step_into`: RDP `resume` with `resumeLimit: step`.
+pub(crate) async fn step_into(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    step(params, handler, Step::Into).await
+}
+
+/// `step_out`: RDP `resume` with `resumeLimit: finish`.
+pub(crate) async fn step_out(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    step(params, handler, Step::Out).await
+}
+
+/// Steps the paused thread (`resumeLimit` `next`, `step` or `finish`), then
+/// reports where it stopped (0-based).
+async fn step(params: CallToolRequestParams, handler: &McpHandler, step: Step) -> ToolResult {
+    let ids: TargetArgs = parse_args(params)?;
+    let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    let location = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
+        let before = current_pause(entry).ok_or_else(not_paused)?;
+        let thread = paused_thread(&entry.debugger, Some(&before));
+        let (stepping, limit) = match step {
+            Step::Over => (thread.step_over().await, "next"),
+            Step::Into => (thread.step_into().await, "step"),
+            Step::Out => (thread.step_out().await, "finish"),
+        };
+        stepping.map_err(|e| rdp_error(&format!("resume {limit}"), &e))?;
+        Ok(next_pause(entry, Some(&before), debugging::STEP_WAIT).await)
+    })
+    .await?;
+    Ok(debugging::stepped(step, location.as_ref()))
+}
+
+/// `call_stack`: the paused thread's frames (RDP `frames`), at most
+/// `debugging::MAX_STACK_FRAMES`.
+pub(crate) async fn call_stack(params: CallToolRequestParams, handler: &McpHandler) -> ToolResult {
+    let ids: TargetArgs = parse_args(params)?;
+    let session = handler.firefox(ids.instance_id.as_deref()).await?;
+    let stack = with_debugger(&session, ids.tab_id.as_deref(), async |entry| {
+        let pause = current_pause(entry).ok_or_else(not_paused)?;
+        let thread = paused_thread(&entry.debugger, Some(&pause));
+        // One more than shown: to tell a stack that was cut.
+        let count = u32::try_from(debugging::MAX_STACK_FRAMES + 1).unwrap_or(u32::MAX);
+        let frames = thread
+            .frames(0, count)
+            .await
+            .map_err(|e| rdp_error("frames", &e))?;
+        Ok(stack_of(&entry.debugger, &pause, &frames).await)
+    })
+    .await?;
+    Ok(stack.reply())
+}
+
+/// `pause_on_exceptions`: the thread configuration's `pauseOnExceptions`
+/// and `ignoreCaughtExceptions`, for the tab and its frames.
+pub(crate) async fn pause_on_exceptions(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    use crate::handler::cdp_domains::debugger::call_stack::PauseOnExceptionsTool;
+    use bidi_browser_lite::bidi_lite::rdp::resources::PauseOnExceptions as Rdp;
+    let args: PauseOnExceptionsTool = parse_args(params)?;
+    let mode = match args.state {
+        debugging::PauseOnExceptions::None => Rdp::None,
+        debugging::PauseOnExceptions::Uncaught => Rdp::Uncaught,
+        debugging::PauseOnExceptions::All => Rdp::All,
+    };
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    with_debugger(&session, args.tab_id.as_deref(), async |entry| {
+        let setting = entry.debugger.set_pause_on_exceptions(mode).await;
+        setting.map_err(|e| rdp_error("updateConfiguration", &e))?;
+        entry.pause_on_exceptions = args.state;
+        sync_pauses(entry).await;
+        Ok(())
+    })
+    .await?;
+    Ok(args.state.reply())
+}
+
+/// `evaluate_on_call_frame`: in the top frame of the current pause, or the
+/// frame `frame_index` names.
+pub(crate) async fn evaluate_on_call_frame(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    use crate::handler::cdp_domains::debugger::evaluate_on_call_frame::no_such_frame;
+    let args: EvaluateOnCallFrameTool = parse_args(params)?;
+    // Firefox's debugger evaluates in a frame, not in one of its scopes.
+    if args.scope.is_some_and(|scope| scope > 0) {
+        return Err(CallToolError::from_message(FIREFOX_SCOPE));
+    }
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let index = args.index();
+    let value = with_debugger(&session, args.tab_id.as_deref(), async |entry| {
+        let pause = current_pause(entry).ok_or_else(not_paused)?;
+        let thread = paused_thread(&entry.debugger, Some(&pause));
+        let count = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
+        let frames = thread
+            .frames(0, count)
+            .await
+            .map_err(|e| rdp_error("frames", &e))?;
+        if index > 0 && frames.len() <= index {
+            return Err(BackendError::InvalidArgument(no_such_frame(
+                index,
+                frames.len(),
+            )));
+        }
+        let top = frames.get(index).ok_or_else(not_paused)?;
+        let evaluation = thread
+            .evaluate_on_frame(&top.actor, &args.expression)
+            .await
+            .map_err(|e| rdp_error("evaluateJSAsync", &e))?;
+        match evaluation.exception {
+            Some(exception) => Err(BackendError::InvalidArgument(debugging::frame_exception(
+                &super::grip::thrown(&evaluation.raw, &exception),
+            ))),
+            None => Ok(super::grip::evaluation(&evaluation.result)),
+        }
+    })
+    .await?;
+    Ok(value.reply())
+}
+
+/// Why `evaluate_on_call_frame` refuses a `scope` on Firefox (ISSUE-100).
+const FIREFOX_SCOPE: &str = "'scope' is not available on Firefox: its debugger evaluates in the frame's innermost scope only (Chrome 156 or later can evaluate in an enclosing one); omit it, or pass 0";
+
+/// `search_scripts`: same query language and output as on Chrome; scripts
+/// are identified by their source actor, with their URL as `scriptHash`.
+pub(crate) async fn search_scripts(
+    params: CallToolRequestParams,
+    handler: &McpHandler,
+) -> ToolResult {
+    let args: SearchScriptsTool = parse_args(params)?;
+    let session = handler.firefox(args.instance_id.as_deref()).await?;
+    let report = with_debugger(&session, args.tab_id.as_deref(), async |entry| {
+        // Source actors name their process: frames' never collide.
+        let sources: Vec<_> = every_source(&entry.debugger)
+            .await
+            .into_iter()
+            .filter(|s| s.url.is_some())
+            .collect();
+        if args.query.is_empty() {
+            return Ok(format!("Total cached scripts: {}", sources.len()));
+        }
+        let mut report = SearchReport::default();
+        for source in sources {
+            match entry.debugger.source_text(&source.actor).await {
+                Ok(code) => {
+                    let url = source.url.clone().unwrap_or_default();
+                    report.add_source(
+                        &args.query,
+                        &ScriptText {
+                            id: &source.actor,
+                            hash: &url,
+                            source: &code,
+                            // Firefox gives the whole document's text.
+                            start: (0, 0),
+                        },
+                    );
+                }
+                Err(e) => report.add_error(&source.actor, e.to_string()),
+            }
+        }
+        Ok(report.text(&args.query))
+    })
+    .await?;
+    Ok(text(report))
+}
+
+fn text(value: impl Into<String>) -> CallToolResult {
+    CallToolResult::text_content(vec![value.into().into()])
+}
+
+/// Detaches every tab's debugger (`detach` removes breakpoints first).
+pub(crate) async fn detach_all(session: &FirefoxSession) {
+    let debuggers: Vec<_> = session.debuggers.lock().await.drain().collect();
+    for (_, tab) in debuggers {
+        let debugger = tab.lock().await.debugger.clone();
+        let _ = debugger.detach().await;
+    }
+}
+
+/// Detaches the debugger of one tab, if any.
+pub(crate) async fn detach_tab(session: &FirefoxSession, tab_id: &str) {
+    let debugger = session.debuggers.lock().await.remove(tab_id);
+    if let Some(tab) = debugger {
+        let debugger = tab.lock().await.debugger.clone();
+        let _ = debugger.detach().await;
+    }
+}
+
+/// An RDP actor id, with the shortcuts `thread`, `console` (the tab's
+/// debugger, attached if needed) and `root`.
+pub(crate) async fn resolve_actor(
+    session: &FirefoxSession,
+    tab_id: Option<&str>,
+    to: &str,
+) -> Result<String, BackendError> {
+    match to {
+        "thread" => {
+            with_debugger(session, tab_id, async |entry| {
+                Ok(entry.debugger.thread_actor())
+            })
+            .await
+        }
+        "console" => {
+            with_debugger(session, tab_id, async |entry| {
+                Ok(entry.debugger.console_actor())
+            })
+            .await
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bidi_browser_lite::bidi_lite::rdp::protocol::RdpPacket;
+    use serde_json::json;
+
+    /// REV-15: a line number at the top of the range is an argument error,
+    /// not an overflow, and nothing reaches the browser.
+    #[tokio::test]
+    async fn huge_line_number_is_an_argument_error() {
+        // Given a Firefox default instance that was never launched
+        let mut handler = crate::handler::test_handler();
+        handler.default_browser = crate::backend::BrowserKind::Firefox;
+        // When set_breakpoint asks for line u32::MAX
+        let args = serde_json::json!({"url": "http://127.0.0.1/app.js", "line_number": u32::MAX});
+        let call = serde_json::from_value(
+            serde_json::json!({"name": "set_breakpoint", "arguments": args}),
+        )
+        .unwrap();
+        let error = set_breakpoint(call, &handler).await.unwrap_err();
+        // Then the error names the argument
+        assert!(error.to_string().contains("line_number"), "{error}");
+    }
+
+    fn packet(text: &str) -> RdpPacket {
+        RdpPacket::parse(text).unwrap()
+    }
+
+    /// RDP-05: A pause is tracked once even though Firefox announces it twice.
+    #[test]
+    fn double_pause_announcement_tracked_once() {
+        let pause = StdMutex::new(None);
+        let resource = packet(include_str!(
+            "../../../tests/fixtures/rdp/resources-thread-state-paused.json"
+        ));
+        apply_states(
+            &pause,
+            resource.from.as_deref(),
+            parse_thread_states(&resource),
+        );
+        let first = pause.lock().unwrap().clone();
+        apply_states(
+            &pause,
+            resource.from.as_deref(),
+            parse_thread_states(&resource),
+        );
+        assert!(first.is_some(), "the pause is tracked");
+        assert_eq!(
+            *pause.lock().unwrap(),
+            first,
+            "a second announcement changes nothing"
+        );
+        let resumed = packet(include_str!(
+            "../../../tests/fixtures/rdp/resources-thread-state-resumed.json"
+        ));
+        apply_states(
+            &pause,
+            resumed.from.as_deref(),
+            parse_thread_states(&resumed),
+        );
+        assert!(pause.lock().unwrap().is_none());
+    }
+
+    /// ISSUE-63 (Firefox): a step or resume that stops at the same place
+    /// again (the same breakpoint in the next iteration of a loop) is a new
+    /// pause, so `step_over` and `resume` report it instead of waiting and
+    /// answering `paused: false`.
+    #[test]
+    fn pausing_again_at_the_same_place_is_a_new_pause() {
+        // Given a thread paused at a breakpoint
+        let pause = StdMutex::new(None);
+        let paused = packet(include_str!(
+            "../../../tests/fixtures/rdp/resources-thread-state-paused.json"
+        ));
+        let resumed = packet(include_str!(
+            "../../../tests/fixtures/rdp/resources-thread-state-resumed.json"
+        ));
+        let apply = |p: &RdpPacket| apply_states(&pause, p.from.as_deref(), parse_thread_states(p));
+        apply(&paused);
+        let first = pause.lock().unwrap().clone();
+        // When it resumes and stops at the same breakpoint
+        apply(&resumed);
+        apply(&paused);
+        // Then the pause differs from the first one
+        let second = pause.lock().unwrap().clone();
+        assert!(first.is_some() && second.is_some());
+        assert_ne!(first, second);
+    }
+
+    use super::super::test_support::{self as ts, WAIT};
+    use bidi_browser_lite::test_support::MockFirefox;
+
+    const SCRIPT: &str = "https://example.com/test.html";
+
+    /// `set_breakpoint` at 0-based `line`, column 4 (test.html binds it to
+    /// its breakable column 10).
+    fn breakpoint(line: u32, tab: Option<&str>) -> CallToolRequestParams {
+        let mut args = json!({"url": SCRIPT, "line_number": line, "column_number": 4});
+        if let Some(tab) = tab {
+            args["tab_id"] = json!(tab);
+        }
+        ts::call("set_breakpoint", args)
+    }
+
+    /// Waits until the state task of `tab` tracked a pause.
+    async fn wait_paused(session: &FirefoxSession, tab: &str) {
+        for _ in 0..100 {
+            let entry = session.debuggers.lock().await.get(tab).cloned();
+            if let Some(entry) = entry
+                && current_pause(&*entry.lock().await).is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no pause tracked on {tab}");
+    }
+
+    /// The captured `listTabs` descriptors of three tabs (browserId 2, 11
+    /// and 12; the last two on the same URL), with `ctx-1`/`ctx-2` mapped to
+    /// the same-URL ones.
+    fn three_tabs(rdp: &bidi_browser_lite::test_support::MockRdp) {
+        use bidi_browser_lite::test_support::fixtures::RDP_LIST_TABS_TWO_TABS;
+        let tabs: Value = serde_json::from_str(RDP_LIST_TABS_TWO_TABS).unwrap();
+        rdp.set_tabs(tabs["tabs"].as_array().unwrap().clone());
+        rdp.map_context("ctx-1", 11);
+        rdp.map_context("ctx-2", 12);
+    }
+
+    /// The tab descriptors `getWatcher` was asked of, in order.
+    fn watched_descriptors(rdp: &bidi_browser_lite::test_support::MockRdp) -> Vec<String> {
+        rdp.requests()
+            .into_iter()
+            .filter(|r| r.request_type == "getWatcher")
+            .map(|r| r.to)
+            .collect()
+    }
+
+    /// RDP-02 / FWS-06 / DBG-06: every tab attaches to its own RDP
+    /// descriptor through Firefox's lookup of its BiDi context (same-URL
+    /// tabs told apart), never by activating it, and only once.
+    #[tokio::test]
+    async fn debugger_attaches_lazily_to_requested_tab() {
+        // Given a Firefox with three tabs, the last two on the same URL
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        three_tabs(rdp);
+        let handler = ts::handler(&mock);
+        // When the session starts and two tabs open
+        for _ in 0..2 {
+            crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+                .await
+                .unwrap();
+        }
+        // Then each tab was attached to its own descriptor, nothing else activated
+        assert_eq!(
+            watched_descriptors(rdp),
+            [
+                "server1.conn0.tabDescriptor1",
+                "server1.conn0.tabDescriptor2",
+                "server1.conn0.tabDescriptor3"
+            ]
+        );
+        assert!(rdp.watched_resources().contains(&"websocket".to_string()));
+        // And a debugger tool on an attached tab does not attach again
+        set_breakpoint(breakpoint(2, Some("tab-3")), &handler)
+            .await
+            .unwrap();
+        assert_eq!(watched_descriptors(rdp).len(), 3);
+        // (one activation per open_tab, ISSUE-68; none from the debugger)
+        assert_eq!(mock.bidi().count("browsingContext.activate"), 2);
+        ts::stop(&handler).await;
+    }
+
+    /// DBG-07: a tab Firefox's lookup cannot find is neither watched nor
+    /// activated; a debugger tool on it fails saying so.
+    #[tokio::test]
+    async fn unknown_tab_is_not_attached() {
+        // Given a second tab RDP does not know (its context is not mapped)
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        // When set_breakpoint addresses it
+        let error = set_breakpoint(breakpoint(1, Some("tab-2")), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails, only tab-1 was attached and nothing was activated
+        assert!(error.contains("debugger does not know this tab"), "{error}");
+        assert_eq!(watched_descriptors(rdp).len(), 1);
+        // (open_tab's own activation, ISSUE-68; none from the debugger)
+        assert_eq!(mock.bidi().count("browsingContext.activate"), 1);
+        ts::stop(&handler).await;
+    }
+
+    /// DBG-08: a `forwardingCancelled` racing a `listTabs` reply (after a
+    /// detach) does not break the next attach.
+    #[tokio::test]
+    async fn attach_survives_forwarding_cancelled() {
+        use bidi_browser_lite::test_support::fixtures::RDP_FORWARDING_CANCELLED;
+        // Given tab-2 opened, attached and closed (its debugger detached)
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        three_tabs(rdp);
+        let handler = ts::handler(&mock);
+        crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        let close = ts::call("close_tab", json!({"tab_id": "tab-2"}));
+        crate::backend::bidi::tools::close_tab(close, &handler)
+            .await
+            .unwrap();
+        // When the next listTabs reply follows a forwardingCancelled
+        rdp.emit_before_reply(
+            "listTabs",
+            serde_json::from_str(RDP_FORWARDING_CANCELLED).unwrap(),
+        );
+        crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        // Then the new tab was still attached to its descriptor
+        let watched = watched_descriptors(rdp);
+        assert_eq!(
+            watched.last().unwrap(),
+            "server1.conn0.tabDescriptor3",
+            "{watched:?}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// Holds tab-1's debugger (as a long call would) from `started` until
+    /// `held` fires.
+    async fn hold_debugger(
+        session: Arc<FirefoxSession>,
+        started: tokio::sync::oneshot::Sender<()>,
+        held: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<(), BackendError> {
+        with_debugger(&session, Some("tab-1"), async |_| {
+            let _ = started.send(());
+            let _ = held.await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// AUD-DB-10: a debugger call in progress on one tab does not block
+    /// another tab's tools (one lock covered every tab's debugger: a 10 s
+    /// evaluate_on_call_frame on tab-1 delayed get_console_logs on tab-2).
+    #[tokio::test]
+    async fn a_busy_debugger_does_not_block_other_tabs() {
+        // Given tab-1's debugger busy in a call that does not end yet
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel::<()>();
+        let busy = tokio::spawn(hold_debugger(session.clone(), started, held));
+        running.await.unwrap();
+        // When another tab's attach check runs
+        let other = tokio::time::timeout(WAIT, prune_and_check(&session, "tab-9")).await;
+        // Then it answers at once
+        assert!(other.is_ok(), "blocked by tab-1's debugger call");
+        let _ = release.send(());
+        busy.await.unwrap().unwrap();
+        ts::stop(&handler).await;
+    }
+
+    /// REV-F11-7: the debugger of a tab the page closed is detached at the
+    /// next attach check, even if no debugger tool runs.
+    #[tokio::test]
+    async fn closed_tabs_lose_their_debugger() {
+        // Given tab-1 watched since the session started
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let session = handler.firefox(None).await.unwrap();
+        session.browser().await.unwrap();
+        assert!(session.debuggers.lock().await.contains_key("tab-1"));
+        // When the page closes it and a log tool checks another tab
+        crate::util::sync::write(&session.tabs).remove_context("ctx-0");
+        prune_and_check(&session, "tab-9").await;
+        // Then its debugger was detached (its targets unwatched)
+        assert!(session.debuggers.lock().await.is_empty());
+        assert!(rdp.wait_for_request("unwatchTargets", WAIT).await.is_some());
+        ts::stop(&handler).await;
+    }
+
+    /// RDP-03 / RDP-04: breakpoints get MCP ids; remove_breakpoint uses them.
+    #[tokio::test]
+    async fn remove_breakpoint_uses_mcp_id() {
+        // Given breakpoint bp-1
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let set = set_breakpoint(breakpoint(3, None), &handler).await.unwrap();
+        assert!(ts::text(&set).contains("bp-1"), "{}", ts::text(&set));
+        let sent = rdp.wait_for_request("setBreakpoint", WAIT).await.unwrap();
+        assert_eq!(sent.params["location"]["line"], 4, "RDP lines are 1-based");
+        // When remove_breakpoint "bp-1" runs twice
+        let remove = || ts::call("remove_breakpoint", json!({"breakpoint_id": "bp-1"}));
+        remove_breakpoint(remove(), &handler).await.unwrap();
+        let second = remove_breakpoint(remove(), &handler).await.unwrap_err();
+        // Then the first sent the removal, the second lists no ids
+        let removal = rdp
+            .wait_for_request("removeBreakpoint", WAIT)
+            .await
+            .unwrap();
+        assert_eq!(removal.params["location"], sent.params["location"]);
+        assert!(second.to_string().contains("Breakpoints: none"), "{second}");
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-07 (Firefox): without breakpoints the page's `debugger;`
+    /// statements do not pause; the first breakpoint turns them on and
+    /// removing the last turns them off.
+    #[tokio::test]
+    async fn debugger_statements_pause_only_with_breakpoints() {
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let flags = || -> Vec<Value> {
+            rdp.requests()
+                .into_iter()
+                .filter(|r| r.request_type == "updateConfiguration")
+                .filter_map(|r| {
+                    r.params["configuration"]
+                        .get("shouldPauseOnDebuggerStatement")
+                        .cloned()
+                })
+                .collect()
+        };
+        set_breakpoint(breakpoint(3, None), &handler).await.unwrap();
+        assert_eq!(flags(), [json!(false), json!(true)]);
+        let remove = ts::call("remove_breakpoint", json!({"breakpoint_id": "bp-1"}));
+        remove_breakpoint(remove, &handler).await.unwrap();
+        assert_eq!(flags(), [json!(false), json!(true), json!(false)]);
+        ts::stop(&handler).await;
+    }
+
+    /// DBG-01 (Firefox): the reply has the column Firefox binds to and
+    /// whether a loaded script has that URL.
+    #[tokio::test]
+    async fn breakpoint_reply_has_resolved_column() {
+        // Given the mock's loaded test.html (breakable at column 10)
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        // When set_breakpoint gives no column
+        let args = json!({"url": SCRIPT, "line_number": 6});
+        let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap();
+        // Then the reply has the bound 0-based location, and that was sent
+        assert_eq!(
+            ts::json_of(&reply),
+            json!({"breakpoint_id": "bp-1", "url": SCRIPT, "line_number": 6, "column_number": 10, "resolved": true})
+        );
+        let sent = rdp.wait_for_request("setBreakpoint", WAIT).await.unwrap();
+        assert_eq!(sent.params["location"]["line"], 7);
+        assert_eq!(sent.params["location"]["column"], 10);
+        // And a script not loaded yet is set with its column, unresolved
+        let later =
+            json!({"url": "https://example.com/later.js", "line_number": 0, "column_number": 0});
+        let reply = set_breakpoint(ts::call("set_breakpoint", later), &handler)
+            .await
+            .unwrap();
+        assert_eq!(ts::json_of(&reply)["resolved"], false);
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-87 (Firefox): a condition and a logpoint are sent as the
+    /// breakpoint's `options.condition`, and a relative URL names the
+    /// loaded source that ends with it.
+    #[tokio::test]
+    async fn conditions_logpoints_and_relative_urls() {
+        // Given the mock's loaded https://example.com/test.html
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        // When a logpoint with a condition is set by the file's name
+        let args =
+            json!({"url": "test.html", "line_number": 6, "condition": "n > 1", "log": "sum"});
+        let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap();
+        // Then the source's URL and the condition that logs were sent
+        let sent = rdp.wait_for_request("setBreakpoint", WAIT).await.unwrap();
+        assert_eq!(sent.params["location"]["sourceUrl"], SCRIPT);
+        let expected =
+            debugging::breakpoint_condition(Some("n > 1"), Some("sum"), &format!("{SCRIPT}:6"));
+        assert_eq!(
+            sent.params["options"]["condition"],
+            json!(expected.unwrap())
+        );
+        // And the reply says it is a logpoint at that URL
+        assert!(
+            ts::text(&reply).starts_with("Logpoint set"),
+            "{}",
+            ts::text(&reply)
+        );
+        assert_eq!(ts::json_of(&reply)["url"], SCRIPT);
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-DB-03: a given column Firefox cannot break on moves to the next
+    /// breakable one (Firefox ignored it silently, so the page never paused).
+    #[tokio::test]
+    async fn given_column_moves_to_a_breakable_one() {
+        // Given the mock's loaded test.html, breakable at column 10 only
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        // When set_breakpoint asks for column 4 of line 6
+        let args = json!({"url": SCRIPT, "line_number": 6, "column_number": 4});
+        let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap();
+        // Then column 10 was sent and reported
+        assert_eq!(ts::json_of(&reply)["column_number"], 10);
+        let sent = rdp.wait_for_request("setBreakpoint", WAIT).await.unwrap();
+        assert_eq!(sent.params["location"]["column"], 10);
+        // And a column past every breakable one is an error
+        let args = json!({"url": SCRIPT, "line_number": 6, "column_number": 11});
+        let error = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "line_number 6 of {SCRIPT} has no breakable position at or after column_number 11"
+            )
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-DB-04: Firefox keeps one breakpoint per location, so a second
+    /// one there is refused naming the first (removing either used to
+    /// remove both).
+    #[tokio::test]
+    async fn duplicate_breakpoint_is_refused() {
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let args = || ts::call("set_breakpoint", json!({"url": SCRIPT, "line_number": 6}));
+        set_breakpoint(args(), &handler).await.unwrap();
+        let error = set_breakpoint(args(), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Breakpoint bp-1 is already set there"),
+            "{error}"
+        );
+        let sets = rdp
+            .requests()
+            .into_iter()
+            .filter(|r| r.request_type == "setBreakpoint")
+            .count();
+        assert_eq!(sets, 1);
+        ts::stop(&handler).await;
+    }
+
+    /// DBG-09: a column-less breakpoint on a line only a later inline
+    /// script of the page can break on binds there.
+    #[tokio::test]
+    async fn breakpoint_binds_in_a_later_inline_script() {
+        use bidi_browser_lite::test_support::fixtures::{
+            RDP_BREAKPOINT_POSITIONS_INLINE_NONE, RDP_BREAKPOINT_POSITIONS_INLINE_SECOND,
+        };
+        // Given a page with two inline scripts, line 9 (1-based) breakable
+        // at column 2 only in the second
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let page = "http://127.0.0.1:8/inline";
+        for fixture in [
+            RDP_BREAKPOINT_POSITIONS_INLINE_NONE,
+            RDP_BREAKPOINT_POSITIONS_INLINE_SECOND,
+        ] {
+            let reply: Value = serde_json::from_str(fixture).unwrap();
+            rdp.add_source(page, reply["positions"].clone());
+        }
+        let handler = ts::handler(&mock);
+        // When set_breakpoint gives line_number 8 and no column
+        let args = json!({"url": page, "line_number": 8});
+        let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap();
+        // Then it bound to the second script's column
+        let body = ts::json_of(&reply);
+        assert_eq!(
+            (body["column_number"].as_u64(), body["resolved"].as_bool()),
+            (Some(2), Some(true))
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// DBG-10: errors name the agent's 0-based line: no column for a script
+    /// not loaded, or a line no loaded script can break on.
+    #[tokio::test]
+    async fn refused_breakpoints_are_argument_errors() {
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let page = "http://127.0.0.1:8/inline";
+        rdp.add_source(page, json!({}));
+        let handler = ts::handler(&mock);
+        let later = json!({"url": "https://example.com/later.js", "line_number": 0});
+        let error = set_breakpoint(ts::call("set_breakpoint", later), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("give column_number"), "{error}");
+        let nowhere = json!({"url": page, "line_number": 4});
+        let error = set_breakpoint(ts::call("set_breakpoint", nowhere), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("line_number 4 of {page} has no breakable position")
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-67 (Firefox): step_into and step_out resume with their
+    /// `resumeLimit` (`step`, `finish`) and report the next pause.
+    #[tokio::test]
+    async fn step_into_and_out_use_their_limits() {
+        for (name, limit) in [("step_into", "step"), ("step_out", "finish")] {
+            let mock = ts::firefox_with_debugger().await;
+            let rdp = mock.rdp().unwrap();
+            let handler = ts::handler(&mock);
+            set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+            rdp.pause("breakpoint", None);
+            let session = handler.firefox(None).await.unwrap();
+            wait_paused(&session, "tab-1").await;
+            let params = ts::call(name, json!({}));
+            let reply = match name {
+                "step_into" => step_into(params, &handler).await,
+                _ => step_out(params, &handler).await,
+            };
+            assert_eq!(ts::json_of(&reply.unwrap())["paused"], true);
+            let step = rdp.wait_for_request("resume", WAIT).await.unwrap();
+            assert_eq!(step.params["resumeLimit"]["type"], limit);
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// ISSUE-100 (Firefox): `scope` above 0 is refused at once, saying
+    /// why (its debugger evaluates in the innermost scope only).
+    #[tokio::test]
+    async fn a_scope_is_refused_on_firefox() {
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        let args = json!({"expression": "v", "scope": 1});
+        let error = evaluate_on_call_frame(ts::call("evaluate_on_call_frame", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, FIREFOX_SCOPE);
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-67 (Firefox): call_stack lists the thread's frames, innermost
+    /// first, 0-based, with their source's URL and why it paused;
+    /// `frame_index` evaluates in a caller's frame.
+    #[tokio::test]
+    async fn call_stack_and_frame_index() {
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let error = call_stack(ts::call("call_stack", json!({})), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(debugging::NOT_PAUSED), "{error}");
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        rdp.pause("breakpoint", None);
+        let session = handler.firefox(None).await.unwrap();
+        wait_paused(&session, "tab-1").await;
+        let reply = call_stack(ts::call("call_stack", json!({})), &handler)
+            .await
+            .unwrap();
+        let stack = ts::json_of(&reply);
+        assert_eq!(stack["reason"], "breakpoint");
+        let top = &stack["frames"][0];
+        assert_eq!(
+            (
+                top["function_name"].clone(),
+                top["url"].clone(),
+                top["line_number"].clone()
+            ),
+            (json!("f"), json!(SCRIPT), json!(7))
+        );
+        assert_eq!(stack["frames"][1]["function_name"], "(global)");
+        let args = json!({"expression": "1", "frame_index": 1});
+        let _ = evaluate_on_call_frame(ts::call("evaluate_on_call_frame", args), &handler).await;
+        let consoles: Vec<_> = rdp
+            .requests_to(&session_console(&session).await)
+            .into_iter()
+            .filter(|r| r.request_type == "evaluateJSAsync")
+            .collect();
+        assert_eq!(
+            consoles[0].params["frameActor"],
+            "server1.conn1.watcher2.process7//frame25"
+        );
+        let args = json!({"expression": "1", "frame_index": 9});
+        let error = evaluate_on_call_frame(ts::call("evaluate_on_call_frame", args), &handler)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("frame_index 9 is past the paused stack, which has 2 frame(s)"),
+            "{error}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// The console actor of the default tab's debugger.
+    async fn session_console(session: &FirefoxSession) -> String {
+        let shared = session
+            .debuggers
+            .lock()
+            .await
+            .get("tab-1")
+            .cloned()
+            .unwrap();
+        shared.lock().await.debugger.console_actor()
+    }
+
+    /// ISSUE-67 (Firefox): a pause on an exception keeps what was thrown.
+    #[test]
+    fn exception_pauses_keep_what_was_thrown() {
+        let pause = StdMutex::new(None);
+        let why = json!({"type": "exception", "exception": "boom"});
+        apply_states(
+            &pause,
+            Some("t"),
+            vec![ThreadState::Paused { why, frame: None }],
+        );
+        let kept = pause.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (kept.why.as_str(), kept.exception.as_deref()),
+            ("exception", Some("boom"))
+        );
+    }
+
+    /// ISSUE-67 (Firefox): pause_on_exceptions updates the thread
+    /// configuration (`pauseOnExceptions`, `ignoreCaughtExceptions`).
+    #[tokio::test]
+    async fn pause_on_exceptions_configures_the_thread() {
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let args = json!({"state": "uncaught"});
+        let reply = pause_on_exceptions(ts::call("pause_on_exceptions", args), &handler)
+            .await
+            .unwrap();
+        assert!(ts::text(&reply).contains("uncaught exceptions"));
+        let session = handler.firefox(None).await.unwrap();
+        let actor = {
+            let shared = session
+                .debuggers
+                .lock()
+                .await
+                .get("tab-1")
+                .cloned()
+                .unwrap();
+            shared
+                .lock()
+                .await
+                .debugger
+                .thread_configuration_actor()
+                .to_string()
+        };
+        let sent = rdp.requests_to(&actor);
+        let config = sent
+            .iter()
+            .rev()
+            .find(|r| r.params["configuration"].get("pauseOnExceptions").is_some())
+            .unwrap();
+        assert_eq!(
+            config.params["configuration"],
+            json!({"pauseOnExceptions": true, "ignoreCaughtExceptions": true})
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// RDP-06 / DBG-04: step_over reports the new location from the
+    /// combined packet, 0-based, with the script URL.
+    #[tokio::test]
+    async fn step_over_reads_combined_packet() {
+        // Given a debugger paused on line 7 (1-based, RDP)
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        rdp.pause("breakpoint", None);
+        let session = handler.firefox(None).await.unwrap();
+        wait_paused(&session, "tab-1").await;
+        // When step_over runs (answered by resumed + paused in one packet)
+        let reply = step_over(ts::call("step_over", json!({})), &handler)
+            .await
+            .unwrap();
+        // Then it reports the new location
+        let reply = ts::json_of(&reply);
+        assert_eq!(reply["paused"], true);
+        assert_eq!(reply["location"]["line_number"], 7, "RDP line 8, 0-based");
+        assert_eq!(reply["location"]["url"], SCRIPT);
+        let step = rdp.wait_for_request("resume", WAIT).await.unwrap();
+        assert_eq!(step.params["resumeLimit"]["type"], "next");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-1: a call that runs page code fails as soon as the page pauses
+    /// in the debugger (input.performActions used to time out after 10 s),
+    /// naming the location; a call that answers keeps its result.
+    #[tokio::test]
+    async fn pause_interrupts_a_page_call() {
+        // Given a tab with a breakpoint and a call the page will not answer
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        let answers = async { Ok::<_, BackendError>(5) };
+        let answered = unless_paused(&session, "tab-1", "click_element", answers).await;
+        assert_eq!(answered.ok(), Some(5));
+        let blocked = std::future::pending::<Result<(), BackendError>>();
+        let call = unless_paused(&session, "tab-1", "click_element", blocked);
+        // When the page pauses while it runs
+        let pause = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rdp.pause("breakpoint", None);
+            std::future::pending::<()>().await
+        };
+        let outcome = tokio::select! {
+            outcome = tokio::time::timeout(WAIT, call) => outcome,
+            () = pause => unreachable!(),
+        };
+        // Then the call fails at once with where the page stopped
+        let error = outcome
+            .expect("the call waited past the pause")
+            .unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains(&format!("paused in the debugger at {SCRIPT} line"))
+                && error.contains("while running click_element"),
+            "{error}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// A Firefox with a breakpoint on its tab, which shows `landed`, and
+    /// whose navigations to about:blank load.
+    async fn tab_showing(landed: &'static str) -> (MockFirefox, McpHandler) {
+        let mock = ts::firefox_with_debugger().await;
+        let bidi = mock.bidi();
+        bidi.respond_with(
+            "browsingContext.getTree",
+            move |_| json!({"contexts": [{"context": "ctx-0", "url": landed, "children": null}]}),
+        );
+        bidi.respond_with(
+            "browsingContext.navigate",
+            |_| json!({"navigation": "n2", "url": "about:blank"}),
+        );
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        (mock, handler)
+    }
+
+    /// A navigation (`local`: of a --local server) that the page's pause
+    /// interrupts: it never answers, and the page pauses 100 ms in.
+    async fn navigation_paused(
+        mock: &MockFirefox,
+        handler: &McpHandler,
+        local: bool,
+    ) -> Result<NavigationOutcome, BackendError> {
+        let rdp = mock.rdp().unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        let (id, tab) = session.tab(None).await.unwrap();
+        let blocked = std::future::pending::<Result<NavigationOutcome, BackendError>>();
+        let on = Replacing {
+            id: &id,
+            tab: &tab.tab,
+            local,
+        };
+        let call = unless_paused_replacing(&session, on, "navigate", blocked);
+        let pause = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rdp.pause("debuggerStatement", None);
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            outcome = tokio::time::timeout(WAIT, call) => outcome.expect("waited past the pause"),
+            () = pause => unreachable!(),
+        }
+    }
+
+    /// The `resume` requests the RDP mock received.
+    fn resumes(mock: &MockFirefox) -> usize {
+        let requests = mock.rdp().unwrap().requests();
+        requests
+            .iter()
+            .filter(|r| r.request_type == "resume")
+            .count()
+    }
+
+    /// #124 (Firefox): with --local, a navigation that the page's pause
+    /// interrupts on an address that is not local (a redirect's target)
+    /// fails as --local, not naming the pause: the pause is resumed and the
+    /// tab sent back to about:blank, so `resume` does not let it load.
+    #[tokio::test]
+    async fn local_mode_resumes_and_blanks_a_remote_page_that_pauses() {
+        // Given a --local tab on a remote page, which pauses while loading
+        let (mock, handler) = tab_showing("http://127.0.0.2:8/pause.html").await;
+        // When the navigation runs
+        let error = navigation_paused(&mock, &handler, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        // Then it fails naming --local and the remote origin, not the pause
+        assert!(
+            error.contains("--local") && error.ends_with("(http://127.0.0.2:8)"),
+            "{error}"
+        );
+        assert!(error.contains("sent back to about:blank"), "{error}");
+        // And the pause was resumed, then the tab sent to about:blank
+        assert_eq!(resumes(&mock), 1);
+        let sent = mock.bidi().commands_named("browsingContext.navigate");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["url"], "about:blank");
+        ts::stop(&handler).await;
+    }
+
+    /// #124 (Firefox): a local page's pause still fails the navigation
+    /// naming it, and stays for the agent to inspect; without --local any
+    /// page's does.
+    #[tokio::test]
+    async fn a_local_pages_pause_stays() {
+        for (landed, local) in [
+            ("http://127.0.0.1:8/pause.html", true),
+            ("http://127.0.0.2:8/pause.html", false),
+        ] {
+            // Given a tab on that page, which pauses while loading
+            let (mock, handler) = tab_showing(landed).await;
+            // When the navigation runs
+            let error = navigation_paused(&mock, &handler, local)
+                .await
+                .unwrap_err()
+                .to_string();
+            // Then it fails naming the pause, which nothing resumed
+            assert!(error.contains("paused in the debugger"), "{error}");
+            assert_eq!(resumes(&mock), 0);
+            assert_eq!(mock.bidi().count("browsingContext.navigate"), 0);
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// ISSUE-17: the tab's current pause is known with its location, so
+    /// input tools can refuse to run while the page is paused.
+    #[tokio::test]
+    async fn current_pause_is_known() {
+        // Given a tab with a breakpoint, running
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        assert_eq!(paused(&session, None).await, None);
+        // When the page pauses
+        rdp.pause("breakpoint", None);
+        wait_paused(&session, "tab-1").await;
+        // Then the pause is known, with where it stopped
+        let Some(Paused(Some(at))) = paused(&session, Some("tab-1")).await else {
+            panic!("no pause location");
+        };
+        assert_eq!(at.url.as_deref(), Some(SCRIPT));
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-83 (Firefox): a navigation or a reload of a paused tab forgets
+    /// the pause it replaced, even before the thread says it resumed (that
+    /// state can come after the reply), so input tools run on the new page.
+    #[tokio::test]
+    async fn a_navigation_forgets_the_pause_it_replaced() {
+        for call in ["navigate", "reload"] {
+            // Given a tab paused at a breakpoint
+            let mock = ts::firefox_with_debugger().await;
+            mock.bidi().respond_with(
+                "browsingContext.navigate",
+                |_| json!({"navigation": "n1", "url": "http://127.0.0.1:8/page"}),
+            );
+            mock.bidi().respond_with(
+                "browsingContext.reload",
+                |_| json!({"navigation": "n2", "url": "http://127.0.0.1:8/page"}),
+            );
+            let rdp = mock.rdp().unwrap();
+            let handler = ts::handler(&mock);
+            set_breakpoint(breakpoint(0, None), &handler).await.unwrap();
+            let session = handler.firefox(None).await.unwrap();
+            rdp.pause("breakpoint", None);
+            wait_paused(&session, "tab-1").await;
+            // When it navigates, with no resumed thread state
+            let args = json!({"url": "http://127.0.0.1:8/page"});
+            let done = match call {
+                "navigate" => super::super::tools::navigate(ts::call(call, args), &handler).await,
+                _ => super::super::tools::reload(ts::call(call, json!({})), &handler).await,
+            };
+            assert!(done.is_ok(), "{call}: {:?}", done.err());
+            // Then the tab is no longer paused
+            assert_eq!(paused(&session, None).await, None, "{call}");
+            ts::stop(&handler).await;
+        }
+    }
+
+    /// RDP-09: search_scripts keeps Chrome's query language.
+    #[tokio::test]
+    async fn search_scripts_keeps_query_language() {
+        // Given two sources with URLs plus an eval source without one
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let search = |query: &str| ts::call("search_scripts", json!({"query": query}));
+        search_scripts(search(""), &handler).await.unwrap();
+        rdp.emit_resources(
+            "source",
+            vec![
+                json!({"actor": "server1.conn1.watcher2.process7//source30", "url": "https://example.com/app.js"}),
+                json!({"actor": "server1.conn1.watcher2.process7//source31", "url": null, "introductionType": "debugger eval"}),
+            ],
+        );
+        let session = handler.firefox(None).await.unwrap();
+        for _ in 0..100 {
+            let entry = session.debuggers.lock().await["tab-1"].clone();
+            let sources = entry.lock().await.debugger.sources();
+            if sources.iter().any(|s| s.actor.ends_with("source30")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // When search_scripts runs with "", "@source" and a needle
+        let count = ts::text(&search_scripts(search(""), &handler).await.unwrap());
+        let sources = ts::text(&search_scripts(search("@source"), &handler).await.unwrap());
+        let needle = ts::text(&search_scripts(search("return"), &handler).await.unwrap());
+        // Then the eval source is left out and the formats are Chrome's
+        assert_eq!(count, "Total cached scripts: 2");
+        assert!(
+            sources.contains("source30") && !sources.contains("source31"),
+            "{sources}"
+        );
+        assert!(sources.contains("function test()"), "{sources}");
+        assert!(
+            needle.contains("source30") && needle.contains("source18"),
+            "{needle}"
+        );
+        assert!(needle.contains("\"lineNumber\": 0"), "{needle}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-62 (Firefox): a thread's `sources` reply adds the scripts the
+    /// announcements missed (inline, module, later ones), once each and
+    /// without debugger evaluations.
+    #[test]
+    fn listed_sources_complete_the_announced_ones() {
+        // Given the announced app.js and a thread listing five scripts and
+        // two debugger evaluations, app.js among them
+        let reply: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/rdp/thread-sources.json"
+        ))
+        .unwrap();
+        let app = reply["sources"][0].clone();
+        let mut known: Vec<SourceInfo> = vec![serde_json::from_value(app).unwrap()];
+        // When the reply is merged
+        merge_sources(&mut known, &reply);
+        // Then the five scripts are known once each, the evaluations left out
+        let urls: Vec<&str> = known.iter().filter_map(|s| s.url.as_deref()).collect();
+        assert_eq!(
+            urls,
+            [
+                "http://127.0.0.1:8000/r7/app.js",
+                "http://127.0.0.1:8000/r7/min.js",
+                "http://127.0.0.1:8000/r7/debug.html",
+                "http://127.0.0.1:8000/r7/debug.html",
+                "http://127.0.0.1:8000/r7/mod.js",
+            ]
+        );
+        assert_eq!(known.len(), 5);
+    }
+
+    /// ISSUE-62 (Firefox): search_scripts asks the tab's thread for its
+    /// sources instead of trusting the announcements alone.
+    #[tokio::test]
+    async fn search_scripts_asks_the_thread_for_its_sources() {
+        // Given a Firefox tab with its debugger attached
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let search = || ts::call("search_scripts", json!({"query": ""}));
+        search_scripts(search(), &handler).await.unwrap();
+        rdp.clear_requests();
+        // When search_scripts counts the scripts
+        search_scripts(search(), &handler).await.unwrap();
+        // Then the thread was asked for its sources
+        let asked: Vec<String> = rdp
+            .requests()
+            .into_iter()
+            .filter(|r| r.request_type == "sources")
+            .map(|r| r.to)
+            .collect();
+        assert!(asked.iter().any(|to| to.contains("thread")), "{asked:?}");
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-65 (Firefox): a dialog the page opens while a call is
+    /// pending (a handler after an `await`) ends the race at once with the
+    /// dialog, as a pause does.
+    #[tokio::test]
+    async fn a_dialog_opened_meanwhile_ends_the_race() {
+        // Given a call that never ends, and a confirm opened 50 ms later
+        let session = FirefoxSession::new(Default::default());
+        let dialog: Arc<tokio::sync::Mutex<crate::handler::dialogs::DialogState>> =
+            Default::default();
+        let opening = dialog.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let opened = crate::handler::dialogs::OpenDialog::from_firefox(
+                &json!({"type": "confirm", "message": "Sure?"}),
+            );
+            opening.lock().await.open = Some(opened);
+        });
+        // When the call races the tab's blockers
+        let pending = std::future::pending::<()>();
+        let raced = tokio::time::timeout(
+            Duration::from_secs(2),
+            race_blockers(&session, "tab-1", &dialog, pending),
+        )
+        .await;
+        // Then the dialog ends it
+        let Ok(Err(Interruption::Dialog(opened))) = raced else {
+            panic!("not ended by the dialog");
+        };
+        assert_eq!(opened.message, "Sure?");
+    }
+
+    /// ISSUE-66 (Firefox): Firefox refusing a resume because nothing is
+    /// paused (`wrongState`) answers as on Chrome; RDP failures are labelled
+    /// RDP, not BiDi.
+    #[test]
+    fn a_resume_refused_when_running_is_not_an_error() {
+        // Given Firefox's refusal, and another RDP failure
+        let refusal = BidiError::ProtocolError {
+            error: "wrongState".into(),
+            message: "Can't resume when debuggee isn't paused. Current state is 'running'".into(),
+            stacktrace: None,
+        };
+        let other = BidiError::ProtocolError {
+            error: "noSuchActor".into(),
+            message: "No such actor".into(),
+            stacktrace: None,
+        };
+        // Then only the refusal means "not paused", and errors say RDP
+        assert!(not_paused_refusal(&refusal));
+        assert!(!not_paused_refusal(&other));
+        let error = rdp_error("resume", &other).to_string();
+        assert!(
+            error.starts_with("Firefox (RDP) protocol error in resume:"),
+            "{error}"
+        );
+    }
+
+    /// RDP-10: Detaching removes breakpoints first.
+    #[tokio::test]
+    async fn detach_removes_breakpoints_first() {
+        // Given tab-2 with breakpoints bp-1 and bp-2
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        three_tabs(rdp);
+        let handler = ts::handler(&mock);
+        crate::backend::bidi::tools::open_tab(ts::call("open_tab", json!({})), &handler)
+            .await
+            .unwrap();
+        set_breakpoint(breakpoint(1, Some("tab-2")), &handler)
+            .await
+            .unwrap();
+        set_breakpoint(breakpoint(2, Some("tab-2")), &handler)
+            .await
+            .unwrap();
+        // When the tab is closed
+        let close = ts::call("close_tab", json!({"tab_id": "tab-2"}));
+        crate::backend::bidi::tools::close_tab(close, &handler)
+            .await
+            .unwrap();
+        rdp.wait_for_request("unwatchTargets", WAIT).await.unwrap();
+        // Then both removals were sent before the watcher was unwatched
+        let kinds: Vec<String> = rdp
+            .requests()
+            .into_iter()
+            .map(|r| r.request_type)
+            .filter(|t| t == "removeBreakpoint" || t.starts_with("unwatch"))
+            .collect();
+        assert_eq!(kinds[..2], ["removeBreakpoint", "removeBreakpoint"]);
+        assert!(
+            kinds[2..].iter().all(|t| t.starts_with("unwatch")),
+            "{kinds:?}"
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// RDP-12: send_rdp_request resolves actor shortcuts.
+    #[tokio::test]
+    async fn raw_rdp_resolves_actor_shortcuts() {
+        // Given a Firefox instance whose tab thread actor is the mock's thread1
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        // When send_rdp_request goes to "thread" with request_type "frames"
+        let args = json!({"to": "thread", "request_type": "frames", "params": "{}"});
+        let reply =
+            super::super::raw::send_rdp_request(ts::call("send_rdp_request", args), &handler)
+                .await
+                .unwrap();
+        // Then the mock got it on the thread actor and the reply is JSON
+        let thread = "server1.conn1.watcher2.process7//thread1";
+        assert_eq!(rdp.requests_to(thread)[0].request_type, "frames");
+        assert!(ts::json_of(&reply)["frames"].is_array());
+        ts::stop(&handler).await;
+    }
+
+    /// RDP-07 / RDP-03 (argument half): no pause, no evaluation; URL required.
+    #[tokio::test]
+    async fn firefox_breakpoints_by_url() {
+        let handler = crate::handler::test_handler();
+        let params = serde_json::from_value(
+            json!({"name": "set_breakpoint", "arguments": {"script_id": "12", "line_number": 3}}),
+        )
+        .unwrap();
+        let err = set_breakpoint(params, &handler).await.unwrap_err();
+        assert!(format!("{err:?}").contains("by `url`"));
+    }
+
+    /// The script of the mock tab's iframe of another origin.
+    const FRAME_SCRIPT: &str = "http://localhost:8765/inner.js";
+
+    /// The mock tab's iframe of another origin, with `inner.js` (line 2,
+    /// RDP's, breakable at column 16): its target actor and its source's,
+    /// once the tab's debugger knows them.
+    async fn tab_with_a_frame(
+        mock: &bidi_browser_lite::test_support::MockFirefox,
+        handler: &McpHandler,
+    ) -> (String, String) {
+        let rdp = mock.rdp().unwrap();
+        let frame = rdp.add_frame("http://localhost:8765/inner.html");
+        let source = rdp.add_frame_source(&frame, FRAME_SCRIPT, json!({ "2": [16] }));
+        search_scripts(ts::call("search_scripts", json!({"query": ""})), handler)
+            .await
+            .unwrap();
+        let session = handler.firefox(None).await.unwrap();
+        for _ in 0..100 {
+            let entry = session.debuggers.lock().await["tab-1"].clone();
+            if !entry.lock().await.debugger.frame_sources(&frame).is_empty() {
+                return (frame, source);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the frame's source was not announced");
+    }
+
+    /// ISSUE-36 (Firefox): the scripts of a frame of another origin are
+    /// searched, and a breakpoint by its URL binds at its source's column.
+    #[tokio::test]
+    async fn frame_scripts_are_searched_and_break() {
+        // Given a tab with a frame of another origin
+        let mock = ts::firefox_with_debugger().await;
+        let handler = ts::handler(&mock);
+        let (_, source) = tab_with_a_frame(&mock, &handler).await;
+        // When its scripts are searched, Then the frame's is found
+        let search = ts::call("search_scripts", json!({"query": "function test"}));
+        let found = ts::text(&search_scripts(search, &handler).await.unwrap());
+        assert!(found.contains(&source), "{found}");
+        // When a breakpoint is set on its line 1 (0-based) without a column
+        let args = json!({"url": FRAME_SCRIPT, "line_number": 1});
+        let reply = set_breakpoint(ts::call("set_breakpoint", args), &handler)
+            .await
+            .unwrap();
+        // Then it binds at the frame source's column
+        let reply = ts::json_of(&reply);
+        assert_eq!(
+            (reply["column_number"].clone(), reply["resolved"].clone()),
+            (json!(16), json!(true))
+        );
+        ts::stop(&handler).await;
+    }
+
+    /// ISSUE-36 (Firefox): a pause in a frame of another origin names the
+    /// frame's script, and is evaluated, stepped and resumed in the
+    /// frame's thread.
+    #[tokio::test]
+    async fn frame_pauses_are_handled_in_the_frame() {
+        // Given a frame paused at its inner.js, line 2 column 16 (RDP's)
+        let mock = ts::firefox_with_debugger().await;
+        let rdp = mock.rdp().unwrap();
+        let handler = ts::handler(&mock);
+        let (frame, source) = tab_with_a_frame(&mock, &handler).await;
+        let process = frame.split("//").next().unwrap().to_string();
+        let top = json!({"actor": format!("{process}//frame1"), "type": "call", "where": {"actor": source, "line": 2, "column": 16}});
+        rdp.pause_frame(&frame, "breakpoint", Some(top));
+        let session = handler.firefox(None).await.unwrap();
+        wait_paused(&session, "tab-1").await;
+        // Then the pause names the frame's script
+        let Some(Paused(Some(at))) = paused(&session, None).await else {
+            panic!("no pause location");
+        };
+        assert_eq!(
+            (at.url.as_deref(), at.line, at.column),
+            (Some(FRAME_SCRIPT), 1, 16)
+        );
+        // When evaluate_on_call_frame, step_over and resume run
+        let evaluate = ts::call("evaluate_on_call_frame", json!({"expression": "n"}));
+        evaluate_on_call_frame(evaluate, &handler).await.unwrap();
+        step_over(ts::call("step_over", json!({})), &handler)
+            .await
+            .unwrap();
+        resume(ts::call("resume", json!({})), &handler)
+            .await
+            .unwrap();
+        // Then each went to the frame's thread or console
+        let thread = format!("{process}//thread1");
+        let console = format!("{process}//consoleActor3");
+        let to = |kind: &str| -> Vec<String> {
+            rdp.requests()
+                .into_iter()
+                .filter(|r| r.request_type == kind)
+                .map(|r| r.to)
+                .collect()
+        };
+        assert_eq!(to("frames"), std::slice::from_ref(&thread));
+        assert_eq!(to("evaluateJSAsync").last(), Some(&console));
+        assert_eq!(to("resume"), [thread.clone(), thread]);
+        ts::stop(&handler).await;
+    }
+}

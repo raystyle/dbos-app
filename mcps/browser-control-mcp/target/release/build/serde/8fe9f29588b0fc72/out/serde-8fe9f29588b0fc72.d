@@ -1,0 +1,14 @@
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/8fe9f29588b0fc72/out/serde-8fe9f29588b0fc72.d: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/integer128.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/mod.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/de.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/ser.rs /Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/4b95a7855327e77d/out/private.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/8fe9f29588b0fc72/out/libserde-8fe9f29588b0fc72.rlib: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/integer128.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/mod.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/de.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/ser.rs /Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/4b95a7855327e77d/out/private.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/8fe9f29588b0fc72/out/libserde-8fe9f29588b0fc72.rmeta: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/integer128.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/mod.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/de.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/ser.rs /Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/4b95a7855327e77d/out/private.rs
+
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/lib.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/integer128.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/mod.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/de.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/serde-1.0.229/src/private/ser.rs:
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/4b95a7855327e77d/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/serde/4b95a7855327e77d/out

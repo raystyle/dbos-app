@@ -1,0 +1,11 @@
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/x86_64-unknown-linux-musl/release/build/socket2/267b3ef3ecc89014/out/socket2-267b3ef3ecc89014.d: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockaddr.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/socket.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockref.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sys/unix.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/x86_64-unknown-linux-musl/release/build/socket2/267b3ef3ecc89014/out/libsocket2-267b3ef3ecc89014.rlib: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockaddr.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/socket.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockref.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sys/unix.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/x86_64-unknown-linux-musl/release/build/socket2/267b3ef3ecc89014/out/libsocket2-267b3ef3ecc89014.rmeta: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockaddr.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/socket.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockref.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sys/unix.rs
+
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/lib.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockaddr.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/socket.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sockref.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/socket2-0.6.5/src/sys/unix.rs:

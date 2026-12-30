@@ -1,0 +1,9 @@
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/x86_64-unknown-linux-musl/release/build/signal-hook-registry/6a2614c215d9ddb9/out/signal_hook_registry-6a2614c215d9ddb9.d: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/half_lock.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/vec_map.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/x86_64-unknown-linux-musl/release/build/signal-hook-registry/6a2614c215d9ddb9/out/libsignal_hook_registry-6a2614c215d9ddb9.rlib: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/half_lock.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/vec_map.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/x86_64-unknown-linux-musl/release/build/signal-hook-registry/6a2614c215d9ddb9/out/libsignal_hook_registry-6a2614c215d9ddb9.rmeta: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/half_lock.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/vec_map.rs
+
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/lib.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/half_lock.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/signal-hook-registry-1.4.8/src/vec_map.rs:

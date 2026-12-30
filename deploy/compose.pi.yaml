@@ -12,6 +12,7 @@ services:
     container_name: dbos-postgres
     restart: unless-stopped
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       POSTGRES_USER: dbos
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
       POSTGRES_DB: dbos
@@ -48,6 +49,7 @@ services:
       - --location
       - s3://${R2_BUCKET:-dbos-app-data}
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       DBOS_PG_PASSWORD: ${POSTGRES_PASSWORD:-dbos}
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -63,6 +65,9 @@ services:
       # vended-credentials 模式（补丁）：不注入静态 S3 props，
       # 让 Basin loadTable 响应自带的临时凭据生效
       ICEBERG_CATALOG_VENDED: "1"
+      # 遥测：原生 OTLP 直连栈内 OpenObserve（推优先直连判例）
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://openobserve:5080/api/default
+      OTEL_EXPORTER_OTLP_HEADERS: ${OO_OTLP_AUTH:-}
     volumes:
       - ./etc/schema:/schema:ro
     depends_on:
@@ -77,6 +82,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-metrics"]
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -99,6 +105,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-downloader"]
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -132,6 +139,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-cleaner"]
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
@@ -159,6 +167,7 @@ services:
     restart: unless-stopped
     entrypoint: ["worker-indexer"]
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-indexer-1
       KAFKA_BROKER_URL: tcp://nisshi:9092
@@ -180,6 +189,7 @@ services:
     ports:
       - "8800:8800"   # 唯一对外端口（REST/MCP/SSE）
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
@@ -197,12 +207,49 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m}}}
 
+  # ── 自成体系观测面：栈内 OpenObserve + Vector 采集 ──────────
+  # 判例（用户裁定）：遥测进本项目自己的 OO，不依赖外部实例。
+  # 推优先直连（nisshi/未来 workers 走 OTLP 直连），拉才上 Vector。
+  openobserve:
+    image: openobserve/openobserve:latest
+    container_name: dbos-openobserve
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      ZO_ROOT_USER_EMAIL: ${OO_ROOT_USER_EMAIL:-root@dbos.local}
+      ZO_ROOT_USER_PASSWORD: ${OO_ROOT_USER_PASSWORD:-dbos-dev-password}
+      ZO_DATA_DIR: /data
+    volumes:
+      - oodata:/data
+    deploy: {resources: {limits: {memory: 2g}}}
+
+  vector:
+    image: timberio/vector:0.64.0-debian  # alpine 裁掉 otlp sink 判例
+    container_name: dbos-vector
+    restart: unless-stopped
+    command: ["--config", "/etc/vector/vector.toml"]
+    environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
+      # 判例：vector 0.46+ 配置内 env 插值默认关（\${VAR} 字面量→401），
+      # 正确开关是此 env var（名字唬人，容器注入语义安全）
+      VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION: "true"
+      OO_ROOT_USER_EMAIL: ${OO_ROOT_USER_EMAIL:-root@dbos.local}
+      OO_ROOT_USER_PASSWORD: ${OO_ROOT_USER_PASSWORD:-dbos-dev-password}
+    volumes:
+      - ./deploy/vector/vector.toml:/etc/vector/vector.toml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - vectordata:/var/lib/vector
+    depends_on:
+      openobserve: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m}}}
+
   quickwit:
     image: quickwit-jieba:0.9.3
     container_name: dbos-quickwit
     restart: unless-stopped
     command: ["run"]
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       QW_DATA_DIR: /data
       QW_S3_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
       QW_S3_FORCE_PATH_STYLE_ACCESS: "false"
@@ -233,6 +280,7 @@ services:
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun:/dev/net/tun"]
     environment:
+      TZ: Asia/Shanghai  # 原始时间统一中国时间（用户裁定；主机已 Asia/Shanghai，存储层带偏移无损）
       VPN_SERVICE_PROVIDER: nordvpn
       VPN_TYPE: openvpn
       OPENVPN_USER: ${NORDVPN_USER}
@@ -262,6 +310,8 @@ services:
 
 volumes:
   pgdata:
+  oodata:
+  vectordata:
   dltmp:
   cleantmp:
   qwdata:

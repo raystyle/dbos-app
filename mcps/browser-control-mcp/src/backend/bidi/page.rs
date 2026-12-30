@@ -1,0 +1,976 @@
+//! Page, runtime and input operations on one Firefox tab.
+
+use super::protocol_error;
+use super::remote_value;
+use crate::backend::error::BackendError;
+use crate::handler::cdp_domains::input::click_element::ClickOptions;
+use crate::handler::cdp_domains::input::drag::DRAG_STEP_PAUSE;
+use crate::handler::cdp_domains::input::keys;
+use crate::handler::cdp_domains::page::navigate::HistoryStep;
+use crate::handler::cdp_domains::page::wait_for::CheckError;
+use crate::handler::evaluation::{self, Evaluation, exception_message};
+use crate::handler::interruption::Interruption;
+use crate::handler::navigation::{LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, load_before};
+use bidi_browser_lite::bidi_lite::error::codes;
+use bidi_browser_lite::{BidiError, ReadinessState, Tab};
+use serde_json::{Value, json};
+
+/// Sends a command on the tab's session, mapping errors. A prompt the page
+/// opens meanwhile fails the command at once (see [`unless_prompt`]).
+pub(crate) async fn command(tab: &Tab, method: &str, params: Value) -> Result<Value, BackendError> {
+    let send = tab.send_raw_command(method, params);
+    let reply = if method == "browsingContext.handleUserPrompt" {
+        send.await
+    } else {
+        unless_prompt(tab, method, send).await?
+    };
+    reply
+        .map(|reply| reply.result.unwrap_or(Value::Null))
+        .map_err(|e| protocol_error(method, &e))
+}
+
+/// Runs `command` unless the tab opens a JavaScript dialog first: the
+/// command that opened it (an `alert()` in a script, a click) would only
+/// answer once it is closed, so it fails at once quoting the dialog.
+pub(crate) async fn unless_prompt<T>(
+    tab: &Tab,
+    method: &str,
+    command: impl std::future::Future<Output = T>,
+) -> Result<T, BackendError> {
+    race_prompt(tab, command)
+        .await
+        .map_err(|dialog| BackendError::InvalidArgument(dialog.during(method)))
+}
+
+/// Runs `command` unless the tab opens a JavaScript dialog first: then the
+/// dialog, for input actions whose effect happened anyway.
+async fn race_prompt<T>(
+    tab: &Tab,
+    command: impl std::future::Future<Output = T>,
+) -> Result<T, Interruption> {
+    let opened = |event: &bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>| match event
+    {
+        Ok(event) if event.method.as_deref() == Some("browsingContext.userPromptOpened") => event
+            .params
+            .as_ref()
+            .map(crate::handler::dialogs::OpenDialog::from_firefox),
+        _ => None,
+    };
+    crate::handler::dialogs::unless_blocked(command, tab.on_module("browsingContext"), opened)
+        .await
+        .map_err(Interruption::Dialog)
+}
+
+/// `browsingContext.navigate` waiting for `load` (spike H2). A network
+/// error is a navigation error with Firefox's code (`NS_ERROR_UNKNOWN_HOST`).
+/// With `local` (the server runs with `--local`), a navigation that ends,
+/// after redirects, on an address that is not local fails and the tab is
+/// sent back to about:blank ([`crate::handler::navigation::LEFT_LOCAL`]).
+pub(crate) async fn navigate(
+    tab: &Tab,
+    url: &str,
+    local: bool,
+) -> Result<NavigationOutcome, BackendError> {
+    let loaded = load(tab, url).await;
+    stay_local_after(tab, local, loaded).await
+}
+
+/// `navigated`, the outcome of a navigation (a URL, a history move, a
+/// reload), once [`stay_local`] checked where the tab ended, also when it
+/// failed: a page that is not local opening a prompt while loading (a
+/// redirect's target) failed it quoting the prompt, and `handle_dialog`
+/// then let the page load (#117). Then the prompt is dismissed and the tab
+/// sent back to about:blank, and the error is the `--local` one.
+pub(crate) async fn stay_local_after(
+    tab: &Tab,
+    local: bool,
+    navigated: Result<NavigationOutcome, BackendError>,
+) -> Result<NavigationOutcome, BackendError> {
+    let landed = match &navigated {
+        Ok(outcome) => outcome.url.clone(),
+        Err(_) if local => landed(tab).await,
+        Err(_) => return navigated,
+    };
+    if navigated.is_err() && crate::handler::navigation::left_local(local, &landed) {
+        // Best effort: there may be no prompt (a navigation error).
+        let dismiss = json!({"context": tab.context_id(), "accept": false});
+        let _ = command(tab, "browsingContext.handleUserPrompt", dismiss).await;
+    }
+    stay_local(tab, local, &landed).await?;
+    navigated
+}
+
+/// With `local` (the server runs with `--local`), fails when the tab ended
+/// on `landed`, an address that is not local, after sending it back to
+/// about:blank and waiting for it, so the next tool never reads the page
+/// ([`crate::handler::navigation::LEFT_LOCAL`]).
+pub(crate) async fn stay_local(tab: &Tab, local: bool, landed: &str) -> Result<(), BackendError> {
+    if !crate::handler::navigation::left_local(local, landed) {
+        return Ok(());
+    }
+    let blanked = blank(tab).await;
+    Err(crate::handler::navigation::left_local_error(
+        landed, blanked,
+    ))
+}
+
+/// Sends `tab` to about:blank and waits for it; whether it got there.
+pub(crate) async fn blank(tab: &Tab) -> bool {
+    tab.navigate("about:blank", ReadinessState::Complete)
+        .await
+        .is_ok()
+}
+
+/// The URL `tab` shows now (where a navigation that did not finish left
+/// it), from the browsing context tree: no script runs in the page.
+pub(crate) async fn landed(tab: &Tab) -> String {
+    settled(tab, json!({}), "").await.url
+}
+
+/// [`navigate`] without the `--local` check.
+async fn load(tab: &Tab, url: &str) -> Result<NavigationOutcome, BackendError> {
+    let method = "browsingContext.navigate";
+    let wait = tab.navigate(url, ReadinessState::Complete);
+    let Some(reply) = outlasting_timeout(tab, method, wait).await? else {
+        return Ok(not_loaded(tab, url).await);
+    };
+    let reply = reply.map_err(|e| navigation_error(method, url, &e))?;
+    Ok(settled(tab, reply.result.unwrap_or_else(|| json!({})), url).await)
+}
+
+/// Runs a navigation command waiting for `load` (failing at once on a
+/// dialog). When it outlasts the BiDi command timeout the navigation goes
+/// on: `None` once `load` did not come within [`LOAD_TIMEOUT`] of the start,
+/// else the command's reply (an empty success when `load` came late).
+async fn outlasting_timeout(
+    tab: &Tab,
+    method: &str,
+    command: impl std::future::Future<Output = Result<bidi_browser_lite::WsResponse, BidiError>>,
+) -> Result<Option<Result<bidi_browser_lite::WsResponse, BidiError>>, BackendError> {
+    // Subscribed first: `load` may come right after the timeout.
+    let mut events = tab.on_module("browsingContext");
+    let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
+    match unless_prompt(tab, method, command).await? {
+        Err(BidiError::Timeout { .. }) => {
+            let is_load = |event: &bidi_browser_lite::BidiResult<bidi_browser_lite::WsResponse>| {
+                event
+                    .as_ref()
+                    .is_ok_and(|e| e.method.as_deref() == Some("browsingContext.load"))
+            };
+            let loaded = load_before(&mut events, deadline, is_load).await;
+            Ok(loaded.then(|| Ok(bidi_browser_lite::WsResponse::default())))
+        }
+        other => Ok(Some(other)),
+    }
+}
+
+/// The outcome of a navigation that did not fire `load` in time.
+async fn not_loaded(tab: &Tab, requested: &str) -> NavigationOutcome {
+    let mut outcome = settled(tab, json!({}), requested).await;
+    outcome.notes.push(NOT_LOADED_NOTE.to_string());
+    outcome
+}
+
+/// `browsingContext.traverseHistory` one entry `step`, then waits (within
+/// [`LOAD_TIMEOUT`]) for the document to finish loading: Firefox answers
+/// once the entry is committed, before `load`, and a page restored from
+/// the back-forward cache fires none.
+pub(crate) async fn traverse(
+    tab: &Tab,
+    step: HistoryStep,
+) -> Result<NavigationOutcome, BackendError> {
+    let deadline = tokio::time::Instant::now() + LOAD_TIMEOUT;
+    let method = "browsingContext.traverseHistory";
+    let params = json!({"context": tab.context_id(), "delta": step.delta()});
+    unless_prompt(tab, method, tab.send_raw_command(method, params))
+        .await?
+        .map_err(|e| match e {
+            BidiError::ProtocolError { error, .. } if error == "no such history entry" => {
+                BackendError::InvalidArgument(step.missing())
+            }
+            other => protocol_error(method, &other),
+        })?;
+    let loaded = tokio::time::timeout_at(deadline, evaluate(tab, crate::util::js::LOADED)).await;
+    let mut outcome = settled(tab, json!({}), "").await;
+    if !matches!(loaded, Ok(Ok(_))) {
+        outcome.notes.push(NOT_LOADED_NOTE.to_string());
+    }
+    Ok(outcome)
+}
+
+/// How long to wait before retrying a reload Firefox aborted with
+/// `NS_BINDING_ABORTED` (a page still settling after `load`).
+const ABORTED_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `browsingContext.reload` waiting for `load`. Firefox aborts the command
+/// with `NS_BINDING_ABORTED` when a page is still mounting frames right
+/// after `load` (as MDN does); retry that once, briefly.
+pub(crate) async fn reload(tab: &Tab) -> Result<NavigationOutcome, BackendError> {
+    let method = "browsingContext.reload";
+    let aborted = |error: &BackendError| matches!(error, BackendError::Navigation { reason, .. } if reason.contains("NS_BINDING_ABORTED"));
+    let once = || async {
+        let Some(reply) =
+            outlasting_timeout(tab, method, tab.reload(ReadinessState::Complete)).await?
+        else {
+            return Ok(None);
+        };
+        let reply = reply.map_err(|e| navigation_error(method, "", &e))?;
+        Ok::<_, BackendError>(Some(reply))
+    };
+    let reply = match once().await {
+        Ok(Some(reply)) => reply,
+        Ok(None) => return Ok(not_loaded(tab, "").await),
+        Err(error) if aborted(&error) => {
+            tokio::time::sleep(ABORTED_RETRY).await;
+            match once().await {
+                Ok(Some(reply)) => reply,
+                Ok(None) => return Ok(not_loaded(tab, "").await),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let browser = reply.result.unwrap_or_else(|| json!({}));
+    let requested = browser
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(settled(tab, browser, &requested).await)
+}
+
+/// A failed navigation: Firefox reports network errors as `unknown error`
+/// with `Error: <code>` (captured from Firefox 157); anything else stays a
+/// protocol error.
+fn navigation_error(method: &str, url: &str, error: &BidiError) -> BackendError {
+    match error {
+        BidiError::ProtocolError { error, message, .. } if error == "unknown error" => {
+            BackendError::Navigation {
+                reason: message.trim_start_matches("Error: ").to_string(),
+                url: url.to_string(),
+            }
+        }
+        // about:config, chrome:// and the like (ISSUE-103).
+        BidiError::ProtocolError { error, message, .. }
+            if error == codes::UNSUPPORTED_OPERATION =>
+        {
+            BackendError::Navigation {
+                reason: format!("Firefox does not let automation open it ({message})"),
+                url: url.to_string(),
+            }
+        }
+        other => protocol_error(method, other),
+    }
+}
+
+/// The outcome of a finished navigation: the committed URL of the tab
+/// (after redirects; BiDi's reply carries the requested one) and the BiDi
+/// ids of the reply.
+async fn settled(tab: &Tab, browser: Value, requested: &str) -> NavigationOutcome {
+    let params = json!({"root": tab.context_id(), "maxDepth": 0});
+    let tree = command(tab, "browsingContext.getTree", params).await.ok();
+    let url = tree
+        .as_ref()
+        .and_then(|t| t.pointer("/contexts/0/url"))
+        .and_then(Value::as_str)
+        .unwrap_or(requested)
+        .to_string();
+    NavigationOutcome {
+        url,
+        browser,
+        notes: Vec::new(),
+        status: None,
+    }
+}
+
+/// Raw `script.evaluate` reply (`type` success or exception).
+async fn evaluate_raw(tab: &Tab, expression: &str, ownership: &str) -> Result<Value, BackendError> {
+    let params = json!({
+        "expression": expression,
+        "target": tab.script_target(),
+        "awaitPromise": true,
+        "resultOwnership": ownership,
+    });
+    command(tab, "script.evaluate", params).await
+}
+
+/// Evaluates `expression`, returning its value as plain JSON; a thrown
+/// exception is an error with its text and 1-based position (spike H4).
+pub(crate) async fn evaluate(tab: &Tab, expression: &str) -> Result<Value, BackendError> {
+    let reply = evaluate_raw(tab, expression, "none").await?;
+    outcome(&reply)
+}
+
+/// `evaluate_js`: [`evaluate_once`], run again as an async function
+/// ([`crate::util::js::with_top_level_await`]) when the expression uses
+/// `await` at its top level, which `script.evaluate` refuses (Chrome does
+/// the same). With `user_gesture`, both run with user activation (#121).
+pub(crate) async fn evaluate_js(
+    tab: &Tab,
+    expression: &str,
+    user_gesture: bool,
+) -> Result<Evaluation, BackendError> {
+    let outcome = match evaluate_once(tab, expression, user_gesture).await {
+        Err(BackendError::InvalidArgument(error)) if error.contains("await is only valid") => {
+            let wrapped = crate::util::js::with_top_level_await(expression);
+            evaluate_once(tab, &wrapped, user_gesture).await
+        }
+        outcome => outcome,
+    };
+    // A position past the expression is Firefox's wrapper's (ISSUE-88).
+    outcome.map_err(|error| match error {
+        BackendError::InvalidArgument(text) => {
+            BackendError::InvalidArgument(evaluation::within_expression(&text, expression))
+        }
+        other => other,
+    })
+}
+
+/// One `script.evaluate`: the result in the shared shape, or the exception
+/// as an error worded as on Chrome. An object is held by reference (a
+/// handle, without its contents) and read by value only when its JSON form
+/// fits ([`evaluation::MEASURE`]): a large one would cross the connection
+/// whole. With `user_gesture` the page gets user activation, as after a
+/// click (`userActivation`; Firefox 160+ no longer clears an earlier one
+/// when it is false); the server's own evaluations never ask for it.
+async fn evaluate_once(
+    tab: &Tab,
+    expression: &str,
+    user_gesture: bool,
+) -> Result<Evaluation, BackendError> {
+    let mut params = json!({
+        "expression": expression,
+        "target": tab.script_target(),
+        "awaitPromise": true,
+        "resultOwnership": "root",
+        "serializationOptions": {"maxObjectDepth": 0},
+    });
+    if user_gesture {
+        params["userActivation"] = json!(true);
+    }
+    let method = "script.evaluate";
+    let reply = unless_prompt(tab, method, tab.send_raw_command(method, params))
+        .await?
+        .map(|reply| reply.result.unwrap_or(Value::Null))
+        .map_err(|e| evaluation_error(&e))?;
+    let outcome = match thrown(&reply) {
+        Ok(()) => measured(tab, &reply["result"]).await,
+        Err(error) => Err(error),
+    };
+    let handles: Vec<&Value> = [&reply["result"], &reply["exceptionDetails"]["exception"]]
+        .into_iter()
+        .filter_map(|remote| remote.get("handle"))
+        .collect();
+    if !handles.is_empty() {
+        let release = json!({"handles": handles, "target": tab.script_target()});
+        // Best effort: the handles also go with the page's realm.
+        let _ = command(tab, "script.disown", release).await;
+    }
+    outcome
+}
+
+/// A failed `script.evaluate` as the agent should read it: without a
+/// result in time a script may still run, and Firefox offers no way to stop
+/// it from outside (Chrome stops it).
+fn evaluation_error(error: &BidiError) -> BackendError {
+    match error {
+        BidiError::Timeout { .. } => BackendError::InvalidArgument(
+            "no result after 10 s: the expression waits for a promise that never settles, or a script still runs (an endless loop freezes the tab, and Firefox cannot stop it from outside). If the tab no longer answers, close it with close_tab.".into(),
+        ),
+        other => protocol_error("script.evaluate", other),
+    }
+}
+
+/// Reads a value held by a handle as it is (for those without a JSON form:
+/// maps, sets, nodes, errors...).
+const RETURN_THIS: &str = "function () { return this; }";
+
+/// The text of a symbol held by a handle (`Symbol(x)`, as Chrome describes it).
+const DESCRIBE_SYMBOL: &str = "function () { return this.toString(); }";
+
+/// The source of a function held by a handle, at most 1000 characters (as
+/// Chrome describes a function; Firefox's said `function`, ISSUE-88).
+const DESCRIBE_FUNCTION: &str = "function () { const s = Function.prototype.toString.call(this); return s.length > 1000 ? s.slice(0, 999) + '…' : s; }";
+
+/// The BiDi types of the values without a JSON form that [`evaluation::PREVIEW`]
+/// reads, as Chrome's subtypes (ISSUE-88).
+fn previewed(kind: Option<&str>) -> Option<&'static str> {
+    match kind? {
+        "map" => Some("map"),
+        "set" => Some("set"),
+        "typedarray" => Some("typedarray"),
+        "error" => Some("error"),
+        _ => None,
+    }
+}
+
+/// The shared result for `remote`, read by value when it is held by a
+/// handle: an object or array through [`evaluation::MEASURE`] (its JSON
+/// form, as on Chrome), anything else as it is.
+async fn measured(tab: &Tab, remote: &Value) -> Result<Evaluation, BackendError> {
+    let Some(handle) = remote.get("handle") else {
+        return Ok(remote_value::evaluation(remote));
+    };
+    let kind = remote.get("type").and_then(Value::as_str);
+    let json_like = matches!(kind, Some("object" | "array"));
+    // `this` boxes a symbol into an object: its text describes it instead.
+    let declaration = match kind {
+        _ if json_like => evaluation::MEASURE,
+        _ if previewed(kind).is_some() => evaluation::PREVIEW,
+        Some("symbol") => DESCRIBE_SYMBOL,
+        Some("function") => DESCRIBE_FUNCTION,
+        _ => RETURN_THIS,
+    };
+    let params = json!({
+        "functionDeclaration": declaration,
+        "this": {"handle": handle},
+        "arguments": [{"type": "number", "value": evaluation::EVAL_MAX_CHARS}],
+        "target": tab.script_target(),
+        "awaitPromise": false,
+        "resultOwnership": "none",
+    });
+    let reply = command(tab, "script.callFunction", params).await?;
+    thrown(&reply)?;
+    let read = &reply["result"];
+    if let Some(described @ ("symbol" | "function")) = kind {
+        let text = read["value"].as_str().unwrap_or(described);
+        return Ok(Evaluation::described(described, None, text));
+    }
+    if let Some(subtype) = previewed(kind)
+        && let Some(json) = remote_value::json_form(read)
+    {
+        return Ok(evaluation::from_measured("object", Some(subtype), json));
+    }
+    let json = remote_value::json_form(read).filter(|_| json_like);
+    let Some(json) = json else {
+        return Ok(remote_value::evaluation(read));
+    };
+    let subtype = (kind == Some("array")).then_some("array");
+    Ok(evaluation::from_measured("object", subtype, json))
+}
+
+/// The value of a `script.evaluate` reply, or its exception as an error.
+/// The browsing context of the window `expression` evaluates to (an
+/// iframe's `contentWindow`: BiDi serializes a window as its context), or
+/// `None` when it is no window.
+pub(crate) async fn window_context(
+    tab: &Tab,
+    expression: &str,
+) -> Result<Option<String>, BackendError> {
+    let reply = evaluate_raw(tab, expression, "none").await?;
+    thrown(&reply)?;
+    let window = &reply["result"];
+    Ok((window["type"] == "window")
+        .then(|| window.pointer("/value/context").and_then(Value::as_str))
+        .flatten()
+        .map(str::to_string))
+}
+
+pub(crate) fn outcome(reply: &Value) -> Result<Value, BackendError> {
+    thrown(reply)?;
+    Ok(remote_value::to_json(&reply["result"]))
+}
+
+/// The exception of a `script.evaluate` reply as an error (Firefox puts
+/// what was thrown in `text`).
+fn thrown(reply: &Value) -> Result<(), BackendError> {
+    if reply.get("type").and_then(Value::as_str) != Some("exception") {
+        return Ok(());
+    }
+    let details = &reply["exceptionDetails"];
+    let text = details
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("exception");
+    Err(BackendError::InvalidArgument(exception_message(
+        text,
+        details["lineNumber"].as_i64().unwrap_or(0),
+        details["columnNumber"].as_i64().unwrap_or(0),
+    )))
+}
+
+/// `input.setFiles` on the element `selector` names (BiDi takes the
+/// element's shared reference).
+pub(crate) async fn set_files(
+    tab: &Tab,
+    selector: &str,
+    files: Vec<String>,
+) -> Result<(), BackendError> {
+    let element = evaluate_raw(tab, &crate::util::js::element(selector), "none").await?;
+    let shared = element
+        .pointer("/result/sharedId")
+        .cloned()
+        .ok_or_else(|| BackendError::InvalidArgument("The file input disappeared.".into()))?;
+    let params =
+        json!({"context": tab.context_id(), "element": {"sharedId": shared}, "files": files});
+    command(tab, "input.setFiles", params).await.map(|_| ())
+}
+
+/// One check of a wait (a `util::js` snippet): a failed command is retried
+/// (a navigation replaced the realm), the page's exception ends the wait.
+/// So do a dropped connection, which only the next tool call reconnects,
+/// and [`GONE_AFTER`] "no such frame" answers since the last check that
+/// answered (`gone` counts them): a fallback for a closed tab, which
+/// [`destroyed`] reports first (ISSUE-107). No dialog race per check: the
+/// caller races the whole wait.
+pub(crate) async fn poll_snippet(
+    tab: &Tab,
+    expression: &str,
+    gone: &std::sync::atomic::AtomicU32,
+) -> Result<Value, CheckError> {
+    let params = json!({
+        "expression": expression,
+        "target": tab.script_target(),
+        "awaitPromise": false,
+        "resultOwnership": "none",
+    });
+    let method = "script.evaluate";
+    let stop = |message: String| {
+        CheckError::Stop(rust_mcp_sdk::schema::CallToolError::from_message(message))
+    };
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let reply = match tab.send_raw_command(method, params).await {
+        Ok(reply) => reply,
+        // Only the next tool call reconnects: checking again cannot succeed.
+        Err(BidiError::Disconnected) => return Err(stop(DROPPED_DURING_WAIT.to_string())),
+        Err(e @ BidiError::ProtocolError { .. }) if is_no_such_frame(&e) => {
+            if gone.fetch_add(1, relaxed) + 1 >= GONE_AFTER {
+                return Err(stop(Interruption::Closed.during("wait_for")));
+            }
+            return Err(CheckError::Retry(protocol_error(method, &e).to_string()));
+        }
+        Err(e) => return Err(CheckError::Retry(protocol_error(method, &e).to_string())),
+    };
+    gone.store(0, relaxed);
+    outcome(&reply.result.unwrap_or(Value::Null)).map_err(|e| CheckError::Stop(e.into()))
+}
+
+/// "No such frame" answers since the last check that answered after which
+/// [`poll_snippet`] takes the tab as closed (ISSUE-107): Firefox may give
+/// one for a moment while a navigation replaces the tab's document.
+const GONE_AFTER: u32 = 3;
+
+/// Why `wait_for` ends when the connection to Firefox drops (ISSUE-107:
+/// it checked again until its timeout).
+const DROPPED_DURING_WAIT: &str = "The connection to Firefox dropped while running wait_for: the instance was closed or Firefox stopped (or a reply over 256 MB closed it). If the instance is still listed (list_instances), the next call reconnects and tab ids are re-assigned (call list_tabs).";
+
+/// Resolves once Firefox destroys `tab`'s browsing context
+/// (`browsingContext.contextDestroyed`: the tab closed), never on a
+/// navigation, which keeps the context. Subscribed when called, so the
+/// event cannot pass before it is listened for.
+pub(crate) fn destroyed(tab: &Tab) -> impl std::future::Future<Output = ()> + use<> {
+    let mut events = tab.on_module("browsingContext");
+    async move {
+        use tokio_stream::StreamExt;
+        while let Some(event) = events.next().await {
+            let is_destroyed = event
+                .as_ref()
+                .is_ok_and(|e| e.method.as_deref() == Some("browsingContext.contextDestroyed"));
+            if is_destroyed {
+                return;
+            }
+        }
+        // The stream ended (the connection dropped): the checks say so.
+        std::future::pending::<()>().await;
+    }
+}
+
+fn is_no_such_frame(error: &BidiError) -> bool {
+    matches!(error, BidiError::ProtocolError { error, .. } if error == codes::NO_SUCH_FRAME)
+}
+
+/// `true`/`false`/value of a snippet built by `util::js`.
+pub(crate) async fn run_snippet(tab: &Tab, expression: &str) -> Result<Value, BackendError> {
+    evaluate(tab, expression).await
+}
+
+/// The viewport point `(x, y)` as BiDi wants it (whole CSS pixels: the
+/// click snippet returns those).
+fn viewport_move((x, y): (f64, f64)) -> Value {
+    json!({"type": "pointerMove", "x": x.round() as i64, "y": y.round() as i64, "origin": "viewport"})
+}
+
+/// A pointer source with `actions`, after `pauses` (while held keys go down).
+fn mouse(pauses: usize, actions: Vec<Value>) -> Value {
+    let mut all: Vec<Value> = std::iter::repeat_n(json!({"type": "pause"}), pauses).collect();
+    all.extend(actions);
+    json!({"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": all})
+}
+
+/// Clicks the viewport point `point` with real pointer input (spike H6),
+/// as `options` say (button, clicks in a row, held modifiers); the dialog
+/// the click opened, if any (the click happened).
+pub(crate) async fn click_at(
+    tab: &Tab,
+    point: (f64, f64),
+    options: &ClickOptions,
+) -> Result<Option<Interruption>, BackendError> {
+    let button = options.button.webdriver();
+    let mut pointer = vec![viewport_move(point)];
+    for _ in 0..options.count {
+        pointer.push(json!({"type": "pointerDown", "button": button}));
+        pointer.push(json!({"type": "pointerUp", "button": button}));
+    }
+    let held = &options.modifiers;
+    let keys = keys::held_keys(held, pointer.len());
+    let mut sources = vec![mouse(held.len(), pointer)];
+    if !held.is_empty() {
+        sources.push(json!({"type": "key", "id": "keyboard", "actions": keys}));
+    }
+    perform(tab, Value::Array(sources)).await
+}
+
+/// Presses the left button at the viewport point `start` and moves it,
+/// held, through `path` (`drag`): the button stays down for
+/// [`drag_release`].
+pub(crate) async fn drag_press(
+    tab: &Tab,
+    start: (f64, f64),
+    path: &[(f64, f64)],
+) -> Result<Option<Interruption>, BackendError> {
+    let mut pointer = vec![
+        viewport_move(start),
+        json!({"type": "pointerDown", "button": 0}),
+    ];
+    pointer.extend(held_moves(path));
+    perform_then(tab, json!([mouse(0, pointer)]), false).await
+}
+
+/// Moves the held button through `path`, then releases it (`drag`).
+pub(crate) async fn drag_release(
+    tab: &Tab,
+    path: &[(f64, f64)],
+) -> Result<Option<Interruption>, BackendError> {
+    let mut pointer = held_moves(path);
+    pointer.push(json!({"type": "pause", "duration": DRAG_STEP_PAUSE.as_millis()}));
+    pointer.push(json!({"type": "pointerUp", "button": 0}));
+    perform(tab, json!([mouse(0, pointer)])).await
+}
+
+/// Pointer moves through `path`, each after a [`DRAG_STEP_PAUSE`].
+fn held_moves(path: &[(f64, f64)]) -> Vec<Value> {
+    let pause = json!({"type": "pause", "duration": DRAG_STEP_PAUSE.as_millis()});
+    path.iter()
+        .flat_map(|&point| [pause.clone(), viewport_move(point)])
+        .collect()
+}
+
+/// Moves the mouse to the viewport point `point` (hover).
+pub(crate) async fn hover_at(tab: &Tab, point: (f64, f64)) -> Result<(), BackendError> {
+    let actions = json!([mouse(0, vec![viewport_move(point)])]);
+    perform(tab, actions).await.map(|_| ())
+}
+
+/// Turns the mouse wheel by `(dx, dy)` pixels at `point` (a BiDi `wheel`
+/// input source, ISSUE-81).
+pub(crate) async fn wheel_at(
+    tab: &Tab,
+    (x, y): (f64, f64),
+    (dx, dy): (i32, i32),
+) -> Result<(), BackendError> {
+    // BiDi wants whole viewport pixels.
+    let (x, y) = (x.round() as i64, y.round() as i64);
+    let turn =
+        json!({"type": "scroll", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "origin": "viewport"});
+    let actions = json!([{"type": "wheel", "id": "wheel", "actions": [turn]}]);
+    perform(tab, actions).await.map(|_| ())
+}
+
+/// Presses `key` with `held` down in the focused element; the dialog it
+/// opened, if any (the key was pressed).
+pub(crate) async fn press_key(
+    tab: &Tab,
+    key: &keys::Key,
+    held: &[keys::Modifier],
+) -> Result<Option<Interruption>, BackendError> {
+    perform(tab, key.bidi_actions(held)).await
+}
+
+/// `input.performActions` with `actions`; the dialog they opened, if any
+/// (they happened). The input state is released even when they fail or a
+/// dialog opened, so a later action does not start with a button or a key
+/// held: then in the background, so the call does not wait for the dialog.
+async fn perform(tab: &Tab, actions: Value) -> Result<Option<Interruption>, BackendError> {
+    perform_then(tab, actions, true).await
+}
+
+/// [`perform`], keeping the input state (a held button) when the actions
+/// succeed and `release` is false: a drag goes on in a later call.
+async fn perform_then(
+    tab: &Tab,
+    actions: Value,
+    release: bool,
+) -> Result<Option<Interruption>, BackendError> {
+    let context = tab.context_id();
+    let method = "input.performActions";
+    let sent = tab.send_raw_command(method, json!({"context": context, "actions": actions}));
+    let performed = match race_prompt(tab, sent).await {
+        Ok(reply) => reply.map(|_| None).map_err(|e| protocol_error(method, &e)),
+        Err(dialog) => Ok(Some(dialog)),
+    };
+    let releasing = json!({"context": context});
+    if !matches!(performed, Ok(None)) {
+        let tab = tab.clone();
+        tokio::spawn(async move {
+            let _ = tab
+                .send_raw_command("input.releaseActions", releasing)
+                .await;
+        });
+        return performed;
+    }
+    if !release {
+        return Ok(None);
+    }
+    let method = "input.releaseActions";
+    let send = tab.send_raw_command(method, releasing);
+    match unless_prompt(tab, method, send).await? {
+        Ok(_) => Ok(None),
+        // The actions closed their own tab (a click handler calling
+        // `window.close()`): they happened, and there is no input state
+        // left to release (ISSUE-90).
+        Err(BidiError::ProtocolError { error, .. }) if error == codes::NO_SUCH_FRAME => Ok(None),
+        Err(error) => Err(protocol_error(method, &error)),
+    }
+}
+
+/// The WebDriver key value typing `c`: a newline in a textarea or
+/// contenteditable (`multiline`) is the Enter key (ISSUE-81: Firefox sent a
+/// key named `"\n"`).
+pub(crate) fn key_value(c: char, multiline: bool) -> String {
+    match (c, multiline) {
+        ('\n', true) => "\u{E007}".to_string(),
+        _ => c.to_string(),
+    }
+}
+
+/// Characters typed per `input.performActions`: Firefox types about a
+/// thousand a second, and one command must end within the command timeout
+/// (20 000 characters at once timed out half typed).
+pub(crate) const KEYS_PER_ACTION: usize = 500;
+
+/// Types `text` key by key into the focused element (spike H8), in
+/// batches of [`KEYS_PER_ACTION`] characters; see [`key_value`].
+pub(crate) async fn type_text(tab: &Tab, text: &str, multiline: bool) -> Result<(), BackendError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for batch in chars.chunks(KEYS_PER_ACTION) {
+        let keys: Vec<Value> = batch
+            .iter()
+            .flat_map(|c| {
+                let value = key_value(*c, multiline);
+                [
+                    json!({"type": "keyDown", "value": value}),
+                    json!({"type": "keyUp", "value": value}),
+                ]
+            })
+            .collect();
+        let actions = json!([{"type": "key", "id": "keyboard", "actions": keys}]);
+        let params = json!({"context": tab.context_id(), "actions": actions});
+        command(tab, "input.performActions", params).await?;
+    }
+    command(
+        tab,
+        "input.releaseActions",
+        json!({"context": tab.context_id()}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// What `capture_screenshot` asks for.
+pub(crate) struct ShotRequest<'a> {
+    /// `png` or `jpeg`.
+    pub(crate) format: &'a str,
+    /// 0–100, JPEG only.
+    pub(crate) quality: Option<u32>,
+    /// The whole document instead of the viewport.
+    pub(crate) full_page: bool,
+    /// The document box `(x, y, width, height)` to capture: one element, or
+    /// the top left of a document too large to capture whole.
+    pub(crate) clip: Option<crate::handler::cdp_domains::page::capture_screenshot::Clip>,
+}
+
+/// `browsingContext.captureScreenshot` params for a request (spike H7).
+pub(crate) fn screenshot_params(context: &str, req: &ShotRequest<'_>) -> Value {
+    let mut format = json!({"type": format!("image/{}", req.format)});
+    if let (Some(q), Some(map)) = (req.quality, format.as_object_mut()) {
+        map.insert("quality".into(), json!(f64::from(q.min(100)) / 100.0));
+    }
+    let origin = if req.full_page {
+        "document"
+    } else {
+        "viewport"
+    };
+    let mut params = json!({"context": context, "origin": origin, "format": format});
+    if let (Some((x, y, width, height)), Some(map)) = (req.clip, params.as_object_mut()) {
+        let clip = json!({"type": "box", "x": x, "y": y, "width": width, "height": height});
+        map.insert("clip".into(), clip);
+    }
+    params
+}
+
+/// Base64 image data of the tab.
+pub(crate) async fn screenshot(tab: &Tab, req: &ShotRequest<'_>) -> Result<String, BackendError> {
+    let reply = command(
+        tab,
+        "browsingContext.captureScreenshot",
+        screenshot_params(tab.context_id(), req),
+    )
+    .await?;
+    reply["data"].as_str().map(str::to_string).ok_or_else(|| {
+        BackendError::InvalidArgument(
+            "No data returned from browsingContext.captureScreenshot".into(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ISSUE-103: a URL Firefox lets no automation open (about:config,
+    /// chrome://) is worded for the agent, not as a raw protocol error.
+    #[test]
+    fn forbidden_urls_are_worded() {
+        // Given Firefox refusing a privileged page
+        let error = BidiError::ProtocolError {
+            error: "unsupported operation".into(),
+            message: "Navigation to \"about:config\" is not allowed in this context".into(),
+            stacktrace: None,
+        };
+        // When it is worded
+        let text = navigation_error("browsingContext.navigate", "about:config", &error).to_string();
+        assert!(
+            text.contains("Firefox does not let automation open it"),
+            "{text}"
+        );
+        assert!(!text.contains("protocol error"), "{text}");
+    }
+
+    /// ISSUE-81 (Firefox): a newline in a textarea or contenteditable is the
+    /// Enter key; elsewhere it is typed as it was.
+    #[test]
+    fn newlines_are_enter_in_multiline_fields() {
+        assert_eq!(key_value('\n', true), "\u{E007}");
+        assert_eq!(key_value('\n', false), "\n");
+        assert_eq!(key_value('a', true), "a");
+    }
+
+    /// BID-15 / EVL-04: A script exception is a tool error with its text and
+    /// position, worded as on Chrome.
+    #[test]
+    fn script_exception_is_tool_error() {
+        let reply: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/bidi/script-evaluate-exception.json"
+        ))
+        .unwrap();
+        let err = outcome(&reply["result"]).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "ReferenceError: x_not_defined is not defined (line 1, column 1)"
+        );
+        let string: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/bidi/script-evaluate-throw-string.json"
+        ))
+        .unwrap();
+        let err = outcome(&string["result"]).unwrap_err().to_string();
+        assert_eq!(err, "boom (line 1, column 7)");
+    }
+
+    /// ISSUE-43 (Firefox): a symbol is described (`this` of a function
+    /// boxed it into an object, read as `{}`); an expression awaiting at
+    /// its top level runs again as an async function.
+    #[tokio::test]
+    async fn symbols_and_top_level_await() {
+        use super::super::test_support::{self as ts, evaluate_success};
+        let mock = bidi_browser_lite::test_support::MockFirefox::start(false)
+            .await
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        mock.bidi().respond_with("script.evaluate", move |params| {
+            let wrapped = params["expression"].as_str().unwrap_or_default().starts_with("(async () =>");
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if params["expression"] == "Symbol('x')" {
+                return evaluate_success(json!({"type": "symbol", "handle": "h1"}));
+            }
+            match wrapped {
+                true => evaluate_success(json!({"type": "number", "value": 42})),
+                false => json!({"type": "success", "result": {"type": "exception", "realm": "r1",
+                    "exceptionDetails": {"text": "SyntaxError: await is only valid in async functions, async generators and modules",
+                    "lineNumber": 0, "columnNumber": 0, "exception": {"type": "error"}, "stackTrace": {"callFrames": []}}}}),
+            }
+        });
+        mock.bidi().respond_with("script.callFunction", |_| {
+            evaluate_success(json!({"type": "string", "value": "Symbol(x)"}))
+        });
+        let handler = ts::handler(&mock);
+        let evaluate = |expression: &str| {
+            let call = ts::call("evaluate_js", json!({"expression": expression}));
+            crate::backend::bidi::tools::evaluate_js(call, &handler)
+        };
+        let symbol: Value =
+            serde_json::from_str(&ts::text(&evaluate("Symbol('x')").await.unwrap())).unwrap();
+        assert_eq!(
+            (symbol["type"].as_str(), symbol["description"].as_str()),
+            (Some("symbol"), Some("Symbol(x)"))
+        );
+        let awaited: Value =
+            serde_json::from_str(&ts::text(&evaluate("await f()").await.unwrap())).unwrap();
+        assert_eq!(awaited["value"], 42);
+        ts::stop(&handler).await;
+    }
+
+    /// AUD-EV-06 (Firefox): an evaluation without a result in time says
+    /// what may be going on and how to get the tab back.
+    #[test]
+    fn evaluation_timeout_is_explained() {
+        let error = evaluation_error(&BidiError::Timeout {
+            method: "script.evaluate".into(),
+            timeout: std::time::Duration::from_secs(10),
+        })
+        .to_string();
+        assert!(error.contains("no result after 10 s"), "{error}");
+        assert!(error.contains("close_tab"), "{error}");
+        let other = evaluation_error(&BidiError::Disconnected).to_string();
+        assert!(other.contains("connection to Firefox dropped"), "{other}");
+    }
+
+    /// BID-18: capture_screenshot maps format, quality and origin.
+    #[test]
+    fn screenshot_maps_format_and_origin() {
+        let png = screenshot_params(
+            "C",
+            &ShotRequest {
+                format: "png",
+                quality: None,
+                full_page: false,
+                clip: None,
+            },
+        );
+        assert_eq!(
+            png,
+            json!({"context": "C", "origin": "viewport", "format": {"type": "image/png"}})
+        );
+        let jpeg = screenshot_params(
+            "C",
+            &ShotRequest {
+                format: "jpeg",
+                quality: Some(80),
+                full_page: true,
+                clip: Some((0.0, 0.0, 800.0, 16384.0)),
+            },
+        );
+        assert_eq!(jpeg["origin"], "document");
+        assert_eq!(
+            jpeg["clip"],
+            json!({"type": "box", "x": 0.0, "y": 0.0, "width": 800.0, "height": 16384.0})
+        );
+        assert_eq!(
+            jpeg["format"],
+            json!({"type": "image/jpeg", "quality": 0.8})
+        );
+    }
+}

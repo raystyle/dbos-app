@@ -1,0 +1,10 @@
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/zerovec-derive/527511adba64f722/out/zerovec_derive-527511adba64f722.d: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/make_ule.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/make_varule.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/ule.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/utils.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/varule.rs
+
+/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/zerovec-derive/527511adba64f722/out/libzerovec_derive-527511adba64f722.dylib: /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/lib.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/make_ule.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/make_varule.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/ule.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/utils.rs /Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/varule.rs
+
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/lib.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/make_ule.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/make_varule.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/ule.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/utils.rs:
+/Users/ray/.cargo/registry/src/192.168.88.117-33231daf522591df/zerovec-derive-0.11.6/src/varule.rs:

@@ -1,0 +1,627 @@
+use cdp_browser_lite::{BrowserConfig, LaunchMode, ProfileMode};
+use rust_mcp_sdk::macros;
+
+/// Curated Chrome capability presets an MCP client may request when restarting
+/// the browser.
+///
+/// This is deliberately a closed enum rather than free-form command line
+/// arguments: it keeps `restart_browser` from becoming an arbitrary Chrome-flag
+/// injection point (`--disable-web-security`, `--load-extension`, ...).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    ::serde::Serialize,
+    ::serde::Deserialize,
+    macros::JsonSchema,
+)]
+pub enum ChromeFeature {
+    /// Software (SwiftShader) rasterization for WebGL, for GPU-less environments.
+    #[serde(rename = "WEBGL_SOFTWARE")]
+    WebglSoftware,
+}
+
+impl ChromeFeature {
+    /// Stable client-facing name of this preset, matching the published schema.
+    pub(crate) fn as_name(self) -> &'static str {
+        match self {
+            Self::WebglSoftware => "WEBGL_SOFTWARE",
+        }
+    }
+
+    /// Chrome command line switches this preset expands to.
+    pub(crate) fn switches(self) -> &'static [&'static str] {
+        match self {
+            Self::WebglSoftware => &[
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
+            ],
+        }
+    }
+}
+
+/// The port a Chrome is attached to when none is given and the server does
+/// not launch its own (a remote `--host`, or `--user-profile`): Chrome's
+/// usual debugging port.
+pub(crate) const DEFAULT_PORT: u16 = 9222;
+
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchParams {
+    host: String,
+    /// hvperv:桌面 spawn 已拉起浏览器,launch 必须走 attach-only。
+    force_attach_only: bool,
+    /// hvperv:显式 Chrome 可执行文件路径(open_instance.chrome_path)。
+    pub(crate) chrome_path: Option<String>,
+    /// `--port`; `None`: the default instance launches a Chrome of its own
+    /// on a port Chrome picks (ISSUE-96).
+    port: Option<u16>,
+    pub(crate) browser: crate::cli::BrowserFlags,
+    pub(crate) enable_webmcp: bool,
+    pub(crate) secondary: bool,
+    proxy: Option<String>,
+    features: Vec<ChromeFeature>,
+    seed_profile: Option<std::path::PathBuf>,
+    /// hvperv:命名持久 profile 目录(open_instance.profile)。
+    persistent_profile: Option<std::path::PathBuf>,
+    /// hvperv:管道形态(open_instance.channel=pipe)。
+    pipe_channel: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchPlan {
+    pub(crate) mode: LaunchMode,
+    pub(crate) profile: ProfileMode,
+    pub(crate) extra_args: Vec<String>,
+}
+
+impl LaunchParams {
+    pub(crate) fn new(
+        host: String,
+        port: impl Into<Option<u16>>,
+        browser: crate::cli::BrowserFlags,
+    ) -> Self {
+        Self {
+            host,
+            force_attach_only: false,
+            chrome_path: None,
+            port: port.into(),
+            browser,
+            enable_webmcp: false,
+            secondary: false,
+            proxy: None,
+            features: Vec::new(),
+            seed_profile: None,
+            persistent_profile: None,
+            pipe_channel: false,
+        }
+    }
+
+    pub(crate) fn set_enable_webmcp(&mut self, enable_webmcp: bool) {
+        self.enable_webmcp = enable_webmcp;
+    }
+
+    pub(crate) fn set_seed_profile(&mut self, seed_profile: Option<std::path::PathBuf>) {
+        self.seed_profile = seed_profile;
+    }
+
+    pub(crate) fn set_features(&mut self, features: Vec<ChromeFeature>) {
+        self.features = features;
+    }
+
+    pub(crate) fn features(&self) -> &[ChromeFeature] {
+        &self.features
+    }
+
+    pub(crate) fn set_proxy(&mut self, proxy: Option<String>) {
+        self.proxy = proxy;
+    }
+
+    /// hvperv:命名持久 profile 的目录(open_instance.profile)。优先于
+    /// ephemeral/seed;桌面 spawn 分支与常规 launch 都用它当 user-data-dir。
+    pub(crate) fn set_persistent_profile(&mut self, dir: Option<std::path::PathBuf>) {
+        self.persistent_profile = dir;
+    }
+
+    /// hvperv:持久 profile 目录(若有)。
+    pub(crate) fn persistent_profile(&self) -> Option<&std::path::Path> {
+        self.persistent_profile.as_deref()
+    }
+
+    /// hvperv:管道形态开关(open_instance.channel=pipe):桌面 spawn 经
+    /// --remote-debugging-io-pipes,本地桥供 attach,无 TCP 调试端口。
+    pub(crate) fn set_pipe_channel(&mut self, on: bool) {
+        self.pipe_channel = on;
+    }
+
+    /// hvperv:管道形态是否开启。
+    pub(crate) fn pipe_channel(&self) -> bool {
+        self.pipe_channel
+    }
+
+    pub(crate) fn proxy(&self) -> Option<&str> {
+        self.proxy.as_deref()
+    }
+
+    /// The port before a launch: 0 when Chrome picks it (the real one is
+    /// known once it runs).
+    pub(crate) fn configured_port(&self) -> u16 {
+        self.resolve_port()
+    }
+
+    /// Whether this instance launches a Chrome of its own on a port Chrome
+    /// picks: a secondary instance, or the default one without `--port`
+    /// on the local host. Attaching to whatever Chrome ran on 9222 (another
+    /// session's, visible) ignored `--headless` without a word (ISSUE-96).
+    /// The user's own profile is not launched twice: their Chrome uses it.
+    /// hvperv:force_attach_only(桌面/管道 spawn 已拉起)压过 secondary。
+    fn launches_own(&self) -> bool {
+        if self.force_attach_only {
+            return false;
+        }
+        self.secondary
+            || (self.port.is_none() && is_local_host(&self.host) && !self.browser.user_profile)
+    }
+
+    /// hvperv:标记端口已由桌面 spawn 拉起,后续 launch 只许 attach。
+    pub(crate) fn force_attach(&mut self, port: u16) {
+        self.force_attach_only = true;
+        self.port = Some(port);
+    }
+
+    /// hvperv:桌面/管道 spawn 是否已拉起(后续 launch 只许 attach)。
+    pub(crate) fn is_force_attach(&self) -> bool {
+        self.force_attach_only
+    }
+
+    /// hvperv:显式 Chrome 路径(透传 cdp-browser-lite chrome_path builder)。
+    pub(crate) fn set_chrome_path(&mut self, path: Option<String>) {
+        self.chrome_path = path;
+    }
+
+    pub(crate) fn plan(&self) -> LaunchPlan {
+        let mode = if self.force_attach_only {
+            LaunchMode::AttachOnly
+        } else if self.launches_own() {
+            LaunchMode::LaunchNew
+        } else if is_local_host(&self.host) {
+            LaunchMode::Auto
+        } else {
+            LaunchMode::AttachOnly
+        };
+        let profile = if let Some(dir) = &self.persistent_profile {
+            ProfileMode::Persistent(dir.clone())
+        } else if let Some(dir) = &self.seed_profile {
+            ProfileMode::Persistent(dir.clone())
+        } else if self.browser.user_profile {
+            ProfileMode::UserDefault
+        } else {
+            // Fresh profile per launch: no cookies, storage, or session state
+            // bleed between MCP sessions, and no crash-restore bubble from a
+            // previously unclean shutdown. The directory is removed when the
+            // browser stops (or swept by cdp-browser-lite after an abrupt kill).
+            ProfileMode::Ephemeral
+        };
+
+        let mut extra_args = if self.browser.enable_automation {
+            Vec::new()
+        } else {
+            vec!["--disable-infobars".to_string()]
+        };
+        if self.enable_webmcp {
+            let switch = "--enable-features=WebMCPTesting,DevToolsWebMCPSupport".to_string();
+            if !extra_args.contains(&switch) {
+                extra_args.push(switch);
+            }
+        }
+        // Presets may overlap, and a client may repeat one; emit each switch once.
+        for switch in self.features.iter().flat_map(|f| f.switches()) {
+            let switch = (*switch).to_string();
+            if !extra_args.contains(&switch) {
+                extra_args.push(switch);
+            }
+        }
+        LaunchPlan {
+            mode,
+            profile,
+            extra_args,
+        }
+    }
+
+    pub(crate) fn resolve_port(&self) -> u16 {
+        match (self.launches_own(), self.port) {
+            (true, _) => 0,
+            (false, Some(port)) => port,
+            (false, None) => DEFAULT_PORT,
+        }
+    }
+
+    pub(crate) fn to_config(&self, plan: &LaunchPlan) -> BrowserConfig {
+        let mut builder = BrowserConfig::builder()
+            .mode(plan.mode.clone())
+            .host(self.host.clone())
+            .port(self.resolve_port())
+            .headless(self.browser.headless)
+            .window_size(
+                self.browser.window_size.width,
+                self.browser.window_size.height,
+            )
+            .enable_automation(self.browser.enable_automation)
+            .profile(plan.profile.clone())
+            .args(plan.extra_args.iter().cloned())
+            .keep_alive_on_drop(false)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .command_timeout(std::time::Duration::from_secs(10))
+            .startup_timeout(std::time::Duration::from_secs(10));
+        // hvperv:chrome_path 只在显式非空时透传。空串会让 cdp-browser-lite
+        // 把 Some("") 当显式路径、短路它自己的 discovery 直接 spawn 空路径
+        // (默认实例懒启动 "failed to spawn ''" 的根因)。
+        if let Some(path) = self.chrome_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            builder = builder.chrome_path(path);
+        }
+        // Without credentials: the command line is readable by any local
+        // user (`ps`), and Chrome ignores them there (enable_proxy_auth
+        // answers the proxy's 407 instead).
+        if let Some(proxy) = &self.proxy {
+            builder = builder.proxy(crate::util::url::without_userinfo(proxy));
+        }
+        // A seeded profile only works if Chrome can decrypt the imported
+        // cookies, which requires access to the desktop secret store. When the
+        // MCP server runs with a sanitized environment the needed session
+        // variables are missing, so they are derived and injected here.
+        if self.seed_profile.is_some() {
+            for (key, value) in super::cookie_seed::desktop_session_env() {
+                builder = builder.env_var(key, value);
+            }
+        }
+        builder.build()
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim();
+    matches!(h, "127.0.0.1" | "::1" | "[::1]") || h.eq_ignore_ascii_case("localhost")
+}
+
+/// A Chrome launch failure for the agent; when Chrome is missing and
+/// `firefox` (a discovered Firefox) exists, it suggests asking the user
+/// whether to use Firefox instead.
+pub(crate) fn launch_failure(error: &str, firefox: Option<&std::path::Path>) -> String {
+    match firefox {
+        Some(path) if error.contains("Chrome executable not found") => format!(
+            "{}. A Firefox was found at {}: ask the user whether to use it, then call open_instance with \"browser\": \"firefox\" (or restart the server with --browser firefox).",
+            error.trim_end_matches('.'),
+            path.display()
+        ),
+        _ => error.to_string(),
+    }
+}
+
+/// [`launch_failure`] with this machine's Firefox discovery.
+pub(crate) fn describe_launch_failure(error: &str) -> String {
+    let firefox = error
+        .contains("Chrome executable not found")
+        .then(bidi_browser_lite::discovery::discover_default)
+        .and_then(Result::ok);
+    launch_failure(error, firefox.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Launch flags in the order the imported tests listed them.
+    fn flags(
+        enable_automation: bool,
+        headless: bool,
+        user_profile: bool,
+    ) -> crate::cli::BrowserFlags {
+        crate::cli::BrowserFlags {
+            headless,
+            enable_automation,
+            user_profile,
+            ..Default::default()
+        }
+    }
+
+    fn default_params() -> LaunchParams {
+        LaunchParams::new("127.0.0.1".into(), 9222, flags(false, true, false))
+    }
+
+    #[test]
+    fn given_secondary_params_when_planning_then_mode_is_launch_new_with_ephemeral_port() {
+        let mut params = LaunchParams::new("127.0.0.1".into(), 9222, flags(false, false, false));
+        params.secondary = true;
+        let plan = params.plan();
+        assert_eq!(plan.mode, LaunchMode::LaunchNew);
+        assert_eq!(params.resolve_port(), 0);
+        assert_eq!(plan.profile, ProfileMode::Ephemeral);
+    }
+
+    /// ISSUE-96: without --port the default instance launches a Chrome of
+    /// its own on a port Chrome picks; it attached to whatever Chrome was
+    /// already on 9222 (another session's), ignoring --headless.
+    #[test]
+    fn without_a_port_the_default_instance_launches_its_own_chrome() {
+        let params = LaunchParams::new("127.0.0.1".into(), None, flags(false, true, false));
+        assert_eq!(params.plan().mode, LaunchMode::LaunchNew);
+        assert_eq!(params.resolve_port(), 0);
+        assert_eq!(params.to_config(&params.plan()).port(), 0);
+        // An explicit port keeps attaching to the Chrome there (or launching on it)
+        let given = LaunchParams::new("127.0.0.1".into(), 9333, flags(false, true, false));
+        assert_eq!(given.plan().mode, LaunchMode::Auto);
+        assert_eq!(given.resolve_port(), 9333);
+        // The user's own profile is used by their running Chrome: still 9222
+        let user = LaunchParams::new("127.0.0.1".into(), None, flags(false, false, true));
+        assert_eq!(
+            (user.plan().mode, user.resolve_port()),
+            (LaunchMode::Auto, DEFAULT_PORT)
+        );
+        // A remote host is only attached to, on 9222 unless told otherwise
+        let remote = LaunchParams::new("10.0.0.5".into(), None, flags(false, false, false));
+        assert_eq!(
+            (remote.plan().mode, remote.resolve_port()),
+            (LaunchMode::AttachOnly, DEFAULT_PORT)
+        );
+    }
+
+    #[test]
+    fn given_primary_params_on_local_host_when_planning_then_mode_is_auto() {
+        let params = LaunchParams::new("127.0.0.1".into(), 9222, flags(false, false, false));
+        let plan = params.plan();
+        assert_eq!(plan.mode, LaunchMode::Auto);
+    }
+
+    #[test]
+    fn given_local_host_when_planning_then_mode_is_auto() {
+        for host in ["127.0.0.1", "localhost", "::1", "LOCALHOST"] {
+            let params = LaunchParams::new(host.into(), 9222, flags(false, false, false));
+            assert_eq!(
+                params.plan().mode,
+                LaunchMode::Auto,
+                "host {host} should map to Auto"
+            );
+        }
+    }
+
+    #[test]
+    fn given_remote_host_when_planning_then_mode_is_attach_only() {
+        for host in [
+            "10.0.0.5",
+            "192.168.1.1",
+            "example.com",
+            "host.docker.internal",
+        ] {
+            let params = LaunchParams::new(host.into(), 9222, flags(false, false, false));
+            assert_eq!(
+                params.plan().mode,
+                LaunchMode::AttachOnly,
+                "host {host} should map to AttachOnly"
+            );
+        }
+    }
+
+    #[test]
+    fn given_seed_profile_when_planning_then_profile_mode_is_persistent() {
+        let mut params = default_params();
+        let seed_dir = std::path::PathBuf::from("/tmp/seed");
+        params.set_seed_profile(Some(seed_dir.clone()));
+        assert_eq!(params.plan().profile, ProfileMode::Persistent(seed_dir));
+    }
+
+    #[test]
+    fn given_user_profile_when_planning_then_profile_mode_is_user_default() {
+        let params = LaunchParams::new("127.0.0.1".into(), 9222, flags(false, false, true));
+        assert_eq!(params.plan().profile, ProfileMode::UserDefault);
+    }
+
+    #[test]
+    fn given_managed_profile_when_planning_then_profile_is_ephemeral() {
+        let params = default_params();
+        let plan = params.plan();
+        assert_eq!(plan.profile, ProfileMode::Ephemeral);
+    }
+
+    #[test]
+    fn given_automation_disabled_when_planning_then_disable_infobars_is_added() {
+        let params = default_params();
+        assert_eq!(
+            params.plan().extra_args,
+            vec!["--disable-infobars".to_string()]
+        );
+    }
+
+    #[test]
+    fn given_automation_enabled_when_planning_then_no_extra_args() {
+        let params = LaunchParams::new("127.0.0.1".into(), 9222, flags(true, false, false));
+        assert!(params.plan().extra_args.is_empty());
+    }
+
+    #[test]
+    fn given_plan_when_building_config_then_validate_succeeds() {
+        let params = default_params();
+        let plan = params.plan();
+        let config = params.to_config(&plan);
+        config
+            .validate()
+            .expect("default params + Auto + 127.0.0.1 + ephemeral chrome must validate");
+    }
+
+    /// hvperv-HV-CHROME-01: chrome_path unset must NOT reach the config as
+    /// an empty string — cdp-browser-lite treats Some("") as an explicit
+    /// path, skips its own discovery and spawns the empty path
+    /// ("failed to spawn ''" on every default-instance lazy launch).
+    #[test]
+    fn given_no_chrome_path_when_building_config_then_none_is_passed_through() {
+        let params = default_params();
+        let config = params.to_config(&params.plan());
+        assert!(
+            !format!("{config:?}").contains("chrome_path: Some(\"\")"),
+            "empty chrome_path leaked into config: {config:?}"
+        );
+    }
+
+    /// hvperv-HV-CHROME-01: an empty or whitespace-only chrome_path (a
+    /// client sending "") is treated as unset, not as an explicit path.
+    #[test]
+    fn given_blank_chrome_path_when_building_config_then_treated_as_unset() {
+        for blank in ["", "  "] {
+            let mut params = default_params();
+            params.set_chrome_path(Some(blank.to_string()));
+            let config = params.to_config(&params.plan());
+            assert!(
+                !format!("{config:?}").contains("chrome_path: Some(\"\")"),
+                "blank {blank:?} leaked into config: {config:?}"
+            );
+        }
+    }
+
+    /// hvperv-HV-CHROME-01: a real chrome_path still reaches the config.
+    #[test]
+    fn given_chrome_path_when_building_config_then_passed_through() {
+        let mut params = default_params();
+        params.set_chrome_path(Some(r"C:\Tools\chrome\chrome.exe".to_string()));
+        let config = params.to_config(&params.plan());
+        assert!(
+            format!("{config:?}").contains(r#"chrome_path: Some("C:\\Tools\\chrome\\chrome.exe")"#),
+            "explicit chrome_path missing from config: {config:?}"
+        );
+    }
+
+    /// hvperv: is_force_attach reflects the desktop/pipe spawn state.
+    #[test]
+    fn given_force_attach_when_reading_flag_then_matches_state() {
+        let mut params = default_params();
+        assert!(!params.is_force_attach());
+        params.force_attach(9223);
+        assert!(params.is_force_attach());
+    }
+
+    /// WIN-01: a launched Chrome gets the configured window size (default
+    /// 1920x1080, as Firefox).
+    #[test]
+    fn chrome_config_carries_window_size() {
+        let mut params = default_params();
+        let config = params.to_config(&params.plan());
+        assert!(format!("{config:?}").contains("window_size: Some((1920, 1080))"));
+        params.browser.window_size = crate::cli::WindowSize::parse("1280x800").unwrap();
+        let config = params.to_config(&params.plan());
+        assert!(format!("{config:?}").contains("window_size: Some((1280, 800))"));
+    }
+
+    /// AUD-LC-08: proxy credentials never reach Chrome's command line
+    /// (anyone can read it with `ps`; Chrome ignores them there anyway).
+    #[test]
+    fn proxy_credentials_stay_off_the_command_line() {
+        let mut params = default_params();
+        params.set_proxy(Some("http://alice:s3cr3t@127.0.0.1:3128".to_string()));
+        let config = params.to_config(&params.plan());
+        let text = format!("{config:?}");
+        assert!(
+            !text.contains("s3cr3t") && !text.contains("alice"),
+            "{text}"
+        );
+        assert!(text.contains("http://127.0.0.1:3128"), "{text}");
+    }
+
+    #[test]
+    fn given_proxy_set_when_building_config_then_port_accessor_matches_configured_port() {
+        let mut params = default_params();
+        params.set_proxy(Some("http://proxy.example.com:8080".to_string()));
+        let plan = params.plan();
+        let config = params.to_config(&plan);
+        assert_eq!(config.port(), 9222);
+    }
+
+    #[test]
+    fn given_enable_webmcp_when_planning_then_switches_are_appended() {
+        let mut params = default_params();
+        params.set_enable_webmcp(true);
+        assert_eq!(
+            params.plan().extra_args,
+            vec![
+                "--disable-infobars".to_string(),
+                "--enable-features=WebMCPTesting,DevToolsWebMCPSupport".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn given_webgl_software_feature_when_planning_then_its_switches_are_appended() {
+        let mut params = LaunchParams::new("127.0.0.1".into(), 9222, flags(true, true, false));
+        params.set_features(vec![ChromeFeature::WebglSoftware]);
+        assert_eq!(
+            params.plan().extra_args,
+            vec![
+                "--use-gl=angle".to_string(),
+                "--use-angle=swiftshader".to_string(),
+                "--enable-unsafe-swiftshader".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn given_repeated_feature_when_planning_then_switches_are_not_duplicated() {
+        let mut params = default_params();
+        params.set_features(vec![
+            ChromeFeature::WebglSoftware,
+            ChromeFeature::WebglSoftware,
+        ]);
+        let extra_args = params.plan().extra_args;
+        let occurrences = extra_args.iter().filter(|a| *a == "--use-gl=angle").count();
+        assert_eq!(occurrences, 1, "got {extra_args:?}");
+    }
+
+    #[test]
+    fn given_no_features_when_planning_then_no_feature_switches_are_added() {
+        let params = default_params();
+        assert_eq!(
+            params.plan().extra_args,
+            vec!["--disable-infobars".to_string()]
+        );
+    }
+
+    #[test]
+    fn given_feature_names_when_deserializing_then_screaming_snake_case_is_accepted() {
+        let features: Vec<ChromeFeature> = serde_json::from_str(r#"["WEBGL_SOFTWARE"]"#).unwrap();
+        assert_eq!(features, vec![ChromeFeature::WebglSoftware]);
+    }
+
+    #[test]
+    fn given_unknown_feature_name_when_deserializing_then_it_is_rejected() {
+        let parsed: Result<ChromeFeature, _> = serde_json::from_str(r#""DISABLE_WEB_SECURITY""#);
+        assert!(parsed.is_err(), "unknown presets must not deserialize");
+    }
+
+    /// BKD-12, DEP-01: Chrome not found (cdp-browser-lite 0.4.2 wording)
+    /// suggests Firefox when Firefox is installed.
+    #[test]
+    fn missing_chrome_suggests_installed_firefox() {
+        // Given Chrome discovery failed with the lifecycle crate's own message
+        let error = cdp_browser_lite::BrowserError::ExecutableNotFound {
+            searched: vec!["/usr/bin/google-chrome".into(), "/usr/bin/chromium".into()],
+        }
+        .to_string();
+        let error = error.as_str();
+        // When Firefox discovery found a binary
+        let firefox = std::path::Path::new("/usr/bin/firefox");
+        let hint = launch_failure(error, Some(firefox));
+        // Then the error keeps the searched paths and suggests asking for Firefox
+        assert!(
+            hint.contains("/usr/bin/google-chrome, /usr/bin/chromium"),
+            "{hint}"
+        );
+        assert!(!hint.contains(".."), "one sentence end, not two: {hint}");
+        assert!(
+            hint.contains("/usr/bin/firefox") && hint.contains("\"browser\": \"firefox\""),
+            "{hint}"
+        );
+        assert!(hint.contains("ask the user"), "{hint}");
+        // And without Firefox, or for another failure, there is no hint
+        assert_eq!(launch_failure(error, None), error);
+        assert_eq!(launch_failure("port in use", Some(firefox)), "port in use");
+    }
+}

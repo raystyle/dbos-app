@@ -1,0 +1,1395 @@
+//! JavaScript snippets the tools evaluate in the page, shared by every
+//! backend. Values from the agent reach JavaScript only as JSON string
+//! literals, never by hand-escaping (a `\` used to break out of the string).
+
+/// `value` as a JavaScript string literal (JSON strings are valid JS).
+pub fn string_literal(value: &str) -> String {
+    serde_json::Value::String(value.to_owned()).to_string()
+}
+
+/// The separator of a selector that descends into an open shadow root or a
+/// same-origin iframe: `host >>> inner`, chainable.
+pub const PIERCE: &str = ">>>";
+
+/// Whether `selector` is a ref from `snapshot` (`e12`) rather than CSS (no
+/// HTML element is named like that, and custom elements need a hyphen).
+pub fn is_ref(selector: &str) -> bool {
+    let selector = selector.trim();
+    selector.len() > 1
+        && selector.starts_with('e')
+        && selector[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `selector` names something inside a frame of another origin:
+/// `f2e5`, `f2 >>> css` or `f2` (see `handler::frames`).
+pub fn is_frame_selector(selector: &str) -> bool {
+    let Some(rest) = selector.trim().strip_prefix('f') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let tail = rest[digits..].trim_start();
+    digits > 0 && (tail.is_empty() || tail.starts_with(PIERCE) || is_ref(tail))
+}
+
+/// The hint an error about a missing element adds for a ref.
+pub fn ref_hint(selector: &str) -> &'static str {
+    if is_ref(selector) || is_frame_selector(selector) {
+        " (a ref from 'snapshot' lasts until the page navigates or its element is removed: take a new snapshot)"
+    } else {
+        ""
+    }
+}
+
+/// Declares `resolve(target)`: the first element `target` names, or `null`.
+/// A ref from `snapshot` (`e12`) names its element while it is in the page
+/// (the map `util::outline` fills, in the top window: refs die with its
+/// document).
+/// A frame selector (`f2e5`, `f2 >>> css`) names, without its prefix, an
+/// element of the document marked as that frame ([`frame_mark`]: the
+/// server routes the call there), and nothing anywhere else.
+/// Otherwise each `>>>`-separated part is a CSS selector matched inside
+/// what the previous part matched (its open shadow root, or its document
+/// when it is a same-origin iframe); anything else there throws, naming it.
+///
+/// hvperv(cross-navigation refs): a ref resolves through the window-level
+/// WeakMap first, then through a sessionStorage mirror of `ref → selector`
+/// (`browser-control-mcp.locators`) the outline keeps — so a ref captured
+/// before a same-origin navigation that rebuilt the same DOM (back/forward,
+/// SPA re-render) still resolves. Both miss → null, as before.
+pub(crate) const RESOLVE: &str = "const resolve = target => { \
+        const framed = /^\\s*f(\\d+)(?:\\s*>>>\\s*([\\s\\S]*\\S)|(e\\d+))?\\s*$/.exec(target); \
+        if (framed) { \
+            if (String(window[Symbol.for('browser-control-mcp.frame')]) !== framed[1] || !(framed[2] || framed[3])) return null; \
+            target = framed[2] || framed[3]; \
+        } \
+        if (/^\\s*e\\d+\\s*$/.test(target)) { \
+            const key = target.trim(); \
+            const refs = window[Symbol.for('browser-control-mcp.refs')]; \
+            const weak = refs && refs.get(key), found = weak && weak.deref(); \
+            if (found && found.isConnected) return found; \
+            const locators = (() => { try { return JSON.parse(sessionStorage.getItem('browser-control-mcp.locators') || '{}'); } catch (e) { return {}; } })(); \
+            const selector = locators[key]; \
+            if (!selector) return null; \
+            try { \
+                const parts = selector.split('>>>').map(part => part.trim()); \
+                let scope = document, el = null; \
+                for (const [i, part] of parts.entries()) { \
+                    if (i > 0) { \
+                        if (el.shadowRoot) scope = el.shadowRoot; \
+                        else if (el.contentDocument) scope = el.contentDocument; \
+                        else return null; \
+                    } \
+                    el = scope.querySelector(part); \
+                    if (!el) return null; \
+                } \
+                return el && el.isConnected ? el : null; \
+            } catch (e) { return null; } \
+        } \
+        const parts = target.split('>>>').map(part => part.trim()); \
+        let scope = document, el = null; \
+        for (const [i, part] of parts.entries()) { \
+            if (i > 0) { \
+                if (el.shadowRoot) scope = el.shadowRoot; \
+                else if (el.contentDocument) scope = el.contentDocument; \
+                else throw new Error(`'${parts[i - 1]}' is neither an open shadow host nor a same-origin iframe, so '>>>' cannot descend into it`); \
+            } \
+            el = scope.querySelector(part); \
+            if (!el) return null; \
+        } \
+        return el; \
+    };";
+
+/// The `<iframe>` element whose ref is `owner` (a ref of the document it
+/// runs in), or `null`; with `scroll`, scrolled into view first (the
+/// nearest edge, so a visible frame does not move). `then` follows the
+/// element (`.contentWindow` for Firefox, which serializes a window as its
+/// browsing context).
+pub fn frame_owner(owner: &str, scroll: bool, then: &str) -> String {
+    format!(
+        "(() => {{ {RESOLVE} const el = resolve({}); if (!el) return null; \
+         if ({scroll}) el.scrollIntoView({{ behavior: 'instant', block: 'nearest', inline: 'nearest' }}); \
+         return el{then}; }})()",
+        string_literal(owner)
+    )
+}
+
+/// Where the content of the `<iframe>` whose ref is `owner` starts, in
+/// CSS pixels of the viewport of the window holding it (climbing its
+/// same-origin frames): `{status: 'ok', x, y}`, or `missing`. Input to a
+/// frame of another origin is sent there, offset by it.
+pub fn frame_origin(owner: &str) -> String {
+    status_of(owner, FRAME_ORIGIN)
+}
+
+const FRAME_ORIGIN: &str = "let win = el.ownerDocument.defaultView; \
+         const r = el.getBoundingClientRect(), style = win.getComputedStyle(el); \
+         let x = r.left + el.clientLeft + parseFloat(style.paddingLeft), y = r.top + el.clientTop + parseFloat(style.paddingTop); \
+         while (win.frameElement) { \
+             const frame = win.frameElement, f = frame.getBoundingClientRect(); \
+             x += f.left + frame.clientLeft; y += f.top + frame.clientTop; \
+             win = frame.ownerDocument.defaultView; \
+         } \
+         return { status: 'ok', x, y };";
+
+/// Arms the window it runs in to note the next `pointermove` it gets
+/// ([`POINTER_SEEN`]): whether mouse input sent to the page reaches it.
+pub const POINTER_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp.pointer'); window[key] = false; \
+    addEventListener('pointermove', () => { window[key] = true; }, { capture: true, once: true }); return true; })()";
+
+/// Whether the window armed by [`POINTER_ARM`] got a `pointermove` since.
+pub const POINTER_SEEN: &str = "window[Symbol.for('browser-control-mcp.pointer')] === true";
+
+/// Marks the window it runs in as frame `number` of its tab, so frame
+/// selectors of that number resolve there (see `resolve`).
+pub fn frame_mark(number: usize) -> String {
+    format!("window[Symbol.for('browser-control-mcp.frame')] = {number}")
+}
+
+/// `(function() { const el = <selector>; if (!el) return <missing>; <body> })()`:
+/// the one shape every element snippet has (the selector may pierce, see
+/// [`RESOLVE`]).
+fn on_element(selector: &str, missing: &str, body: &str) -> String {
+    format!(
+        "(function() {{ {RESOLVE} const el = resolve({}); if (!el) return {missing}; {body} }})()",
+        string_literal(selector)
+    )
+}
+
+/// An element snippet answering `{ status: 'missing' }` when `selector`
+/// names nothing (the shape of every status snippet).
+fn status_of(selector: &str, body: &str) -> String {
+    on_element(selector, "{ status: 'missing' }", body)
+}
+
+/// Scrolls the first element matching `selector` into view. Returns
+/// `{status: 'missing'}`, `{status: 'hidden'}` (no layout box, nothing to
+/// scroll to) or `{status: 'done', before, after, in_view}` with the window
+/// positions, so the reply can tell what moved.
+pub fn scroll_into_view(selector: &str) -> String {
+    status_of(
+        selector,
+        "const before = { x: scrollX, y: scrollY }; \
+         el.scrollIntoView({ behavior: 'instant', block: 'center' }); \
+         const r = el.getBoundingClientRect(), win = el.ownerDocument.defaultView; \
+         if (r.width === 0 && r.height === 0) return { status: 'hidden' }; \
+         const in_view = r.bottom > 0 && r.top < win.innerHeight && r.right > 0 && r.left < win.innerWidth; \
+         return { status: 'done', before, after: { x: scrollX, y: scrollY }, in_view };",
+    )
+}
+
+/// Scrolls the window by `(left, top)` (JavaScript expressions) and returns
+/// `{status: 'done', before, after}` with the window positions.
+pub fn scroll_by(left: &str, top: &str) -> String {
+    format!(
+        "(function() {{ const before = {{ x: scrollX, y: scrollY }}; \
+         window.scrollBy({{ left: {left}, top: {top}, behavior: 'instant' }}); \
+         return {{ status: 'done', before, after: {{ x: scrollX, y: scrollY }} }}; }})()"
+    )
+}
+
+/// Scrolls the first element matching `selector` into view and returns the
+/// viewport point a click should use, once checked that a click there
+/// reaches the element: `{status: 'ok', x, y, disabled}` (`disabled`: a
+/// disabled control, whose click handler never runs), or `missing`, `hidden` (no
+/// visible box), `outside` (not in the viewport even after scrolling) or
+/// `covered` (with `by`, the element on top, and `x`, `y`). A pointer click
+/// lands on whatever is at the point, so without the check an overlay, or
+/// the page corner for a hidden element, would get it. The control's own
+/// label (or the element its `aria-labelledby` names) does not count as
+/// covering it: styled checkboxes and switches hide the input under their
+/// label's decoration, and clicking a label clicks its control. An element inside
+/// iframes is checked in its own document, then each frame in its parent's,
+/// and the point is the top window's.
+pub fn click_point(selector: &str) -> String {
+    status_of(selector, CLICK_POINT)
+}
+
+const CLICK_POINT: &str = "el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
+    let win = el.ownerDocument.defaultView; \
+    const box = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
+    if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
+    const disabled = el.matches(':disabled') || !!el.closest('button:disabled'); \
+    const left = Math.max(box.left, 0), right = Math.min(box.right, win.innerWidth); \
+    const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, win.innerHeight); \
+    if (right <= left || bottom <= top) return { status: 'outside' }; \
+    let x = Math.round((left + right) / 2), y = Math.round((top + bottom) / 2); \
+    const covered = hit => { \
+        const kind = typeof hit.className === 'string' && hit.className.trim() ? '.' + hit.className.trim().split(/\\s+/)[0] : ''; \
+        return { status: 'covered', by: hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + kind, x, y }; \
+    }; \
+    const root = el.getRootNode(); \
+    const named = (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean).map(id => root.getElementById ? root.getElementById(id) : null); \
+    const labelOf = hit => Array.from(el.labels || []).concat(named).some(label => label && (label === hit || label.contains(hit))); \
+    const hit = root.elementFromPoint(x, y); \
+    if (hit && hit !== el && !el.contains(hit) && !labelOf(hit)) return covered(hit); \
+    while (win.frameElement) { \
+        const frame = win.frameElement, r = frame.getBoundingClientRect(); \
+        x = Math.round(x + r.left + frame.clientLeft); y = Math.round(y + r.top + frame.clientTop); \
+        win = frame.ownerDocument.defaultView; \
+        if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return { status: 'outside' }; \
+        const over = frame.getRootNode().elementFromPoint(x, y); \
+        if (over && over !== frame) return covered(over); \
+    } \
+    return { status: 'ok', x, y, disabled };";
+
+/// Scrolls the first element matching `selector` into view (so lazily
+/// drawn content is drawn) and measures it for `capture_screenshot`:
+/// `{status: 'ok', x, y, width, height, cut}` in CSS pixels of the top
+/// document (an element inside iframes is offset by each frame), cut to
+/// the page (`cut: true` when part of it was outside), or `missing`, or
+/// `hidden` (no visible box), or `outside` (no part of it in the page,
+/// with its `x` and `y`, even once scrolled to). Document coordinates, so
+/// an element taller than the viewport is captured whole. The scroll
+/// positions of its windows and of at most 50 scrollable ancestors are
+/// kept first, for [`RESTORE_SCROLL`] after the capture (ISSUE-89: the
+/// page was left scrolled); nothing is scrolled for a hidden element, and
+/// they are put back at once for one outside the page.
+pub fn element_box(selector: &str) -> String {
+    status_of(selector, ELEMENT_BOX)
+}
+
+/// The key, on the evaluating window, of the scroll positions
+/// [`element_box`] keeps (`Symbol.for` it).
+pub const SCROLL_KEY: &str = "browser-control-mcp.scrolled";
+
+/// Puts back the scroll positions [`element_box`] kept, and forgets them.
+pub const RESTORE_SCROLL: &str = "(() => { const key = Symbol.for('browser-control-mcp.scrolled'), saved = window[key] || []; \
+    delete window[key]; \
+    for (const [node, left, top] of saved) { try { node.scrollTo({ left, top, behavior: 'instant' }); } catch (e) {} } \
+    return saved.length; })()";
+
+const ELEMENT_BOX: &str = "let win = el.ownerDocument.defaultView; \
+    const r = el.getBoundingClientRect(); \
+    if (r.width === 0 || r.height === 0 || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
+    const place = () => { const b = el.getBoundingClientRect(); let x = b.left, y = b.top, w = win; \
+        while (w.frameElement) { const frame = w.frameElement, f = frame.getBoundingClientRect(); \
+            x += f.left + frame.clientLeft; y += f.top + frame.clientTop; w = frame.ownerDocument.defaultView; } \
+        const page = w.document.documentElement, body = w.document.body; \
+        const pageW = Math.max(page.scrollWidth, page.clientWidth, body ? body.scrollWidth : 0), pageH = Math.max(page.scrollHeight, page.clientHeight, body ? body.scrollHeight : 0); \
+        x += w.scrollX; y += w.scrollY; \
+        const left = Math.max(x, 0), upper = Math.max(y, 0), right = Math.min(x + b.width, pageW), lower = Math.min(y + b.height, pageH); \
+        return { x, y, left, upper, width: right - left, height: lower - upper, cut: left > x || upper > y || right < x + b.width || lower < y + b.height }; }; \
+    const saved = []; \
+    for (let w = win; ; w = w.frameElement.ownerDocument.defaultView) { saved.push([w, w.scrollX, w.scrollY]); if (!w.frameElement) break; } \
+    for (let node = el, w = win, kept = 0; kept < 50; ) { \
+        node = node.parentElement || (node.parentNode && node.parentNode.host) || null; \
+        if (!node) { if (!w.frameElement) break; node = w.frameElement; w = node.ownerDocument.defaultView; } \
+        if (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth) { saved.push([node, node.scrollLeft, node.scrollTop]); kept++; } \
+    } \
+    const key = Symbol.for('browser-control-mcp.scrolled'); \
+    window[key] = saved; \
+    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); \
+    const at = place(); \
+    if (at.width <= 0 || at.height <= 0) { \
+        for (const [node, left, top] of saved) { try { node.scrollTo({ left, top, behavior: 'instant' }); } catch (e) {} } \
+        delete window[key]; \
+        return { status: 'outside', x: at.x, y: at.y }; \
+    } \
+    return { status: 'ok', x: at.left, y: at.upper, width: at.width, height: at.height, cut: at.cut };";
+
+/// The viewport centre of the first element matching `selector`, where
+/// `drag` drops: `{status: 'ok', x, y}` in the top window (offset by the
+/// frames it is in), or `missing`, `hidden` or `outside`. Nothing is
+/// scrolled, so the element being dragged stays where it was checked.
+pub fn drop_point(selector: &str) -> String {
+    status_of(selector, DROP_POINT)
+}
+
+const DROP_POINT: &str = "let win = el.ownerDocument.defaultView; \
+    const box = Array.from(el.getClientRects()).find(r => r.width > 0 && r.height > 0); \
+    if (!box || win.getComputedStyle(el).visibility !== 'visible') return { status: 'hidden' }; \
+    let x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2; \
+    while (win.frameElement) { \
+        const frame = win.frameElement, f = frame.getBoundingClientRect(); \
+        x += f.left + frame.clientLeft; y += f.top + frame.clientTop; \
+        win = frame.ownerDocument.defaultView; \
+    } \
+    if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return { status: 'outside' }; \
+    return { status: 'ok', x: Math.round(x), y: Math.round(y) };";
+
+/// Resolves once the page's finite animations that are running have
+/// finished (at most 1 s; endless ones, such as spinners, do not count),
+/// with how many there were. A drag pressed while a sortable list still
+/// animates its last reordering (CSS transitions, which change no DOM)
+/// starts no drag.
+pub const ANIMATIONS_DONE: &str = "(async () => { \
+    const running = document.getAnimations().filter(a => a.playState === 'running' && a.effect && Number.isFinite(a.effect.getComputedTiming().endTime)); \
+    if (running.length) await Promise.race([Promise.allSettled(running.map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 1000))]); \
+    return running.length; })()";
+
+/// Arms the page for a drag on Firefox: the next `dragstart` is cancelled
+/// before the page sees it and its element remembered. Firefox's WebDriver
+/// input starts a native HTML5 drag but never drops it, leaving the page
+/// (and later drags) stuck mid-drag; [`html5_drag`] replays it by script.
+/// Libraries such as SortableJS make an element draggable only when it is
+/// pressed, so this cannot be decided before the press.
+pub const DRAG_ARM: &str = "(() => { const key = Symbol.for('browser-control-mcp.drag'); \
+    const state = { source: null }; \
+    const stop = e => { if (state.source) return; state.source = e.composedPath()[0] || e.target; e.preventDefault(); e.stopImmediatePropagation(); }; \
+    window.addEventListener('dragstart', stop, true); \
+    state.disarm = () => window.removeEventListener('dragstart', stop, true); \
+    window[key] = state; return true; })()";
+
+/// Disarms [`DRAG_ARM`] and, when it caught a `dragstart`, replays the
+/// HTML5 drag by script along `path` (top-window viewport points, the last
+/// one the drop point): `dragstart` on the element, `dragenter`/`dragleave`
+/// and `dragover` on the element under each point (a pause before each, as
+/// sortable lists animate), then `drop` where the last `dragover` was
+/// cancelled (else `dragleave`) and `dragend`, sharing one `DataTransfer`.
+/// Returns `{status: 'pointer'}` when no drag started (the mouse goes on),
+/// else `{status: 'simulated', dropped}`.
+pub fn html5_drag(path: &[(f64, f64)], pause_ms: u128) -> String {
+    let points: Vec<[f64; 2]> = path.iter().map(|&(x, y)| [x, y]).collect();
+    let path = serde_json::to_string(&points).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "(async () => {{ const key = Symbol.for('browser-control-mcp.drag'), state = window[key] || {{}}; \
+         if (state.disarm) state.disarm(); delete window[key]; \
+         const source = state.source, path = {path}; \
+         if (!source || !path.length) return {{ status: 'pointer' }}; \
+         const data = new DataTransfer(), wait = () => new Promise(resolve => setTimeout(resolve, {pause_ms})); \
+         const fire = (node, type, [x, y]) => node.dispatchEvent(new DragEvent(type, {{ bubbles: true, cancelable: true, composed: true, dataTransfer: data, clientX: x, clientY: y }})); \
+         fire(source, 'dragstart', path[0]); \
+         let over = null, dropped = false; \
+         for (const point of path) {{ \
+             await wait(); \
+             const node = document.elementFromPoint(point[0], point[1]) || document.body; \
+             if (node !== over) {{ if (over) fire(over, 'dragleave', point); fire(node, 'dragenter', point); over = node; }} \
+             dropped = !fire(node, 'dragover', point); \
+         }} \
+         const end = path[path.length - 1]; \
+         fire(over, dropped ? 'drop' : 'dragleave', end); \
+         fire(source, 'dragend', end); \
+         return {{ status: 'simulated', dropped }}; }})()"
+    )
+}
+
+/// Resolves once the document has finished loading (`readyState`
+/// `complete`): after a move in the history the new document is committed
+/// but may still load, and one restored from the back-forward cache fires
+/// no `load` (it is already complete).
+pub const LOADED: &str = "document.readyState === 'complete' || new Promise(resolve => addEventListener('load', () => resolve(true), { once: true }))";
+
+/// What `fill_form` does with the element `selector` names:
+/// `{status: 'missing'}`, `{status: 'box', checked}` for a checkbox or
+/// radio (it is clicked when its state differs), or `{status: 'field'}`
+/// (it is filled like `fill_input`).
+pub fn form_field(selector: &str) -> String {
+    status_of(
+        selector,
+        "const W = el.ownerDocument.defaultView; \
+         const box = el instanceof W.HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio'); \
+         return box ? { status: 'box', checked: el.checked } : { status: 'field' };",
+    )
+}
+
+/// Most items `web_storage` lists.
+pub const STORAGE_MAX_ITEMS: usize = 200;
+
+/// Most characters of a value `web_storage` returns.
+pub const STORAGE_MAX_VALUE: usize = 2000;
+
+/// `web_storage`'s `action` (`get`, `set`, `delete`, `clear`) on the page's
+/// `localStorage` or `sessionStorage` (`kind`), for `key` and `value`:
+/// `{origin, items: [[key, value, length]], total}` for `get` (values cut
+/// to [`STORAGE_MAX_VALUE`]), `{origin, had}` for `delete`,
+/// `{origin, cleared}` for `clear`, `{origin}` for `set`. A page without
+/// storage (an opaque origin) throws.
+pub fn web_storage(action: &str, kind: &str, key: Option<&str>, value: Option<&str>) -> String {
+    let literal = |v: Option<&str>| v.map_or_else(|| "null".to_string(), string_literal);
+    format!(
+        "(() => {{ const action = {}, key = {}, value = {}; \
+         const store = {kind} === 'session' ? sessionStorage : localStorage, origin = location.origin; \
+         const item = k => {{ const v = store.getItem(k); return [k, v.slice(0, {STORAGE_MAX_VALUE}), v.length]; }}; \
+         if (action === 'get') {{ \
+           if (key !== null) return {{ origin, total: store.getItem(key) === null ? 0 : 1, items: store.getItem(key) === null ? [] : [item(key)] }}; \
+           const items = []; for (let i = 0; i < store.length && i < {STORAGE_MAX_ITEMS}; i++) items.push(item(store.key(i))); \
+           return {{ origin, total: store.length, items }}; \
+         }} \
+         if (action === 'set') {{ store.setItem(key, value); return {{ origin }}; }} \
+         if (action === 'delete') {{ const had = store.getItem(key) !== null; store.removeItem(key); return {{ origin, had }}; }} \
+         const cleared = store.length; store.clear(); return {{ origin, cleared }}; }})()",
+        string_literal(action),
+        literal(key),
+        literal(value),
+        kind = string_literal(kind),
+    )
+}
+
+/// Focuses the element `selector` names (`press_key`): `{status}`
+/// `missing`, `focused` (it, or an element inside it, has the focus) or
+/// `unfocusable`. Each iframe it is in is focused first, in its parent:
+/// Firefox sends keys to the top document's focused element, which a
+/// script focus inside a frame may leave on the top `<body>` (TinyMCE).
+pub fn focus(selector: &str) -> String {
+    status_of(
+        selector,
+        "{ let w = el.ownerDocument.defaultView; while (w.frameElement) { w.frameElement.focus(); w = w.frameElement.ownerDocument.defaultView; } } \
+         el.focus(); const active = el.getRootNode().activeElement; \
+         return { status: active && (active === el || el.contains(active)) ? 'focused' : 'unfocusable' };",
+    )
+}
+
+/// Whether the element `selector` names can take files (`upload_file`):
+/// `{status}` `missing`, `not_file` (not an `<input type=file>`), `disabled`
+/// or `ok` (with `multiple`).
+pub fn file_input(selector: &str) -> String {
+    status_of(
+        selector,
+        "const W = el.ownerDocument.defaultView; \
+         if (!(el instanceof W.HTMLInputElement) || el.type !== 'file') return { status: 'not_file' }; \
+         if (el.disabled) return { status: 'disabled' }; \
+         return { status: 'ok', multiple: el.multiple };",
+    )
+}
+
+/// The element `selector` names itself (`null` when none), for commands
+/// that take an element reference rather than a value.
+pub fn element(selector: &str) -> String {
+    on_element(selector, "null", "return el;")
+}
+
+/// The names of the files the `<input type=file>` `selector` names holds.
+pub fn file_names(selector: &str) -> String {
+    on_element(
+        selector,
+        "[]",
+        "return Array.from(el.files || []).map(f => f.name);",
+    )
+}
+
+/// The property where the preparation keeps the value it found, for the
+/// check to fire `change` (a symbol: it never collides with the page's).
+const FILL_BEFORE: &str = "Symbol.for('browser-control-mcp.fill-before')";
+
+/// Whether `fill_input` replaces the content of a field or types after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillMode {
+    /// The text replaces the content.
+    Replace,
+    /// The text is typed at the end of the content.
+    Append,
+}
+
+/// Readies the first element matching `selector` for `text` (`fill_input`).
+/// A text field is focused and emptied (through the native `value` setter,
+/// which frameworks such as React observe); a contenteditable element is
+/// focused and its contents selected, so the first typed key replaces them
+/// through `beforeinput` (rich text editors keep their own model, which
+/// removing their DOM nodes would leave behind), and an empty `text`
+/// deletes them through the editing commands; a `<select>` gets the option
+/// whose value or label is `text`, a `<select multiple>` exactly the options
+/// its lines name (none for an empty `text`); a date, time, range or colour input gets
+/// `text` as its value (typing would go into its segments, or nothing),
+/// `set` (with `matches`, and the `value` it holds when it changed it) or
+/// `rejected` (with the `format` it expects). Returns `{status}`: `missing`,
+/// `not_editable` (with `reason`), `no_option` (with `missing` and
+/// `options`), `selected` (with `count` on a multiple select)
+/// or `ready`. Checking focus matters: typing goes to whatever element has
+/// it, so an element that cannot take it would send the text elsewhere.
+pub fn prepare_fill(selector: &str, text: &str, mode: FillMode) -> String {
+    fill_snippet(selector, text, mode, PREPARE_FILL)
+}
+
+/// `body` run on the element `selector` names, with `text`, `append` (the
+/// [`FillMode`]) and `textOf` ([`TEXT_OF`]) defined.
+fn fill_snippet(selector: &str, text: &str, mode: FillMode, body: &str) -> String {
+    let append = mode == FillMode::Append;
+    status_of(
+        selector,
+        &format!(
+            "const text = {}; const append = {append}; {TEXT_OF} {CUSTOM_EDITOR} {body}",
+            string_literal(text)
+        ),
+    )
+}
+
+/// The text of a contenteditable element as typed into it: without the
+/// zero-width placeholders rich text editors insert, with non-breaking
+/// spaces as spaces.
+const TEXT_OF: &str =
+    "const textOf = n => n.textContent.replace(/\\uFEFF/g, '').replace(/\\u00A0/g, ' ');";
+
+/// Whether the element is an editor of its own: neither a form field nor
+/// contenteditable, but with an `EditContext` (Monaco on Chrome) or a
+/// focusable text role; or a text field without a visible box, the hidden
+/// input a code editor reads keys from (Monaco on Firefox, Ace,
+/// CodeMirror 5). Its content is the page's model, out of reach of the
+/// DOM: the keys a user would press select or reach it.
+const CUSTOM_EDITOR: &str = "const custom = (e => { const V = e.ownerDocument.defaultView; \
+    const sized = Array.from(e.getClientRects()).some(r => r.width > 2 && r.height > 2); \
+    if (e instanceof V.HTMLTextAreaElement || (e instanceof V.HTMLInputElement && ['text', 'search', ''].includes(e.getAttribute('type') || ''))) return !sized; \
+    if (e instanceof V.HTMLInputElement || e.isContentEditable) return false; \
+    return !!e.editContext || (['textbox', 'searchbox', 'combobox'].includes(e.getAttribute('role')) && e.tabIndex >= 0); })(el);";
+
+const PREPARE_FILL: &str = "const W = el.ownerDocument.defaultView; \
+    if (el instanceof W.HTMLSelectElement) { \
+        if (el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
+        const options = Array.from(el.options); \
+        const find = t => options.find(o => o.value === t) || options.find(o => o.label.trim() === t.trim()); \
+        const wanted = el.multiple ? text.split(/\\r?\\n/).filter(t => t.trim() !== '') : [text]; \
+        const picked = wanted.map(find), missing = wanted.find((t, i) => !picked[i]); \
+        if (missing !== undefined) return { status: 'no_option', missing, options: options.slice(0, 20).map(o => o.label.trim()) }; \
+        if (el.multiple) options.forEach(o => { o.selected = picked.includes(o); }); else picked[0].selected = true; \
+        el.dispatchEvent(new Event('input', { bubbles: true })); \
+        el.dispatchEvent(new Event('change', { bubbles: true })); \
+        return { status: 'selected', count: el.multiple ? el.selectedOptions.length : null }; \
+    } \
+    const VALUED = { date: 'YYYY-MM-DD', time: 'HH:MM or HH:MM:SS', 'datetime-local': 'YYYY-MM-DDTHH:MM', month: 'YYYY-MM', week: 'YYYY-Www', range: 'a number', color: '#rrggbb' }; \
+    if (el instanceof W.HTMLInputElement && VALUED[el.type]) { \
+        if (el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
+        if (el.readOnly) return { status: 'not_editable', reason: 'read-only' }; \
+        const format = VALUED[el.type]; \
+        const valid = el.type === 'range' ? text.trim() !== '' && !isNaN(Number(text)) : el.type === 'color' ? /^#[0-9a-f]{6}$/i.test(text) : true; \
+        if (!valid) return { status: 'rejected', format }; \
+        el.focus(); \
+        const before = el.value, setValue = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set; \
+        setValue.call(el, text); \
+        if (text !== '' && el.value === '') { setValue.call(el, before); return { status: 'rejected', format }; } \
+        el.dispatchEvent(new Event('input', { bubbles: true })); \
+        el.dispatchEvent(new Event('change', { bubbles: true })); \
+        const matches = el.type === 'color' ? el.value === text.toLowerCase() : el.type === 'range' ? Number(el.value) === Number(text) : el.value === text; \
+        return { status: 'set', matches, value: matches ? null : el.value }; \
+    } \
+    const field = el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement; \
+    const typed = ['text', 'search', 'email', 'url', 'tel', 'password', 'number']; \
+    if (el instanceof W.HTMLInputElement && !typed.includes(el.type)) return { status: 'not_editable', reason: 'an input of type ' + el.type }; \
+    if (!field && !el.isContentEditable && !custom) return { status: 'not_editable', reason: 'not an input, textarea or contenteditable element' }; \
+    const host = custom && !Array.from(el.getClientRects()).some(r => r.width > 2 && r.height > 2) ? (() => { \
+        let box = el.parentElement; \
+        while (box && !(box.getBoundingClientRect().width >= 20 && box.getBoundingClientRect().height >= 10)) box = box.parentElement; \
+        if (!box) return null; \
+        box.scrollIntoView({ behavior: 'instant', block: 'nearest' }); \
+        let win = el.ownerDocument.defaultView; const r = box.getBoundingClientRect(); \
+        let x = (Math.max(r.left, 0) + Math.min(r.right, win.innerWidth)) / 2, y = (Math.max(r.top, 0) + Math.min(r.bottom, win.innerHeight)) / 2; \
+        while (win.frameElement) { const frame = win.frameElement, f = frame.getBoundingClientRect(); x += f.left + frame.clientLeft; y += f.top + frame.clientTop; win = frame.ownerDocument.defaultView; } \
+        return { x: Math.round(x), y: Math.round(y) }; })() : null; \
+    if (field && el.matches(':disabled')) return { status: 'not_editable', reason: 'disabled' }; \
+    if (field && el.readOnly) return { status: 'not_editable', reason: 'read-only' }; \
+    { let w = el.ownerDocument.defaultView; while (w.frameElement) { w.frameElement.focus(); w = w.frameElement.ownerDocument.defaultView; } } \
+    el.focus(); \
+    const active = el.getRootNode().activeElement; \
+    if (active !== el && !(el.isContentEditable && active && active.contains(el))) return { status: 'not_editable', reason: 'it cannot take focus (hidden or inert)' }; \
+    const mac = /Mac|iPhone|iPad/.test(W.navigator.platform), mod = mac ? 'Meta' : 'Control'; \
+    const clear = !append && text === '' ? [{ key: 'Backspace', modifiers: [] }] : []; \
+    const keys = append ? [{ key: mac ? 'ArrowDown' : 'End', modifiers: [mod] }] : [{ key: 'a', modifiers: [mod] }].concat(clear); \
+    if (custom) return { status: 'ready', prefix: '', click: host, keys }; \
+    let prefix = ''; \
+    if (field) { \
+        el[Symbol.for('browser-control-mcp.fill-before')] = el.value; \
+        let kept = append; \
+        if (append) { try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) { kept = false; prefix = el.value; } } \
+        if (!kept) { \
+            const value = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value'); \
+            if (value && value.set) { value.set.call(el, ''); } else { el.value = ''; } \
+            el.dispatchEvent(new Event('input', { bubbles: true })); \
+        } \
+    } else { \
+        const doc = el.ownerDocument, range = doc.createRange(), selection = doc.getSelection(); \
+        range.selectNodeContents(el); \
+        if (append) { \
+            el[Symbol.for('browser-control-mcp.fill-before')] = textOf(el); \
+            const walker = doc.createTreeWalker(el, 4); let last = null; \
+            while (walker.nextNode()) last = walker.currentNode; \
+            if (last) range.setStart(last, last.length); \
+            range.collapse(!!last); \
+        } \
+        selection.removeAllRanges(); selection.addRange(range); \
+        if (!append && text === '' && el.textContent !== '') doc.execCommand('delete'); \
+    } \
+    return { status: 'ready', prefix, keys: field ? [] : keys, multiline: !(el instanceof W.HTMLInputElement) };";
+
+/// What the element matching `selector` holds after `text` was typed:
+/// `{status: 'missing'}` or `{status: 'done', matches, empty}` (the value
+/// itself never leaves the page, as it may be a password). `change` is the
+/// browser's, when the field loses focus, as for a user; but a window
+/// without focus (Firefox headless, a background window) fires no blur, so
+/// there an input or textarea whose value differs from the one the
+/// preparation found gets `change` here.
+pub fn fill_result(selector: &str, text: &str, mode: FillMode) -> String {
+    let body = format!(
+        "if (custom) return {{ status: 'done', unchecked: true, append }}; \
+             const W = el.ownerDocument.defaultView; \
+             const field = el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement; \
+             const value = field ? el.value : textOf(el); \
+             const before = el[{FILL_BEFORE}]; delete el[{FILL_BEFORE}]; \
+             if (field && !el.ownerDocument.hasFocus() && value !== before) el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+             const expected = append ? (before || '') + text : text; \
+             const rejected = text !== '' && value === (append ? (before || '') : ''); \
+             const lines = field ? value : (el.innerText || '').replace(/\\u00A0/g, ' ').replace(/\\n+$/, ''); \
+             const matches = value === expected || lines === expected; \
+             return {{ status: 'done', matches, empty: value === '', rejected, append }};"
+    );
+    fill_snippet(selector, text, mode, &body)
+}
+
+/// Most characters of HTML `inspect_dom` returns without a query: the
+/// whole document of a large page would flood the agent, and a reply over
+/// 256 MB closes the browser connection.
+pub const DOM_MAX_CHARS: usize = 100_000;
+
+/// Most characters of context on each side of an `inspect_dom` match.
+pub const DOM_MAX_CONTEXT: usize = 10_000;
+
+/// Most iframes `inspect_dom` reads into the document (and how deep).
+const DOM_MAX_FRAMES: usize = 20;
+const DOM_MAX_FRAME_DEPTH: usize = 3;
+
+/// Declares `serialize(doc, depth)` and `state`: the HTML of `doc`'s root
+/// with its open shadow roots (`getHTML` with `shadowRoots`, written as
+/// `<template shadowrootmode>`; `outerHTML` left them out), followed by
+/// each same-origin iframe's document after an `<!-- iframe src: -->`
+/// comment. `state.skipped` counts the iframes another origin keeps out.
+fn serialize_document() -> String {
+    format!(
+        "const state = {{ frames: 0, skipped: 0 }}; \
+         const serialize = (doc, depth) => {{ \
+           const root = doc.documentElement; \
+           const roots = []; \
+           const walk = node => {{ for (const e of node.querySelectorAll('*')) if (e.shadowRoot) {{ roots.push(e.shadowRoot); walk(e.shadowRoot); }} }}; \
+           walk(doc); \
+           let html = root.outerHTML; \
+           if (typeof root.getHTML === 'function') {{ \
+             const shell = root.cloneNode(false).outerHTML, close = shell.lastIndexOf('</'); \
+             html = shell.slice(0, close) + root.getHTML({{ shadowRoots: roots }}) + shell.slice(close); \
+           }} \
+           const frames = [doc, ...roots].flatMap(n => Array.from(n.querySelectorAll('iframe, frame'))); \
+           for (const frame of frames) {{ \
+             let inner = null; \
+             try {{ inner = frame.contentDocument; }} catch (e) {{}} \
+             if (!inner || !inner.documentElement) {{ state.skipped++; continue; }} \
+             if (depth >= {DOM_MAX_FRAME_DEPTH} || state.frames >= {DOM_MAX_FRAMES}) continue; \
+             state.frames++; \
+             html += '\\n<!-- iframe ' + (frame.getAttribute('src') || 'about:blank') + ': -->\\n' + serialize(inner, depth + 1); \
+           }} \
+           return html; \
+         }};"
+    )
+}
+
+/// `inspect_dom`'s search and cut, run in the page so only the result
+/// crosses the connection: `{total, html}` without a query (at most
+/// [`DOM_MAX_CHARS`]), else `{total, found, position, context}` with
+/// positions in characters, both with `skipped_frames` (iframes of
+/// another origin, which cannot be read). The text searched is the top
+/// document with its open shadow roots, then each same-origin iframe's.
+pub fn dom_query(query: Option<&str>, before: usize, after: usize) -> String {
+    let query = query.map_or_else(|| "null".to_string(), string_literal);
+    let (before, after) = (before.min(DOM_MAX_CONTEXT), after.min(DOM_MAX_CONTEXT));
+    let serialize = serialize_document();
+    format!(
+        "(() => {{ {serialize} const html = serialize(document, 0); const query = {query}; \
+         const skipped_frames = state.skipped; \
+         if (query === null) return {{ total: html.length, html: html.slice(0, {DOM_MAX_CHARS}), skipped_frames }}; \
+         const position = html.indexOf(query); \
+         if (position < 0) return {{ total: html.length, found: false, skipped_frames }}; \
+         const context = html.slice(Math.max(0, position - {before}), position + query.length + {after}); \
+         return {{ total: html.length, found: true, position, context, skipped_frames }}; }})()"
+    )
+}
+
+/// What `wait_for` checks; a `None` is not checked.
+pub struct WaitConditions<'a> {
+    /// Text the page's visible text must contain.
+    pub text: Option<&'a str>,
+    /// Text the page's visible text must no longer contain.
+    pub text_gone: Option<&'a str>,
+    /// CSS selector whose first match must be in `state`.
+    pub selector: Option<&'a str>,
+    /// `visible`, `hidden`, `attached` or `detached`.
+    pub state: &'a str,
+    /// Text the tab's URL must contain.
+    pub url: Option<&'a str>,
+}
+
+/// One check of `wait_for`'s conditions, so only booleans cross the
+/// connection: `{href, text?, text_gone?, selector?, url?}`, each key
+/// present when checked and `true` when its condition holds. The text is
+/// the visible text (`innerText`) of the top document, its open shadow
+/// roots and its same-origin iframes, as `inspect_dom` reads them; the
+/// selector is matched in the top document, as the input tools do.
+pub fn wait_check(wanted: &WaitConditions) -> String {
+    let literal = |value: Option<&str>| value.map_or_else(|| "null".to_string(), string_literal);
+    format!(
+        "(() => {{ const text = {}, gone = {}, selector = {}, state = {}, url = {}; {RESOLVE} {WAIT_CHECK} }})()",
+        literal(wanted.text),
+        literal(wanted.text_gone),
+        literal(wanted.selector),
+        string_literal(wanted.state),
+        literal(wanted.url),
+    )
+}
+
+const WAIT_CHECK: &str = "const texts = []; \
+    const read = (doc, depth) => { \
+        const roots = []; \
+        const walk = node => { for (const e of node.querySelectorAll('*')) if (e.shadowRoot) { roots.push(e.shadowRoot); walk(e.shadowRoot); } }; \
+        walk(doc); \
+        if (doc.body) texts.push(doc.body.innerText); \
+        for (const root of roots) for (const child of root.children) \
+            if (!['STYLE', 'SCRIPT', 'TEMPLATE'].includes(child.tagName)) texts.push(child.innerText); \
+        if (depth >= 3) return; \
+        for (const frame of [doc, ...roots].flatMap(n => Array.from(n.querySelectorAll('iframe, frame')))) { \
+            let inner = null; try { inner = frame.contentDocument; } catch (e) {} \
+            if (inner && inner.documentElement) read(inner, depth + 1); \
+        } \
+    }; \
+    if (text !== null || gone !== null) read(document, 0); \
+    const all = texts.join('\\n'); \
+    const out = { href: location.href }; \
+    if (text !== null) out.text = all.includes(text); \
+    if (gone !== null) out.text_gone = !all.includes(gone); \
+    if (selector !== null) { \
+        const el = resolve(selector); \
+        const shown = !!el && Array.from(el.getClientRects()).some(r => r.width > 0 && r.height > 0) \
+            && el.ownerDocument.defaultView.getComputedStyle(el).visibility === 'visible'; \
+        out.selector = { attached: !!el, detached: !el, visible: shown, hidden: !shown }[state]; \
+    } \
+    if (url !== null) out.url = location.href.includes(url); \
+    return out;";
+
+/// The document's scrolling size in CSS pixels, `{width, height}` (what a
+/// full-page capture covers).
+pub const DOCUMENT_SIZE: &str = "(() => { const root = document.documentElement, body = document.body; \
+     return { width: Math.max(root.scrollWidth, body ? body.scrollWidth : 0), \
+     height: Math.max(root.scrollHeight, body ? body.scrollHeight : 0) }; })()";
+
+/// The page metrics JavaScript can read without injection (Firefox's
+/// `get_performance_metrics`), named like Chrome's `Performance.getMetrics`
+/// where they mean the same: `Nodes` (nodes of the document tree), `Frames`
+/// (the page and its iframes), `Resources` (resource timing entries) and
+/// `TransferSize` (bytes over the network for the document and its
+/// resources, from resource timing).
+pub const PAGE_METRICS: &str = "(() => { \
+    let nodes = 1; const walker = document.createTreeWalker(document, NodeFilter.SHOW_ALL); \
+    while (walker.nextNode()) nodes++; \
+    const resources = performance.getEntriesByType('resource'); \
+    const timed = resources.concat(performance.getEntriesByType('navigation')); \
+    const transfer = timed.reduce((sum, e) => sum + (e.transferSize || 0), 0); \
+    return { Nodes: nodes, Frames: window.frames.length + 1, Resources: resources.length, TransferSize: transfer }; \
+})()";
+
+/// The page-load vitals the Web Performance APIs give (Firefox's
+/// `profile_page_performance`), in ms since the navigation started: DCL and
+/// load from navigation timing, FCP from paint timing, LCP from a buffered
+/// `largest-contentful-paint` observer (`null` when not reported), plus
+/// whether the browser has the Long Tasks API.
+pub const PAGE_VITALS: &str = "(() => { \
+    const nav = performance.getEntriesByType('navigation')[0]; \
+    const fcp = performance.getEntriesByName('first-contentful-paint')[0]; \
+    const types = (window.PerformanceObserver && PerformanceObserver.supportedEntryTypes) || []; \
+    let lcp = null; \
+    if (types.includes('largest-contentful-paint')) { \
+        const observer = new PerformanceObserver(() => {}); \
+        observer.observe({ type: 'largest-contentful-paint', buffered: true }); \
+        const entries = observer.takeRecords(); observer.disconnect(); \
+        if (entries.length) lcp = entries[entries.length - 1].startTime; \
+    } \
+    return { \
+        dom_content_loaded_ms: nav && nav.domContentLoadedEventEnd > 0 ? nav.domContentLoadedEventEnd : null, \
+        load_event_ms: nav && nav.loadEventEnd > 0 ? nav.loadEventEnd : null, \
+        first_contentful_paint_ms: fcp ? fcp.startTime : null, \
+        largest_contentful_paint_ms: lcp, \
+        lcp_supported: types.includes('largest-contentful-paint'), \
+        long_tasks_supported: types.includes('longtask'), \
+    }; \
+})()";
+
+/// `expression`, whose statements use `await` at their top level, as an
+/// async function called at once that returns its last expression
+/// statement's value, as a console does (Firefox's `script.evaluate` has no
+/// top-level await, nor has Chrome's `Runtime.evaluate`). A last statement that is a
+/// declaration or a block returns nothing. No line is added before the
+/// code, so an error's line is the expression's.
+pub fn with_top_level_await(expression: &str) -> String {
+    let code = expression.trim().trim_end_matches(';').trim_end();
+    let (head, last) = code.split_at(last_statement_start(code));
+    let blank = last.len() - last.trim_start().len();
+    let (head, last) = (&code[..head.len() + blank], last.trim_start());
+    const DECLARING: &[&str] = &[
+        "const ", "let ", "var ", "function", "class ", "if", "for", "while", "do", "switch",
+        "try", "return", "throw", "{",
+    ];
+    if DECLARING.iter().any(|keyword| last.starts_with(keyword)) {
+        return format!("(async () => {{ {code}\n}})()");
+    }
+    // The line break ends a comment closing the last line.
+    format!("(async () => {{ {head}return ({last}\n); }})()")
+}
+
+/// Where the last statement of `code` starts: after its last `;` or line
+/// break outside strings, brackets and comments, a line break only when the
+/// next line does not continue the statement (`.then(...)`, an operator).
+fn last_statement_start(code: &str) -> usize {
+    let bytes = code.as_bytes();
+    let (mut depth, mut start, mut at) = (0_i32, 0, 0);
+    while at < bytes.len() {
+        match bytes[at] {
+            quote @ (b'\'' | b'"' | b'`') => at = string_end(bytes, at, quote),
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at = code[at..].find('\n').map_or(bytes.len(), |n| at + n) - 1;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = code[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |n| at + n + 3);
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => start = at + 1,
+            b'\n' if depth == 0 && !continues(&code[at + 1..]) => start = at + 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    start
+}
+
+/// Where the string opening at `open` (with `quote`) ends.
+fn string_end(bytes: &[u8], open: usize, quote: u8) -> usize {
+    let mut at = open + 1;
+    while at < bytes.len() && bytes[at] != quote {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    at.min(bytes.len())
+}
+
+/// Whether a line starting `rest` continues the statement before it.
+fn continues(rest: &str) -> bool {
+    let next = rest.trim_start();
+    next.is_empty()
+        || next.starts_with([
+            '.', '?', ':', '+', '-', '*', '/', '%', '&', '|', '^', ',', '=', '<', '>', ')', ']',
+            '}',
+        ])
+}
+
+#[cfg(test)]
+mod tests {
+    /// ISSUE-43: an expression using `await` at its top level becomes an
+    /// async function returning its last expression statement, as a
+    /// console does; strings, brackets, comments and chained lines do not
+    /// split statements; a final declaration returns nothing.
+    #[test]
+    fn top_level_await_is_wrapped() {
+        let wrapped = |code: &str| with_top_level_await(code);
+        assert_eq!(
+            wrapped("await Promise.resolve(41) + 1"),
+            "(async () => { return (await Promise.resolve(41) + 1\n); })()"
+        );
+        assert_eq!(
+            wrapped("const r = await fetch('/a;b'); r.status;"),
+            "(async () => { const r = await fetch('/a;b'); return (r.status\n); })()"
+        );
+        assert_eq!(
+            wrapped("const r = await f({a: 1, b: [2; 3]})\nr.ok // done; really"),
+            "(async () => { const r = await f({a: 1, b: [2; 3]})\nreturn (r.ok // done; really\n); })()"
+        );
+        assert_eq!(
+            wrapped("await fetch(x)\n  .then(r => r.status)"),
+            "(async () => { return (await fetch(x)\n  .then(r => r.status)\n); })()"
+        );
+        assert_eq!(
+            wrapped("await 1; const z = `a;${1}`;"),
+            "(async () => { await 1; const z = `a;${1}`\n})()"
+        );
+    }
+
+    use super::*;
+
+    /// The argument of `resolve(..)` in `expression`, parsed back as JSON.
+    fn embedded_selector(expression: &str) -> String {
+        let call = "const el = resolve(";
+        let start = expression.find(call).unwrap() + call.len();
+        let mut values = serde_json::Deserializer::from_str(&expression[start..]).into_iter();
+        let selector: String = values.next().unwrap().unwrap();
+        // The literal must end right where the call does.
+        assert!(expression[start + values.byte_offset()..].starts_with(");"));
+        selector
+    }
+
+    /// SEC-06: Selectors cannot break out of the JavaScript string.
+    #[test]
+    fn selector_is_embedded_as_one_json_string() {
+        // Given a selector crafted to close the string and run code
+        let selector = r#"a\"); window.__pwned = 1; (""#;
+        // When each snippet embeds it
+        for expression in [
+            scroll_into_view(selector),
+            click_point(selector),
+            prepare_fill(selector, selector, FillMode::Replace),
+            fill_result(selector, selector, FillMode::Replace),
+        ] {
+            // Then it is one JSON string literal that parses back to the original
+            assert_eq!(embedded_selector(&expression), selector, "{expression}");
+        }
+    }
+
+    /// AUD-IN-27: inspect_dom searches and cuts in the page; the query
+    /// reaches JavaScript as one string literal.
+    #[test]
+    fn dom_query_cuts_in_the_page() {
+        let query = r#"a"); window.__pwned = 1; ("#;
+        let expression = dom_query(Some(query), 10, 20);
+        assert!(expression.contains("outerHTML"), "{expression}");
+        assert!(expression.contains(&string_literal(query)), "{expression}");
+        assert!(
+            expression.contains(&DOM_MAX_CHARS.to_string()),
+            "{expression}"
+        );
+        assert!(dom_query(None, 1, 1).contains("const query = null;"));
+    }
+
+    /// AUD-IN-24: the serialized document includes open shadow roots
+    /// (`getHTML` with `shadowRoots`) and same-origin iframes, and counts
+    /// the iframes it cannot read.
+    #[test]
+    fn dom_query_includes_shadow_roots_and_frames() {
+        let expression = dom_query(None, 1, 1);
+        assert!(
+            expression.contains("getHTML({ shadowRoots: roots })"),
+            "{expression}"
+        );
+        assert!(expression.contains("contentDocument"), "{expression}");
+        assert!(expression.contains("<!-- iframe "), "{expression}");
+        assert!(expression.contains("skipped_frames"), "{expression}");
+    }
+
+    /// AUD-IN-11: `change` comes from the browser when the field loses
+    /// focus; in a window without focus (no blur ever comes: Firefox
+    /// headless) the check fires it for a field whose value changed.
+    #[test]
+    fn fill_fires_change_when_the_value_changed() {
+        let prepare = prepare_fill("#q", "x", FillMode::Replace);
+        assert!(
+            prepare.contains(&format!("el[{FILL_BEFORE}] = ")),
+            "{prepare}"
+        );
+        let check = fill_result("#q", "x", FillMode::Replace);
+        assert!(check.contains(&format!("el[{FILL_BEFORE}]")), "{check}");
+        assert!(
+            check.contains("new Event('change', { bubbles: true })"),
+            "{check}"
+        );
+        assert!(
+            check.contains("!el.ownerDocument.hasFocus() && value !== before"),
+            "{check}"
+        );
+    }
+
+    /// ISSUE-3: every element snippet resolves its selector through the
+    /// piercing resolver: `>>>` descends into an open shadow root or a
+    /// same-origin iframe's document, and anything else throws naming it.
+    #[test]
+    fn element_snippets_pierce_shadow_roots_and_frames() {
+        // Given the snippets of every element tool
+        let wanted = WaitConditions {
+            text: None,
+            text_gone: None,
+            selector: Some("#fr >>> #b"),
+            state: "visible",
+            url: None,
+        };
+        for expression in [
+            scroll_into_view("#a"),
+            click_point("#a"),
+            prepare_fill("#a", "x", FillMode::Replace),
+            fill_result("#a", "x", FillMode::Replace),
+            wait_check(&wanted),
+        ] {
+            // Then each declares the resolver and none queries the document directly
+            assert!(expression.contains(RESOLVE), "{expression}");
+            assert!(
+                !expression.contains("document.querySelector("),
+                "{expression}"
+            );
+        }
+        // And fields are recognised by their own window's classes (an
+        // iframe's input is not an instance of the top window's)
+        for expression in [
+            prepare_fill("#a", "x", FillMode::Replace),
+            fill_result("#a", "x", FillMode::Replace),
+        ] {
+            assert!(expression.contains("const W = el.ownerDocument.defaultView;"));
+            assert!(!expression.contains("instanceof HTML"), "{expression}");
+        }
+        assert!(RESOLVE.contains("target.split('>>>')"));
+        assert!(RESOLVE.contains("el.shadowRoot") && RESOLVE.contains("el.contentDocument"));
+        assert!(RESOLVE.contains("is neither an open shadow host nor a same-origin iframe"));
+        assert_eq!(PIERCE, ">>>");
+    }
+
+    /// ISSUE-4: a ref from `snapshot` is told from CSS and resolves through
+    /// the page's ref map, the one `snapshot` fills.
+    #[test]
+    fn refs_resolve_through_the_snapshot_map() {
+        for selector in ["e1", "e12", " e305 "] {
+            assert!(is_ref(selector), "{selector}");
+        }
+        for selector in ["e", "em", "#e12", "e12 > a", "e1-2", "button"] {
+            assert!(!is_ref(selector), "{selector}");
+        }
+        assert!(RESOLVE.contains("found.isConnected"));
+        assert!(ref_hint("e3").contains("take a new snapshot"));
+        assert_eq!(ref_hint("#e3"), "");
+    }
+
+    /// ISSUE-3: a click inside iframes is checked in each document up to
+    /// the top window, whose coordinates it returns.
+    #[test]
+    fn click_point_climbs_out_of_frames() {
+        let expression = click_point("#fr >>> #b");
+        assert!(
+            expression.contains("while (win.frameElement)"),
+            "{expression}"
+        );
+        assert!(expression.contains("frame.clientLeft"), "{expression}");
+        assert!(
+            expression.contains("const root = el.getRootNode();")
+                && expression.contains("root.elementFromPoint(x, y)"),
+            "{expression}"
+        );
+        assert!(expression.contains("over !== frame"), "{expression}");
+    }
+
+    /// ISSUE-2: wait_for's values reach JavaScript as JSON literals (`null`
+    /// when not checked), and its text covers shadow roots and iframes.
+    #[test]
+    fn wait_check_embeds_values_as_literals() {
+        // Given a text crafted to close the string, and no selector
+        let text = r#"x", gone = 1; window.__pwned = 1; ""#;
+        let wanted = WaitConditions {
+            text: Some(text),
+            text_gone: None,
+            selector: None,
+            state: "visible",
+            url: Some("/home"),
+        };
+        // When the check is built
+        let expression = wait_check(&wanted);
+        // Then the text parses back whole and the rest are literals
+        assert_eq!(embedded_text(&expression), text);
+        assert!(
+            expression
+                .contains(", gone = null, selector = null, state = \"visible\", url = \"/home\";"),
+            "{expression}"
+        );
+        assert!(expression.contains("e.shadowRoot"), "{expression}");
+        assert!(expression.contains("contentDocument"), "{expression}");
+    }
+
+    /// The `const text = <literal>;` of a fill snippet, parsed back as JSON.
+    fn embedded_text(expression: &str) -> String {
+        let start = expression.find("const text = ").unwrap() + "const text = ".len();
+        let mut values = serde_json::Deserializer::from_str(&expression[start..]).into_iter();
+        values.next().unwrap().unwrap()
+    }
+
+    /// FIX-07 / AUD-IN-08: fill_input empties the field it focused, and
+    /// the text reaches JavaScript as one string literal.
+    /// ISSUE-30: the drop point is measured without scrolling; Firefox's
+    /// native dragstart is cancelled and the drag replayed along the path,
+    /// dropping only where dragover was cancelled.
+    #[test]
+    fn drop_snippets() {
+        let point = drop_point("#to");
+        assert!(!point.contains("scrollIntoView"), "{point}");
+        assert!(point.contains("return { status: 'outside' }"), "{point}");
+        assert!(DRAG_ARM.contains("e.preventDefault(); e.stopImmediatePropagation();"));
+        let html5 = html5_drag(&[(1.0, 2.0), (3.0, 4.0)], 40);
+        assert!(html5.contains("path = [[1.0,2.0],[3.0,4.0]]"), "{html5}");
+        assert!(
+            html5.contains("dropped = !fire(node, 'dragover', point)"),
+            "{html5}"
+        );
+        assert!(html5.contains("setTimeout(resolve, 40)"), "{html5}");
+    }
+
+    /// ISSUE-33: the box of an element to capture is scrolled into view,
+    /// offset by the frames it is in and given in document coordinates.
+    #[test]
+    fn element_box_is_in_document_coordinates() {
+        let expression = element_box("#chart");
+        assert!(expression.contains("el.scrollIntoView("), "{expression}");
+        assert!(
+            expression.contains("while (w.frameElement)"),
+            "{expression}"
+        );
+        assert!(expression.contains("x += w.scrollX"), "{expression}");
+    }
+
+    /// ISSUE-89: nothing is scrolled for an element that is hidden or
+    /// outside the page; otherwise the scroll positions are kept first,
+    /// for RESTORE_SCROLL to put them back after the capture, and a box
+    /// partly outside the page is cut to it.
+    #[test]
+    fn element_box_keeps_the_scroll_to_restore() {
+        let expression = element_box("#chart");
+        let at = |text: &str| {
+            expression
+                .find(text)
+                .unwrap_or_else(|| panic!("{text}: {expression}"))
+        };
+        assert!(at("status: 'hidden'") < at("el.scrollIntoView("));
+        assert!(at(SCROLL_KEY) < at("el.scrollIntoView("));
+        // The windows are kept first, whatever the number of boxes
+        assert!(at("saved.push([w, w.scrollX") < at("kept < 50"));
+        // An element still outside once scrolled to is refused, the scroll
+        // put back (one in a scrolled box was refused before scrolling)
+        let (scrolled, outside) = (at("el.scrollIntoView("), at("status: 'outside'"));
+        assert!(scrolled < outside);
+        assert!(
+            expression[scrolled..outside]
+                .contains("node.scrollTo({ left, top, behavior: 'instant' })")
+        );
+        // Put back at once, whatever the page's scroll-behavior
+        assert!(RESTORE_SCROLL.contains("behavior: 'instant'"));
+        // The page's bounds are those of a full-page capture
+        assert!(expression.contains("body.scrollWidth"));
+        assert!(expression.contains("cut: "), "{expression}");
+        assert!(RESTORE_SCROLL.contains(SCROLL_KEY) && RESTORE_SCROLL.contains("scrollTo("));
+    }
+
+    /// ISSUE-38: date, time, range and colour inputs get their value set
+    /// (typing goes into their segments or does nothing), checked against
+    /// the format each expects.
+    #[test]
+    fn valued_inputs_are_set_not_typed() {
+        let prepare = prepare_fill("#d", "2026-10-31", FillMode::Replace);
+        assert!(
+            prepare.contains("const VALUED = { date: 'YYYY-MM-DD'"),
+            "{prepare}"
+        );
+        assert!(prepare.contains("setValue.call(el, text);"), "{prepare}");
+        // A refused value leaves the old one in place
+        assert!(
+            prepare
+                .contains("{ setValue.call(el, before); return { status: 'rejected', format }; }"),
+            "{prepare}"
+        );
+        assert!(
+            prepare.contains("return { status: 'rejected', format };"),
+            "{prepare}"
+        );
+        assert!(
+            prepare
+                .contains("return { status: 'set', matches, value: matches ? null : el.value };"),
+            "{prepare}"
+        );
+        assert!(
+            !prepare.contains("'number', 'date'"),
+            "dates are no longer typed: {prepare}"
+        );
+    }
+
+    /// ISSUE-37: the click check says whether the control is disabled
+    /// (natively, through a disabled fieldset, or inside a disabled button):
+    /// its click handler would never run.
+    #[test]
+    fn click_check_reports_disabled_controls() {
+        let expression = click_point("#b");
+        assert!(
+            expression.contains(
+                "const disabled = el.matches(':disabled') || !!el.closest('button:disabled');"
+            ),
+            "{expression}"
+        );
+        assert!(
+            expression.contains("return { status: 'ok', x, y, disabled };"),
+            "{expression}"
+        );
+    }
+
+    /// ISSUE-24: the click check accepts the control's own label (or the
+    /// element its aria-labelledby names) at the click point: clicking a
+    /// label clicks its control.
+    #[test]
+    fn a_control_may_be_clicked_through_its_label() {
+        let expression = click_point("#sw");
+        assert!(expression.contains("el.labels"), "{expression}");
+        assert!(expression.contains("aria-labelledby"), "{expression}");
+        assert!(expression.contains("!labelOf(hit)"), "{expression}");
+    }
+
+    /// ISSUE-27: a frame selector (`f2e5`, `f2 >>> css`) resolves only in
+    /// the document the server marked as that frame, without its prefix;
+    /// elsewhere it names nothing. `f2-x` stays a custom element tag.
+    #[test]
+    fn frame_selectors_resolve_only_in_their_frame() {
+        assert!(
+            RESOLVE.contains(r"/^\s*f(\d+)(?:\s*>>>\s*([\s\S]*\S)|(e\d+))?\s*$/"),
+            "{RESOLVE}"
+        );
+        assert!(RESOLVE.contains("if (String(window[Symbol.for('browser-control-mcp.frame')]) !== framed[1] || !(framed[2] || framed[3])) return null;"), "{RESOLVE}");
+        assert_eq!(
+            frame_mark(3),
+            "window[Symbol.for('browser-control-mcp.frame')] = 3"
+        );
+        assert!(ref_hint("f2e5").contains("take a new snapshot"));
+        assert!(ref_hint("f2-x").is_empty());
+    }
+
+    /// ISSUE-27: the iframe of a ref is scrolled into view only when asked
+    /// (a snapshot moves nothing), and its content origin includes its
+    /// border and padding.
+    #[test]
+    fn frame_owner_and_origin() {
+        let quiet = frame_owner("e3", false, ".contentWindow");
+        assert!(quiet.contains("const el = resolve(\"e3\")"), "{quiet}");
+        assert!(quiet.contains("if (false) el.scrollIntoView("), "{quiet}");
+        assert!(quiet.ends_with("return el.contentWindow; })()"), "{quiet}");
+        assert!(frame_owner("e3", true, "").contains("if (true) el.scrollIntoView("));
+        let origin = frame_origin("e3");
+        assert!(
+            origin.contains("el.clientLeft + parseFloat(style.paddingLeft)"),
+            "{origin}"
+        );
+        assert!(origin.contains("while (win.frameElement)"), "{origin}");
+    }
+
+    /// ISSUE-35: before an element is focused for typing, each iframe it
+    /// is in is focused in its parent, so the top document's focus leads
+    /// to it (Firefox sends keys to the top document's focused element).
+    #[test]
+    fn typing_focuses_the_frames_first() {
+        for expression in [
+            focus("#fr >>> #q"),
+            prepare_fill("#fr >>> #q", "x", FillMode::Replace),
+        ] {
+            assert!(
+                expression.contains("w.frameElement.focus()"),
+                "{expression}"
+            );
+        }
+    }
+
+    /// ISSUE-81: an editable element whose lines are blocks (Enter makes a
+    /// `<div>`: its text content "ab" for "a\nb" typed) matches by its
+    /// rendered lines too; it was reported as reformatted.
+    #[test]
+    fn editable_lines_match_the_text() {
+        let check = fill_result("#ce", "a\nb", FillMode::Replace);
+        let matching = "const matches = value === expected || lines === expected;";
+        assert!(check.contains(matching), "{check}");
+    }
+
+    /// ISSUE-81: the preparation says whether the field takes several
+    /// lines (a textarea or contenteditable), where a newline is Enter.
+    #[test]
+    fn multiline_fields_are_said() {
+        let prepare = prepare_fill("#t", "a", FillMode::Replace);
+        assert!(
+            prepare.contains("multiline: !(el instanceof W.HTMLInputElement)"),
+            "{prepare}"
+        );
+    }
+
+    /// ISSUE-34: a contenteditable element also gets the keys after the
+    /// range (an editor may put its own selection back, as CodeMirror 6
+    /// does on Firefox); a form field gets none.
+    #[test]
+    fn contenteditable_elements_get_the_keys_too() {
+        let prepare = prepare_fill("#rich", "x", FillMode::Replace);
+        assert!(
+            prepare.contains("return { status: 'ready', prefix, keys: field ? [] : keys, multiline: !(el instanceof W.HTMLInputElement) };"),
+            "{prepare}"
+        );
+    }
+
+    /// ISSUE-28: an editor that is neither a field nor contenteditable but
+    /// has an EditContext (Monaco) or a focusable text role is focused and
+    /// gets the keys that select its content (or move to its end) before
+    /// the text is typed; its content cannot be read back, so the result
+    /// says it was not checked.
+    #[test]
+    fn custom_editors_get_keys_and_no_check() {
+        let prepare = prepare_fill("e12", "x", FillMode::Replace);
+        assert!(prepare.contains("e.editContext"), "{prepare}");
+        // An editor without a visible box gets a click on its container first
+        assert!(prepare.contains("click: host"), "{prepare}");
+        assert!(prepare.contains("return !sized;"), "{prepare}");
+        assert!(
+            prepare.contains("if (!field && !el.isContentEditable && !custom)"),
+            "{prepare}"
+        );
+        assert!(
+            prepare.contains(
+                "const keys = append ? [{ key: mac ? 'ArrowDown' : 'End', modifiers: [mod] }]"
+            ),
+            "{prepare}"
+        );
+        assert!(
+            prepare.contains("return { status: 'ready', prefix: '', click: host, keys };"),
+            "{prepare}"
+        );
+        let result = fill_result("e12", "x", FillMode::Replace);
+        assert!(
+            result.contains("if (custom) return { status: 'done', unchecked: true, append };"),
+            "{result}"
+        );
+    }
+
+    /// ISSUE-32: in append mode nothing is cleared: the caret goes to the
+    /// end of the field (or of the last text of a contenteditable element)
+    /// and the result expects the old content followed by the text.
+    #[test]
+    fn append_types_after_the_content() {
+        let prepare = prepare_fill("#q", "x", FillMode::Append);
+        assert!(prepare.contains("const append = true;"), "{prepare}");
+        assert!(
+            prepare.contains("el.setSelectionRange(el.value.length, el.value.length)"),
+            "{prepare}"
+        );
+        assert!(prepare.contains("createTreeWalker(el, 4)"), "{prepare}");
+        // A field without a caret (number, email, date) is retyped whole
+        assert!(
+            prepare.contains("catch (e) { kept = false; prefix = el.value; }"),
+            "{prepare}"
+        );
+        let replace = prepare_fill("#q", "x", FillMode::Replace);
+        assert!(replace.contains("const append = false;"), "{replace}");
+        let result = fill_result("#q", "x", FillMode::Append);
+        assert!(
+            result.contains("const expected = append ? (before || '') + text : text;"),
+            "{result}"
+        );
+        assert_eq!(embedded_text(&prepare), "x");
+    }
+
+    /// ISSUE-23: a contenteditable element is not emptied through its DOM
+    /// (rich text editors keep their own model of it): its contents are
+    /// selected so the first typed key replaces them, and an empty text
+    /// deletes them through the editing commands; the result is read
+    /// without the editors' zero-width placeholders.
+    #[test]
+    fn rich_text_editors_keep_their_model() {
+        let prepare = prepare_fill("#rich", "x", FillMode::Replace);
+        assert!(!prepare.contains("el.textContent = ''"), "{prepare}");
+        assert!(
+            prepare.contains("range.selectNodeContents(el)"),
+            "{prepare}"
+        );
+        assert!(prepare.contains("execCommand('delete')"), "{prepare}");
+        let result = fill_result("#rich", "x", FillMode::Replace);
+        assert!(result.contains("\\uFEFF"), "{result}");
+    }
+
+    #[test]
+    fn fill_input_replaces_value() {
+        let text = r#"x"; window.__pwned = 1; ""#;
+        let expression = prepare_fill("#q", text, FillMode::Replace);
+        assert!(expression.contains("el.focus()"));
+        assert!(
+            expression.contains("value.set.call(el, '')"),
+            "{expression}"
+        );
+        assert!(
+            expression.contains("el.getRootNode().activeElement"),
+            "{expression}"
+        );
+        assert_eq!(embedded_text(&expression), text);
+        assert_eq!(
+            embedded_text(&fill_result("#q", text, FillMode::Replace)),
+            text
+        );
+    }
+}
