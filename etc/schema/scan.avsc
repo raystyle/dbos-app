@@ -1,0 +1,20 @@
+{
+  "type": "record",
+  "name": "scan_results",
+  "fields": [
+    { "name": "key", "type": "string" },
+    { "name": "value", "type": {
+      "type": "record",
+      "name": "scan_result",
+      "fields": [
+        { "name": "url", "type": "string" },
+        { "name": "status", "type": "long" },
+        { "name": "title", "type": "string" },
+        { "name": "rt_ms", "type": "double" },
+        { "name": "techs", "type": "string" },
+        { "name": "job_id", "type": "string" },
+        { "name": "workflow_id", "type": "string" }
+      ]
+    } }
+  ]
+}

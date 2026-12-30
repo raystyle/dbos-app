@@ -1,13 +1,12 @@
-"""px CLI 入口：submit / jobs / watch / fetch / analyze / csv / query。
+"""px CLI 入口：submit / jobs / watch / stream / analyze / csv。
 
 用法:
   px submit <urls.txt> [--rate N] [--tech|--rt|--ip|--tls|--cdn]
   px jobs [N]
   px watch <workflow-id>
-  px fetch <prefix> [dir]        # R2 直取 → 本地文件 + 分析速览
-  px analyze <prefix>            # Polars 分析（状态/技术栈/响应时间）
-  px csv <prefix> <out.csv>
-  px query <prefix> <expr>        # Polars 筛选，如 "status == 200"
+  px stream [--offset N]        # 热层：scan-results 流订阅
+  px analyze [--offset N]      # Polars 分析流内记录（状态/技术栈/分位）
+  px csv <out.csv> [--offset N]
 """
 from __future__ import annotations
 
@@ -15,8 +14,9 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import analyze as az
-from . import remote
+import polars as pl
+
+from . import remote, stream
 
 
 def cmd_submit(a):
@@ -25,9 +25,9 @@ def cmd_submit(a):
     if not targets:
         sys.exit("输入无目标")
     extras = [k for k in ("tech", "response-time", "ip", "tls", "cdn")
-               if getattr(a, k.replace("-", "_"))]
+              if getattr(a, k.replace("-", "_"))]
     print(remote.submit(targets, rate=a.rate, extras=extras))
-    print(f"==> 已投递 {len(targets)} 目标（px jobs 查进度）")
+    print(f"==> 已投递 {len(targets)} 目标（px jobs 查进度 / px watch 等终态）")
 
 
 def cmd_jobs(a):
@@ -40,55 +40,50 @@ def cmd_watch(a):
     st = remote.watch(a.id, on_tick=lambda s: print(".", end="", flush=True))
     print()
     if st == "SUCCESS":
-        prefix = _wf_prefix(a.id)
-        print(f"SUCCESS ✓ → px analyze {prefix}")
+        print("SUCCESS ✓ → px stream 看结果 / px analyze 分析")
 
 
-def _wf_prefix(wf_id: str) -> str:
-    """workflow_id → R2 scan/ 前缀（sanitize 判例：':' 全部 → '_'，含首段）。"""
-    return wf_id.replace(":", "_")
-
-
-def cmd_fetch(a):
-    from . import r2
-
-    out_dir = Path(a.dir or "px-data")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    prefix = a.prefix if a.prefix.startswith("scan_") else _wf_prefix(a.prefix)
-    n = 0
-    for key in r2.list_keys(f"scan/{prefix}"):
-        dest = out_dir / Path(key).name
-        r2.download(key, dest)
-        print(f"  {dest}")
-        n += 1
-    if not n:
-        sys.exit(f"scan/{prefix}* 无产物")
-    for f in sorted(out_dir.glob("*.analysis.json")):
-        print(f"\n=== {f.name} ===")
-        print(f.read_text())
+def cmd_stream(a):
+    records = stream.consume(fetch_offset=a.offset or 0)
+    if not records:
+        sys.exit("流内暂无记录（px jobs 确认任务完成）")
+    df = stream.to_polars(records)
+    print(df)
 
 
 def cmd_analyze(a):
-    prefix = a.prefix if a.prefix.startswith("scan_") else _wf_prefix(a.prefix)
-    az.analyze(az.fetch_df(prefix))
+    records = stream.consume(fetch_offset=a.offset or 0)
+    if not records:
+        sys.exit("流内暂无记录")
+    df = stream.to_polars(records)
+    print(f"== 共 {df.height} 行 ==")
+    print("\n[状态码分布]")
+    print(df.group_by("status").len().sort("len", descending=True))
+    print("\n[技术栈 top 15]")
+    tech = (
+        df.with_columns(pl.col("techs").str.split(",").alias("t"))
+        .explode("t")
+        .with_columns(pl.col("t").str.strip_chars().alias("t"))
+        .filter(pl.col("t") != "")
+        .group_by("t").len().sort("len", descending=True).head(15)
+    )
+    print(tech)
+    if (df["rt_ms"] > 0).any():
+        print("\n[响应时间 ms]")
+        print(df.filter(pl.col("rt_ms") > 0).select(
+            pl.col("rt_ms").min().alias("min"),
+            pl.col("rt_ms").median().alias("p50"),
+            pl.col("rt_ms").quantile(0.9).alias("p90"),
+            pl.col("rt_ms").max().alias("max"),
+        ))
 
 
 def cmd_csv(a):
-    df = az.fetch_df(a.prefix if a.prefix.startswith("scan_") else _wf_prefix(a.prefix))
-    df.write_csv(a.out)
-    print(f"==> {df.height} 行 → {a.out}")
-
-
-def cmd_query(a):
-    import polars as pl
-
-    prefix = a.prefix if a.prefix.startswith("scan_") else _wf_prefix(a.prefix)
-    df = az.fetch_df(prefix)
-    try:
-        expr = eval(a.expr, {"pl": pl})  # noqa: S307（本机受信输入）
-    except Exception as e:
-        sys.exit(f"表达式错误: {e}")
-    print(df.filter(expr))
+    records = stream.consume(fetch_offset=a.offset or 0)
+    if not records:
+        sys.exit("流内暂无记录")
+    stream.to_polars(records).write_csv(a.out)
+    print(f"==> {len(records)} 行 → {a.out}")
 
 
 def main(argv=None):
@@ -112,24 +107,18 @@ def main(argv=None):
     w.add_argument("id")
     w.set_defaults(fn=cmd_watch)
 
-    f = sub.add_parser("fetch", help="R2 直取产物")
-    f.add_argument("prefix")
-    f.add_argument("dir", nargs="?")
-    f.set_defaults(fn=cmd_fetch)
+    st = sub.add_parser("stream", help="scan-results 流订阅")
+    st.add_argument("--offset", type=int, default=0)
+    st.set_defaults(fn=cmd_stream)
 
-    an = sub.add_parser("analyze", help="Polars 分析")
-    an.add_argument("prefix")
+    an = sub.add_parser("analyze", help="Polars 分析流内记录")
+    an.add_argument("--offset", type=int, default=0)
     an.set_defaults(fn=cmd_analyze)
 
     c = sub.add_parser("csv", help="导出 CSV")
-    c.add_argument("prefix")
     c.add_argument("out")
+    c.add_argument("--offset", type=int, default=0)
     c.set_defaults(fn=cmd_csv)
-
-    q = sub.add_parser("query", help="Polars 筛选")
-    q.add_argument("prefix")
-    q.add_argument("expr")
-    q.set_defaults(fn=cmd_query)
 
     a = p.parse_args(argv)
     a.fn(a)

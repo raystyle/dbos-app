@@ -8537,7 +8537,6 @@ name = "worker-scan"
 version = "0.1.0"
 dependencies = [
  "dbos",
- "object_store 0.14.3",
  "serde",
  "serde_json",
  "sha2 0.10.9",

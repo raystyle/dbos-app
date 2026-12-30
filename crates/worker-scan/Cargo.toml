@@ -1,6 +1,6 @@
 [package]
 name = "worker-scan"
-description = "httpx 批量探测 worker：DBOS 持久分块扫描（走代理池），结果 R2 归档 + 回执 topic"
+description = "httpx 批量探测 worker：DBOS 持久分块扫描（强制代理），结果 Avro 流入 scan-results topic（Nisshi→Basin 三温度层）+ 回执"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 worker-core = { path = "../worker-core" }
 dbos = "=0.7.0"
-object_store = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

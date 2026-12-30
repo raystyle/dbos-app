@@ -25,8 +25,9 @@ use worker_core::r2::build_store;
 const APP_NAME: &str = "worker-scan";
 const INPUT_TOPIC: &str = "scan";
 const OUTPUT_TOPIC: &str = "scan-done";
+/// 数据流 topic（Avro；Nisshi 校验 → Basin Iceberg 冷层）
+const DATA_TOPIC: &str = "scan-results";
 const ID_PREFIX: &str = "scan";
-const R2_PREFIX: &str = "scan";
 /// 每块目标数：一次 httpx 批的粒度（=检查点粒度）
 const CHUNK: usize = 100;
 /// httpx 二进制（workers 镜像内）
@@ -65,18 +66,16 @@ struct BatchInput {
     jobs: Vec<ScanJob>,
 }
 
-/// 回执：每 job 一条（存活行 + 归档位置 + 分析汇总）
+/// 回执：每 job 一条（控制面元数据，scan-done topic JSON）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScanReceipt {
     job_id: String,
     total: usize,
     alive: usize,
-    result_key: String,
-    /// 分析 key（R2，JSON）
-    analysis_key: String,
-    /// 汇总速览（完整版在 analysis_key）
+    /// 数据流：scan-results topic（Avro；冷层经 Nisshi 自动入 Basin）
+    data_topic: String,
+    /// 汇总（回执即携带）
     summary: ScanSummary,
-    presigned_url: String,
     workflow_id: String,
     duration_secs: u64,
 }
@@ -124,26 +123,31 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
             chunk_results.extend(out);
         }
 
-        // 合并归档 R2 + 分析 + 回执（step：幂等覆盖写）
+        // 合并 → Avro 流（三温度层）+ 回执（step：幂等重放安全）
+        // 数据产品判例（用户裁定 2026-12-30）：**Kafka 流（Avro）非 R2 文件**
+        // ——结果逐行入 `scan-results` topic（热层），Nisshi 自动入 Basin
+        // Iceberg（冷层 Parquet），Quickwit 可索引（温层）。本机订阅流或
+        // Iceberg 快照读。回执（scan-done）是控制面元数据，保持 JSON。
         let total = job.targets.len();
-        let alive = chunk_results.iter().filter(|l| !l.trim().is_empty()).count();
-        let result_key = format!("{}/{}.txt", prefix_for(&wf_id, ji), job_id);
-        let body = chunk_results.join("\n") + "\n";
-        let analysis_key = format!("{}/{}.analysis.json", prefix_for(&wf_id, ji), job_id);
+        let rows: Vec<ScanRow> = chunk_results
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| ScanRow::parse(l, &job_id, &wf_id))
+            .collect();
+        let alive = rows.len();
+        let summary = summarize(&rows);
         let receipts = {
-            let key2 = result_key.clone();
-            let akey2 = analysis_key.clone();
-            let body2 = body.clone();
+            let rows2 = rows.clone();
             let wf2 = wf_id.clone();
+            let job2 = job_id.clone();
             let (t, a) = (total, alive);
             let dur = started.elapsed().as_secs();
             dbos::step::<ScanReceipt, ScanError, _, _>("archive", move || {
-                let key = key2.clone();
-                let akey = akey2.clone();
-                let b = body2.clone();
+                let r = rows2.clone();
                 let w = wf2.clone();
+                let j = job2.clone();
                 async move {
-                    archive_and_receipt(key, akey, b, t, a, w, dur)
+                    archive_and_receipt(r, t, a, w, j, dur)
                         .await
                         .map_err(dbos::Error::Application)
                 }
@@ -153,11 +157,6 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         all_receipts.push(receipts);
     }
     Ok(all_receipts)
-}
-
-fn prefix_for(wf_id: &str, job: usize) -> String {
-    // R2 前缀：scan/<wf>-job<N>——同任务幂等覆盖
-    format!("{}/{}-job{job}", R2_PREFIX, sanitize(wf_id))
 }
 
 /// 一次 httpx 批：写临时目标文件 → 子进程（-rl 限速 -proxy 代理）→ 输出行
@@ -270,110 +269,74 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-async fn archive_and_receipt(
-    result_key: String,
-    analysis_key: String,
-    body: String,
-    total: usize,
-    alive: usize,
-    wf_id: String,
-    duration_secs: u64,
-) -> Result<ScanReceipt, ScanError> {
-    use object_store::{ObjectStore, ObjectStoreExt};
-    let cfg = R2Config::from_env().map_err(|e| ScanError::Io(e.to_string()))?;
-    let store = build_store(&cfg).map_err(|e| ScanError::Upload(e.to_string()))?;
-    let location = object_store::path::Path::from(result_key.as_str());
-    store
-        .put(&location, body.clone().into())
-        .await
-        .map_err(|e| ScanError::Upload(format!("{result_key}: {e}")))?;
-
-    // —— 数据分析：结果行 → 汇总统计（随任务产出，Polars/人可直读）——
-    let summary = analyze(&body);
-    let analysis_json = serde_json::to_string_pretty(&summary)
-        .map_err(|e| ScanError::Io(format!("analysis 序列化: {e}")))?;
-    let aloc = object_store::path::Path::from(analysis_key.as_str());
-    store
-        .put(&aloc, analysis_json.clone().into())
-        .await
-        .map_err(|e| ScanError::Upload(format!("{analysis_key}: {e}")))?;
-
-    let broker =
-        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-    let job_id = result_key.rsplit('/').next().unwrap_or("scan").to_owned();
-    let receipt = ScanReceipt {
-        job_id: job_id.clone(),
-        total,
-        alive,
-        analysis_key: analysis_key.clone(),
-        summary: summary.clone(),
-        presigned_url: String::new(),
-        result_key: result_key.clone(),
-        workflow_id: wf_id.clone(),
-        duration_secs,
-    };
-    produce_json(
-        &broker,
-        OUTPUT_TOPIC,
-        0,
-        vec![(Some(job_id), serde_json::to_value(&receipt).unwrap())],
-    )
-    .await
-    .map_err(|e| ScanError::Kafka(e.to_string()))?;
-
-    let link = worker_core::r2::presign_get(&store, &result_key, std::time::Duration::from_secs(7 * 24 * 3600))
-        .await
-        .map_err(|e| ScanError::Upload(e.to_string()))?;
-    Ok(ScanReceipt { presigned_url: link.to_string(), ..receipt })
+/// 结构化结果行（入流单元；解析一次定形——消费侧零解析）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScanRow {
+    url: String,
+    status: i64,
+    title: String,
+    rt_ms: f64,
+    techs: String,
+    job_id: String,
+    workflow_id: String,
 }
 
-/// httpx 响应时间字段两种单位（"821.654023ms" / "1.328358445s"）→ 毫秒。
-fn parse_time_ms(f: &str) -> Option<f64> {
-    f.strip_suffix("ms")
-        .and_then(|t| t.parse::<f64>().ok())
-        .or_else(|| f.strip_suffix('s').and_then(|t| t.parse::<f64>().ok()).map(|s| s * 1000.0))
-}
-
-/// 结果行解析汇总。行形（ANSI 已剥）：
-/// `https://url [200] [Title] [821.654023ms] [Tech1,Tech2]`
-/// —— 方括号按位置语义取：第 1 个=状态码，其后 title/rt/tech 按内容识别。
-fn analyze(body: &str) -> ScanSummary {
-    let mut s = ScanSummary::default();
-    let mut times: Vec<f64> = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // 括号段提取
-        let mut fields: Vec<String> = Vec::new();
-        let mut depth = 0;
-        let mut cur = String::new();
-        for c in line.chars() {
-            match c {
-                '[' => {
-                    depth += 1;
-                    cur.clear();
-                }
-                ']' if depth > 0 => {
-                    depth -= 1;
-                    fields.push(cur.clone());
-                }
-                _ if depth > 0 => cur.push(c),
-                _ => {}
+impl ScanRow {
+    /// httpx 行（ANSI 已剥）→ 结构化行。字段全非空（Basin Null 列判例：
+    /// 缺失 title=""、rt_ms=0.0=未测）。
+    fn parse(line: &str, job_id: &str, wf_id: &str) -> Self {
+        let url = line.split(" [").next().unwrap_or("").trim().to_owned();
+        let mut row = ScanRow {
+            url, status: 0, title: String::new(), rt_ms: 0.0,
+            techs: String::new(),
+            job_id: job_id.to_owned(), workflow_id: wf_id.to_owned(),
+        };
+        for f in bracket_fields(line) {
+            if f.chars().all(|c| c.is_ascii_digit()) && !f.is_empty() {
+                row.status = f.parse().unwrap_or(0);
+            } else if let Some(ms) = parse_time_ms(&f) {
+                row.rt_ms = ms;
+            } else if f.contains(',') || f.contains("HTTP") {
+                row.techs = f;
+            } else if row.title.is_empty() && !f.trim().is_empty() {
+                row.title = f;
             }
         }
-        for f in &fields {
-            if f.chars().all(|c| c.is_ascii_digit()) && !f.is_empty() {
-                *s.status_codes.entry(f.clone()).or_insert(0) += 1;
-            } else if let Some(ms) = parse_time_ms(f) {
-                times.push(ms);
-            } else if f.contains(',') || f.contains("HTTP") {
-                for tech in f.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    *s.techs.entry(tech.to_owned()).or_insert(0) += 1;
-                }
-            } else if !f.trim().is_empty() {
-                s.titled += 1;
+        row
+    }
+}
+
+/// 方括号段提取
+fn bracket_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut depth = 0;
+    let mut cur = String::new();
+    for c in line.chars() {
+        match c {
+            '[' => { depth += 1; cur.clear(); }
+            ']' if depth > 0 => { depth -= 1; fields.push(cur.clone()); }
+            _ if depth > 0 => cur.push(c),
+            _ => {}
+        }
+    }
+    fields
+}
+
+/// 汇总（回执携带）
+fn summarize(rows: &[ScanRow]) -> ScanSummary {
+    let mut s = ScanSummary::default();
+    let mut times: Vec<f64> = Vec::new();
+    for r in rows {
+        *s.status_codes.entry(r.status.to_string()).or_insert(0) += 1;
+        if !r.title.is_empty() {
+            s.titled += 1;
+        }
+        if r.rt_ms > 0.0 {
+            times.push(r.rt_ms);
+        }
+        if !r.techs.is_empty() {
+            for t in r.techs.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                *s.techs.entry(t.to_owned()).or_insert(0) += 1;
             }
         }
     }
@@ -385,10 +348,66 @@ fn analyze(body: &str) -> ScanSummary {
     s
 }
 
-fn sanitize(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-        .collect()
+async fn archive_and_receipt(
+    rows: Vec<ScanRow>,
+    total: usize,
+    alive: usize,
+    wf_id: String,
+    job_id: String,
+    duration_secs: u64,
+) -> Result<ScanReceipt, ScanError> {
+    let broker =
+        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
+
+    // —— 数据面：Avro 流（scan-results topic；Nisshi 校验+入 Basin Iceberg）——
+    let avsc = std::fs::read_to_string(
+        std::env::var("SCAN_AVSC").unwrap_or_else(|_| "/schema/scan.avsc".into()),
+    )
+    .map_err(|e| ScanError::Io(format!("read avsc: {e}")))?;
+    let records: Vec<(Option<String>, serde_json::Value)> = rows
+        .iter()
+        .map(|r| {
+            (
+                Some(r.job_id.clone()),
+                serde_json::json!({
+                    "url": r.url, "status": r.status, "title": r.title,
+                    "rt_ms": r.rt_ms, "techs": r.techs,
+                    "job_id": r.job_id, "workflow_id": r.workflow_id,
+                }),
+            )
+        })
+        .collect();
+    worker_core::avro::produce_avro(&broker, DATA_TOPIC, 0, &avsc, records)
+        .await
+        .map_err(|e| ScanError::Kafka(e.to_string()))?;
+
+    // —— 控制面：回执（scan-done topic JSON）——
+    let summary = summarize(&rows);
+    let receipt = ScanReceipt {
+        job_id: job_id.clone(),
+        total,
+        alive,
+        data_topic: DATA_TOPIC.to_owned(),
+        summary,
+        workflow_id: wf_id,
+        duration_secs,
+    };
+    produce_json(
+        &broker,
+        OUTPUT_TOPIC,
+        0,
+        vec![(Some(job_id), serde_json::to_value(&receipt).unwrap())],
+    )
+    .await
+    .map_err(|e| ScanError::Kafka(e.to_string()))?;
+    Ok(receipt)
+}
+
+/// httpx 响应时间字段两种单位（"821.654023ms" / "1.328358445s"）→ 毫秒。
+fn parse_time_ms(f: &str) -> Option<f64> {
+    f.strip_suffix("ms")
+        .and_then(|t| t.parse::<f64>().ok())
+        .or_else(|| f.strip_suffix('s').and_then(|t| t.parse::<f64>().ok()).map(|s| s * 1000.0))
 }
 
 fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
@@ -429,25 +448,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    fn rows(body: &str) -> Vec<ScanRow> {
+        body.lines().filter(|l| !l.trim().is_empty())
+            .map(|l| ScanRow::parse(l, "j", "w")).collect()
+    }
+
     #[test]
-    fn analyze_parses_status_tech_time() {
+    fn row_parse_status_tech_time() {
         let body = "\
 https://x.com [200] [X] [1.328358445s] [Cloudflare,HTTP/3,Arkose Labs]
 https://example.com [200] [Example Domain] [821.654023ms] [Cloudflare,HTTP/3]
 https://old.gov [403] [Forbidden]
 ";
-        let s = analyze(body);
-        assert_eq!(s.status_codes.get("200"), Some(&2));
-        assert_eq!(s.status_codes.get("403"), Some(&1));
-        assert_eq!(s.techs.get("Cloudflare"), Some(&2));
-        assert_eq!(s.techs.get("Arkose Labs"), Some(&1));
-        assert_eq!(s.titled, 3); // [X]/[Example Domain]/[Forbidden]（时间与技术除外）
-        let ms = s.response_ms.unwrap();
-        assert_eq!(ms[0], 1328.358445); // p50（round 半离零，两样本取上者）
+        let rs = rows(body);
+        assert_eq!(rs.len(), 3);
+        let x = &rs[0];
+        assert_eq!(x.url, "https://x.com");
+        assert_eq!(x.status, 200);
+        assert_eq!(x.title, "X");
+        assert_eq!(x.rt_ms, 1328.358445);
+        assert!(x.techs.contains("Arkose Labs"));
+        assert_eq!(rs[2].rt_ms, 0.0); // 未测=0 判例
     }
 
     #[test]
-    fn analyze_empty_is_default() {
-        assert!(analyze("").response_ms.is_none());
+    fn summarize_counts() {
+        let s = summarize(&rows(
+            "https://x.com [200] [X] [1.328358445s] [Cloudflare,HTTP/3]\nhttps://a.gov [403] [F]\n",
+        ));
+        assert_eq!(s.status_codes.get("200"), Some(&1));
+        assert_eq!(s.status_codes.get("403"), Some(&1));
+        assert_eq!(s.techs.get("Cloudflare"), Some(&1));
+        assert_eq!(s.titled, 2);
+        assert_eq!(s.response_ms.unwrap()[0], 1328.358445);
+    }
+
+    #[test]
+    fn summarize_empty_is_default() {
+        assert!(summarize(&[]).response_ms.is_none());
     }
 }
