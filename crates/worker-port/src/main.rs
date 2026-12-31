@@ -133,8 +133,9 @@ async fn scan_ports(input: BatchInput) -> dbos::Result<Vec<PortReceipt>, PortErr
             let proxy2 = proxy.clone();
             let job2 = job_id.clone();
             let wf2 = wf_id.clone();
-            let stat = dbos::step::<ChunkStat, PortError, _, _>(
+            let stat = dbos::step_with::<ChunkStat, PortError, _, _>(
                 &format!("port_chunk_{ji}_{hi}"),
+                worker_core::retry::display(),
                 move || {
                     let (h, ps, p, j, w) =
                         (host2.clone(), ports2.clone(), proxy2.clone(), job2.clone(), wf2.clone());

@@ -30,6 +30,28 @@ pub fn transient<E>() -> StepOptions<E> {
     }
 }
 
+/// 全 worker 通用的 Display 分类步选项：错误枚举（thiserror 形）
+/// 的 Display 串过消息分类器。
+/// 判例（R1 裁定 #5）：一次定义，全舰队 step_with 直接挂——
+/// `dbos::step_with(name, worker_core::retry::display::<MyError>(), body)`
+/// 注：消息子串是过渡形（R1 判例：终态应上移错误类型层，见 backlog）
+pub fn display<E>() -> StepOptions<E>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    StepOptions {
+        max_attempts: 5,
+        interval: Duration::from_secs(5),
+        backoff_rate: 2.0,
+        max_interval: Duration::from_secs(300),
+        ..Default::default()
+    }
+    .should_retry(|e: &dbos::Error<E>| match e {
+        dbos::Error::Application(app) => is_transient_msg(&app.to_string()),
+        _ => false,
+    })
+}
+
 /// 消息级瞬态分类（worker 错误 enum 是 kind+String 形，统一走消息匹配）
 pub fn is_transient_msg(msg: &str) -> bool {
     let s = msg.as_bytes();

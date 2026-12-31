@@ -143,8 +143,9 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
             let proxy2 = proxy.clone();
             let job2 = job_id.clone();
             let wf2 = wf_id.clone();
-            let stat = dbos::step::<parse::ChunkStat, ScanError, _, _>(
+            let stat = dbos::step_with::<parse::ChunkStat, ScanError, _, _>(
                 &format!("scan_chunk_{ji}_{ci}"),
+                worker_core::retry::display(),
                 move || {
                     let (t, p, f, c) =
                         (part_targets.clone(), proxy2.clone(), follow, content);
@@ -167,7 +168,10 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
             let wf2 = wf_id.clone();
             let job2 = job_id.clone();
             let dur = started.elapsed().as_secs();
-            dbos::step::<ScanReceipt, ScanError, _, _>("receipt", move || {
+            dbos::step_with::<ScanReceipt, ScanError, _, _>(
+                "receipt",
+                worker_core::retry::display(),
+                move || {
                 let (w, j) = (wf2.clone(), job2.clone());
                 let s = summary.clone();
                 async move {

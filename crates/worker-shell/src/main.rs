@@ -180,8 +180,9 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
             let jid = job_id.clone();
             let ik = input_kind.clone();
             let dur = started.elapsed().as_secs();
-            dbos::step::<ShellReceipt, ShellError, _, _>(
+            dbos::step_with::<ShellReceipt, ShellError, _, _>(
                 &format!("shell_publish_{ji}"),
+                worker_core::retry::display(),
                 move || {
                     let (r, bb, ik, sc, sh, ot, wf, jd, d) = (
                         rows.clone(), batch_bytes, ik.clone(), script.clone(), sha.clone(),
