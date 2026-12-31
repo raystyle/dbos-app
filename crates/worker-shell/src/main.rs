@@ -1,7 +1,7 @@
 //! worker-shell：nushell 结构化数据操作 worker（worker-nu 契约落地，
 //! owner 裁定 2026-12-31：worker-cleaner 升格为独立通用 worker）。
 //!
-//! 链路：topic `shell`（envelope 任务）→ step 三段
+//! 链路：topic `nu`（envelope 任务；workflow id 形 shell:nu:0:N——app:DSL 对仗）→ step 三段
 //! （fetch 输入 → exec nu → publish 结果）→ 回执 `shell-done`。
 //!
 //! 契约判例（DAG 流式编排研究收根 + cleaner 实战沉淀）：
@@ -26,8 +26,8 @@ use worker_core::publish::produce_json;
 use worker_core::r2::{build_store, put_bytes, sha256_hex};
 
 const APP_NAME: &str = "worker-shell";
-const INPUT_TOPIC: &str = "shell";
-const OUTPUT_TOPIC: &str = "shell-done";
+const INPUT_TOPIC: &str = "nu";
+const OUTPUT_TOPIC: &str = "nu-done";
 const ID_PREFIX: &str = "shell";
 /// 结果批入流阈值：超过即整批走 R2 引用（Kafka 1MiB 帽 - 批头/键余量）
 const INLINE_MAX_BYTES: usize = 900 * 1024;

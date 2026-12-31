@@ -407,17 +407,17 @@ async fn submit_shell(
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(
         &state.kafka_broker,
-        "shell",
+        "nu",
         0,
         vec![(Some(key), serde_json::Value::Object(m))],
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("shell:shell:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("shell:nu:0:{o}-{o}"));
     Ok(Json(json!({
         "submitted": true,
         "script": req.script,
-        "topic": "shell",
+        "topic": "nu",
         "offset": offset,
         "workflow_id_hint": hint,
         "hint": "px jobs 查进度；结果入 output topic（>900KB 走 R2 引用行）"
