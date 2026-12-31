@@ -251,6 +251,26 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
+  worker-port:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-port
+    restart: unless-stopped
+    entrypoint: ["worker-port"]
+    environment:
+      <<: *shared-env
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      DBOS__VMID: pi-worker-port-1
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      KAFKA_BOOTSTRAP: nisshi:9092
+      WORKER_ADMIN_PORT: "3007"
+      PORT_AVSC: /schema/port-results.avsc
+    volumes:
+      - ./etc/schema:/schema:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
+
   control:
     image: dbos-app-workers:latest
     container_name: dbos-control

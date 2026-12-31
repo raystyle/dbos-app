@@ -7382,6 +7382,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-socks"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7e2948f60dbe26b35f2c7fb74ac2854c1fddded0fe9d7548fcc674a246f7615"
+dependencies = [
+ "either",
+ "futures-util",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-stream"
 version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8457,10 +8469,12 @@ dependencies = [
  "nisshi-sans-io",
  "object_store 0.14.3",
  "polars",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-socks",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -8509,6 +8523,19 @@ dependencies = [
  "anyhow",
  "dbos",
  "polars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "worker-core",
+]
+
+[[package]]
+name = "worker-port"
+version = "0.1.0"
+dependencies = [
+ "dbos",
  "serde",
  "serde_json",
  "thiserror 2.0.27",

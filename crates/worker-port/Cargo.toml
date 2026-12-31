@@ -1,0 +1,19 @@
+[package]
+name = "worker-port"
+description = "TCP 端口扫描 worker：自定义常见服务端口集（SOCKS5 代理强制 + banner 嗅探），结果 Avro 流入 port-results topic（Nisshi→Basin 三温度层）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[[bin]]
+name = "worker-port"
+path = "src/main.rs"

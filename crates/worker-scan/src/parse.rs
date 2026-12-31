@@ -1,4 +1,4 @@
-//! httpx 输出解析层：纯函数（strip_ansi / ScanRow::parse / summarize）。
+//! 扫描统计层：ScanRow 定形 + 分块统计碎片聚合（行解析已随 httpx 淘汰）。
 //!
 //! 从 main.rs 拆出（文件尺寸门判例）：无 I/O、无 async，解析一次定形——
 //! 消费侧（Avro 流/Polars）零解析。
@@ -30,48 +30,7 @@ pub struct ScanRow {
     pub workflow_id: String,
 }
 
-impl ScanRow {
-    /// httpx 行（ANSI 已剥）→ 结构化行。字段全非空（Basin Null 列判例：
-    /// 缺失 title=""、rt_ms=0.0=未测）。
-    pub fn parse(line: &str, job_id: &str, wf_id: &str) -> Self {
-        let url = line.split(" [").next().unwrap_or("").trim().to_owned();
-        let mut row = ScanRow {
-            url, status: 0, title: String::new(), rt_ms: 0.0,
-            techs: String::new(),
-            job_id: job_id.to_owned(), workflow_id: wf_id.to_owned(),
-        };
-        for f in bracket_fields(line) {
-            if is_status_field(&f) {
-                // 单状态 "200" 或跟随链 "302,200"（-follow-redirects 输出
-                // 各跳状态链）——终态=链末
-                row.status = f.rsplit(',').next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            } else if let Some(ms) = parse_time_ms(&f) {
-                row.rt_ms = ms;
-            } else if f.contains(',') || f.contains("HTTP") {
-                row.techs = f;
-            } else if row.title.is_empty() && !f.trim().is_empty() {
-                row.title = f;
-            }
-        }
-        row
-    }
-}
 
-/// 方括号段提取
-fn bracket_fields(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut depth = 0;
-    let mut cur = String::new();
-    for c in line.chars() {
-        match c {
-            '[' => { depth += 1; cur.clear(); }
-            ']' if depth > 0 => { depth -= 1; fields.push(cur.clone()); }
-            _ if depth > 0 => cur.push(c),
-            _ => {}
-        }
-    }
-    fields
-}
 
 /// 状态字段：单状态 "200" 或跟随链 "302,200"（全数字逗号链）
 fn is_status_field(f: &str) -> bool {
@@ -79,30 +38,7 @@ fn is_status_field(f: &str) -> bool {
         && f.split(',').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// httpx 响应时间字段两种单位（"821.654023ms" / "1.328358445s"）→ 毫秒。
-fn parse_time_ms(f: &str) -> Option<f64> {
-    f.strip_suffix("ms")
-        .and_then(|t| t.parse::<f64>().ok())
-        .or_else(|| f.strip_suffix('s').and_then(|t| t.parse::<f64>().ok()).map(|s| s * 1000.0))
-}
 
-/// httpx silent 输出带 ANSI 色码——入库前剥掉
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c2 in chars.by_ref() {
-                if c2 == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 /// 汇总（回执携带）
 pub fn summarize(rows: &[ScanRow]) -> ScanSummary {
@@ -191,45 +127,21 @@ fn percentiles(times: &mut Vec<f64>) -> Option<[f64; 3]> {
 mod tests {
     use super::*;
 
-    fn rows(body: &str) -> Vec<ScanRow> {
-        body.lines().filter(|l| !l.trim().is_empty())
-            .map(|l| ScanRow::parse(l, "j", "w")).collect()
+    fn row(url: &str, status: i64, title: &str, rt_ms: f64, techs: &str) -> ScanRow {
+        ScanRow {
+            url: url.into(), status, title: title.into(), rt_ms,
+            techs: techs.into(), job_id: "j".into(), workflow_id: "w".into(),
+        }
     }
 
-    #[test]
-    fn row_parse_status_tech_time() {
-        let body = "\
-https://x.com [200] [X] [1.328358445s] [Cloudflare,HTTP/3,Arkose Labs]
-https://example.com [200] [Example Domain] [821.654023ms] [Cloudflare,HTTP/3]
-https://old.gov [403] [Forbidden]
-";
-        let rs = rows(body);
-        assert_eq!(rs.len(), 3);
-        let x = &rs[0];
-        assert_eq!(x.url, "https://x.com");
-        assert_eq!(x.status, 200);
-        assert_eq!(x.title, "X");
-        assert_eq!(x.rt_ms, 1328.358445);
-        assert!(x.techs.contains("Arkose Labs"));
-        assert_eq!(rs[2].rt_ms, 0.0); // 未测=0 判例
-    }
 
-    #[test]
-    fn row_parse_follow_chain_status() {
-        // -follow-redirects 输出：各跳状态链 [302,200]——终态=链末，
-        // 勿误判为 techs（逗号判据的已知坑）
-        let rs = rows("http://a.io:8787 [302,200] [ARTEX] [Nginx:1.24.0,Ubuntu]\n");
-        let r = &rs[0];
-        assert_eq!(r.status, 200);
-        assert_eq!(r.title, "ARTEX");
-        assert_eq!(r.techs, "Nginx:1.24.0,Ubuntu");
-    }
 
     #[test]
     fn summarize_counts() {
-        let s = summarize(&rows(
-            "https://x.com [200] [X] [1.328358445s] [Cloudflare,HTTP/3]\nhttps://a.gov [403] [F]\n",
-        ));
+        let s = summarize(&[
+            row("https://x.com", 200, "X", 1328.358445, "Cloudflare,HTTP/3"),
+            row("https://a.gov", 403, "F", 0.0, ""),
+        ]);
         assert_eq!(s.status_codes.get("200"), Some(&1));
         assert_eq!(s.status_codes.get("403"), Some(&1));
         assert_eq!(s.techs.get("Cloudflare"), Some(&1));
@@ -244,15 +156,16 @@ https://old.gov [403] [Forbidden]
 
     #[test]
     fn chunk_stat_and_merge() {
-        let rs = rows(
-            "https://x.com [200] [X] [1.328358445s] [Cloudflare,HTTP/3]\nhttps://a.gov [403] [F]\n",
-        );
+        let rs = [
+            row("https://x.com", 200, "X", 1328.358445, "Cloudflare,HTTP/3"),
+            row("https://a.gov", 403, "F", 0.0, ""),
+        ];
         let s = chunk_stat(&rs);
         assert_eq!(s.alive, 2);
         assert_eq!(s.status_codes.get("200"), Some(&1));
         assert_eq!(s.times, vec![1328.358445]);
 
-        let rs2 = rows("https://b.io [200] [B] [821.654023ms] [Cloudflare,React]\n");
+        let rs2 = [row("https://b.io", 200, "B", 821.654023, "Cloudflare,React")];
         let merged = merge_stats(&[s, chunk_stat(&rs2)]);
         // times 全量取分位：两块三时值 821ms/1328ms/0 里只算 >0 的两条
         assert_eq!(merged.status_codes.get("200"), Some(&2));
@@ -268,8 +181,4 @@ https://old.gov [403] [Forbidden]
         assert!(merge_stats(&[ChunkStat::default()]).response_ms.is_none());
     }
 
-    #[test]
-    fn ansi_stripped() {
-        assert_eq!(strip_ansi("\x1b[32mok\x1b[0m"), "ok");
-    }
 }

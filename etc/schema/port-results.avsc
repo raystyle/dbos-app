@@ -1,0 +1,20 @@
+{
+  "type": "record",
+  "name": "port_results",
+  "fields": [
+    { "name": "key", "type": "string" },
+    { "name": "value", "type": {
+      "type": "record",
+      "name": "port_result",
+      "fields": [
+        { "name": "host", "type": "string" },
+        { "name": "port", "type": "long" },
+        { "name": "state", "type": "string" },
+        { "name": "banner", "type": "string" },
+        { "name": "rt_ms", "type": "double" },
+        { "name": "job_id", "type": "string" },
+        { "name": "workflow_id", "type": "string" }
+      ]
+    } }
+  ]
+}

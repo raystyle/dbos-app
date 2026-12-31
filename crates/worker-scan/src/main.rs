@@ -22,7 +22,7 @@ use worker_core::publish::produce_json;
 
 mod parse;
 
-use parse::{strip_ansi, ScanRow, ScanSummary};
+use parse::{ScanRow, ScanSummary};
 
 const APP_NAME: &str = "worker-scan";
 const INPUT_TOPIC: &str = "scan";
@@ -100,6 +100,8 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         let rate = job.rate.unwrap_or(5);
         let proxy = job.proxy.clone().unwrap_or_else(|| "http://proxy-pool:8888".into());
         let timeout = job.timeout_secs.unwrap_or(10);
+        // 自研核：tech/rt 恒有；follow 由 extras 携带；其余 extras 已废
+        let follow = job.extras.iter().any(|e| e == "follow");
 
         // 逐块入流（用户裁定 2026-12-31：一次性归档不科学——批攒内存末把
         // 入流=热层零产出直到终局，长扫描崩溃=数据全迟）：每块 = httpx 批
@@ -114,16 +116,15 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         for (ci, chunk) in job.targets.chunks(chunk_size).enumerate() {
             let part_targets: Vec<String> = chunk.to_vec();
             let proxy2 = proxy.clone();
-            let extras2 = job.extras.clone();
             let job2 = job_id.clone();
             let wf2 = wf_id.clone();
             let stat = dbos::step::<parse::ChunkStat, ScanError, _, _>(
                 &format!("scan_chunk_{ji}_{ci}"),
                 move || {
-                    let (t, p, e) = (part_targets.clone(), proxy2.clone(), extras2.clone());
+                    let (t, p, f) = (part_targets.clone(), proxy2.clone(), follow);
                     let (j, w) = (job2.clone(), wf2.clone());
                     async move {
-                        scan_chunk_stream(t, rate, p, e, timeout, j, w)
+                        scan_chunk_stream(t, rate, p, f, timeout, j, w)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -156,112 +157,77 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
     Ok(all_receipts)
 }
 
-/// 一次 httpx 批：写临时目标文件 → 子进程（-rl 限速 -proxy 代理）→ 输出行
-///
-/// **代理三重强制**（用户裁定 2026-12-30：扫描必须强制走代理）：
-/// ① `-proxy` 旗标（缺省 proxy-pool，job 不可清空——空串回落默认）
-/// ② 子进程环境 HTTP_PROXY/HTTPS_PROXY 兜底（旗标被吞时仍走代理）
-/// ③ 扫前代理探活（池挂即 step 失败重试，绝不直连漏出）
+/// 一块探测：进程内自研探测核（owner 裁定 2026-12-31 淘汰 httpx）——
+/// 代理三重强制照旧（① job 空串回落 ② 探活 fail-fast ③ 显式注入），
+/// 限速=启动间隔节流 + 并发帽（死目标吃超时不堵队）。
 async fn scan_chunk_stream(
     targets: Vec<String>,
     rate: u32,
     proxy: String,
-    extras: Vec<String>,
+    follow: bool,
     timeout_secs: u32,
     job_id: String,
     wf_id: String,
 ) -> Result<parse::ChunkStat, ScanError> {
-    // ① 代理缺省强制：空串/未给 → proxy-pool（job 不能关闭代理）
+    // ① 代理缺省强制
     let proxy = if proxy.trim().is_empty() {
         "http://proxy-pool:8888".to_string()
     } else {
         proxy
     };
+    let opts = worker_core::probe::ProxyOpts { url: proxy.clone() };
 
-    let tmp = std::env::var("WORKER_TMP_DIR").unwrap_or_else(|_| "/tmp/scan".into());
-    let dir = std::path::PathBuf::from(&tmp);
-    tokio::fs::create_dir_all(&dir)
+    // ③ 探活 fail-fast
+    worker_core::probe::proxy_alive(&opts, std::time::Duration::from_secs(8))
         .await
-        .map_err(|e| ScanError::Io(e.to_string()))?;
-    // 文件名掺 workflow_id：{pid}-{step_id} 跨工作流撞车判例（两工作流
-    // 并发跑同容器，一个块 remove_file 时另一 httpx 正要读=No input）
-    let id = format!(
-        "{}-{}-{}",
-        std::process::id(),
-        wf_id.replace(':', "_"),
-        dbos::step_id().unwrap_or(0)
-    );
-    let list = dir.join(format!("{id}-targets.txt"));
-    tokio::fs::write(&list, targets.join("\n"))
-        .await
-        .map_err(|e| ScanError::Io(e.to_string()))?;
+        .map_err(ScanError::Scan)?;
 
-    // ③ 代理探活（fail-fast：池不可用绝不直连扫——px-scan 判例移植）
-    let probe = tokio::process::Command::new("curl")
-        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8", "-x"])
-        .arg(&proxy)
-        .arg("http://example.com")
-        .output()
-        .await
-        .map_err(|e| ScanError::Scan(format!("spawn curl 探活: {e}")))?;
-    let code = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
-    if code != "200" {
-        return Err(ScanError::Scan(format!(
-            "代理 {proxy} 探活失败（http_code={code}）——拒绝直连扫描（强制代理裁定）"
-        )));
+    // ② 探测扇出：信号量并发 + 启动间隔节流（rate/秒）
+    let concurrency = 50usize;
+    let start_gap = std::time::Duration::from_millis(1000 / rate.max(1) as u64);
+    let timeout = std::time::Duration::from_secs(timeout_secs.max(1) as u64);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let throttle = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for url in targets {
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        // 节流：每个启动间隔最多放行一个
+        {
+            let _g = throttle.lock().await;
+            tokio::time::sleep(start_gap).await;
+        }
+        let (opts2, throttle2) = (opts.clone(), throttle.clone());
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            let _ = throttle2;
+            worker_core::probe::http_probe(&url, &opts2, timeout, follow, ua).await
+        });
+        handles.push(handle);
     }
+    drop(sem);
 
-    // 附加探测项映射（px-scan 旗标同款）
-    let mut args: Vec<String> = vec![
-        "-l".into(), list.to_string_lossy().into_owned(),
-        "-proxy".into(), proxy.clone(),
-        "-rl".into(), rate.to_string(),
-        // 超时调小（owner 裁定 2026-12-31：默认 15s → 10s——死目标快断，
-        // 实效速率从 ~1.8rps 恢复；job 可经 timeout_secs 覆盖）
-        "-timeout".into(), timeout_secs.to_string(),
-        "-silent".into(), "-status-code".into(), "-title".into(),
-    ];
-    for e in &extras {
-        match e.as_str() {
-            "tech" => args.push("-tech-detect".into()),
-            "ip" => { args.push("-ip".into()); args.push("-cname".into()); }
-            "tls" => args.push("-tls-probe".into()),
-            "cdn" => args.push("-cdn".into()),
-            "location" => args.push("-location".into()),
-            "web-server" => args.push("-web-server".into()),
-            "response-time" => args.push("-response-time".into()),
-            // 跟随重定向（301/302/307/308 → 终点状态+内容；缺省不跟随）
-            "follow" => args.push("-follow-redirects".into()),
-            other => return Err(ScanError::Scan(format!("未知 extras: {other}"))),
+    let mut rows = Vec::with_capacity(handles.len());
+    for h in handles {
+        match h.await {
+            Ok(Ok(p)) => rows.push(parse::ScanRow {
+                url: p.url,
+                status: p.status,
+                title: p.title,
+                rt_ms: p.rt_ms,
+                techs: p.techs,
+                job_id: job_id.clone(),
+                workflow_id: wf_id.clone(),
+            }),
+            // 单目标失败（网络/超时）不废批——毒丸容忍判例
+            Ok(Err(e)) => tracing::warn!(error = %e, "probe failed"),
+            Err(e) => tracing::warn!(error = %e, "probe task panicked"),
         }
     }
+    rows.sort_by(|a, b| a.url.cmp(&b.url));
 
-    let out = tokio::process::Command::new(HTTPX)
-        .args(&args)
-        // ② 环境兜底：旗标若被 httpx 某路径忽略，代理仍生效
-        .env("HTTP_PROXY", &proxy)
-        .env("HTTPS_PROXY", &proxy)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| ScanError::Scan(format!("spawn httpx: {e}（镜像缺二进制？）")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(ScanError::Scan(format!(
-            "httpx exit {}: {}",
-            out.status,
-            err.chars().take(400).collect::<String>()
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let rows: Vec<ScanRow> = stdout
-        .lines()
-        .map(|l| ScanRow::parse(&strip_ansi(l), &job_id, &wf_id))
-        .collect();
-    let _ = tokio::fs::remove_file(&list).await;
-
-    // 逐块入流（本 step 的数据面产出——崩溃在 commit 前重放=可能重复行，
-    // 消费端按 (job_id, url) 去重；完成后的块重放走检查点不再执行此处）
+    // 入流（逐块 produce 判例）
     produce_chunk_rows(&rows).await?;
     Ok(parse::chunk_stat(&rows))
 }

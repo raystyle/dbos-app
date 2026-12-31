@@ -22,6 +22,7 @@ pub mod compute;
 pub mod config;
 pub mod consume;
 pub mod poller;
+pub mod probe;
 pub mod publish;
 pub mod r2;
 pub mod refs;
