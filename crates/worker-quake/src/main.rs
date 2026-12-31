@@ -121,7 +121,7 @@ struct ServiceRow {
     service_name: String,
     hostname: String,
     country: String,
-    /// 观测时间（epoch millis；avsc logicalType timestamp-millis——
+    /// 观测时间（epoch µs；avsc logicalType timestamp-micros——
     /// ISO string 落湖废分区变换判例，建表窗口内修正）
     time: i64,
     /// 原始文档 JSON 原文（审计面——解析字段之外的字段都在里面）
@@ -466,7 +466,7 @@ fn to_service_row(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        time: iso_to_epoch_ms(&str_field(it, &["time"])),
+        time: iso_to_epoch_us(&str_field(it, &["time"])),
         raw_json: serde_json::to_string(it).unwrap_or_default(),
         query: query.to_string(),
         job_id: job_id.to_string(),
@@ -506,7 +506,7 @@ fn to_host_row(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        time: iso_to_epoch_ms(&str_field(it, &["time", "update_time"])),
+        time: iso_to_epoch_us(&str_field(it, &["time", "update_time"])),
         raw_json: serde_json::to_string(it).unwrap_or_default(),
         query: query.to_string(),
         job_id: job_id.to_string(),
@@ -514,9 +514,9 @@ fn to_host_row(
     })
 }
 
-/// quake ISO 时间（2026-12-31T07:04:48.660Z 形）→ epoch millis。
+/// quake ISO 时间（2026-12-31T07:04:48.660Z 形）→ epoch 微秒。
 /// 解析失败回 0（缺时间字段的 doc 保持可入流——time 是观测面非主键）
-fn iso_to_epoch_ms(s: &str) -> i64 {
+fn iso_to_epoch_us(s: &str) -> i64 {
     let s = s.trim();
     if s.is_empty() {
         return 0;
@@ -540,7 +540,7 @@ fn iso_to_epoch_ms(s: &str) -> i64 {
         let doy = (153 * mp + 2) / 5 + da - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         let days = era * 146097 + doe - 719468;
-        Some(days * 86_400_000 + h * 3_600_000 + mi * 60_000 + (secf * 1000.0) as i64)
+        Some(days * 86_400_000_000 + h * 3_600_000_000 + mi * 60_000_000 + (secf * 1_000_000.0) as i64)
     };
     inner().unwrap_or(0)
 }
@@ -927,14 +927,14 @@ mod tests {
     }
 
     #[test]
-    fn iso_time_parses_to_epoch_ms() {
+    fn iso_time_parses_to_epoch_us() {
         // quake 实形：毫秒 + Z
-        assert_eq!(iso_to_epoch_ms("2026-12-31T07:04:48.660Z"), 1798700688660);
+        assert_eq!(iso_to_epoch_us("2026-12-31T07:04:48.660Z"), 1798700688660000);
         // 无毫秒形
-        assert_eq!(iso_to_epoch_ms("2026-01-01T00:00:00Z"), 1767225600000);
+        assert_eq!(iso_to_epoch_us("2026-01-01T00:00:00Z"), 1767225600000000);
         // 坏形/空回 0（可入流判例）
-        assert_eq!(iso_to_epoch_ms(""), 0);
-        assert_eq!(iso_to_epoch_ms("not-a-time"), 0);
+        assert_eq!(iso_to_epoch_us(""), 0);
+        assert_eq!(iso_to_epoch_us("not-a-time"), 0);
     }
 
     #[test]

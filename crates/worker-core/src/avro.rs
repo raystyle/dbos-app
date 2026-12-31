@@ -34,6 +34,13 @@ pub fn json_to_avro(schema: &Schema, json: &serde_json::Value) -> Result<AvroVal
             json.as_i64().ok_or("expected int")? as i32,
         ),
         Schema::Long => AvroValue::Long(json.as_i64().ok_or("expected long")?),
+        // logicalType 时间戳：JSON 数值按底层整型编码（apache-avro 判例
+        // Value::Long 对 TimestampMillis/Micros 校验合法，types.rs:474-475；
+        // 无需构造 Value::Timestamp*——写侧按 schema 序列化即可）
+        Schema::TimestampMillis | Schema::TimestampMicros | Schema::LocalTimestampMillis
+        | Schema::LocalTimestampMicros => {
+            AvroValue::Long(json.as_i64().ok_or("expected timestamp (epoch int)")?)
+        }
         Schema::Double => AvroValue::Double(json.as_f64().ok_or("expected double")?),
         Schema::String => AvroValue::String(json.as_str().ok_or("expected string")?.to_owned()),
         Schema::Enum(es) => {
@@ -107,6 +114,10 @@ fn avro_to_json(v: &AvroValue) -> Result<serde_json::Value, String> {
         AvroValue::Boolean(b) => (*b).into(),
         AvroValue::Int(i) => (*i).into(),
         AvroValue::Long(l) => (*l).into(),
+        AvroValue::TimestampMillis(t) => (*t as i64).into(),
+        AvroValue::TimestampMicros(t) => (*t as i64).into(),
+        AvroValue::LocalTimestampMillis(t) => (*t as i64).into(),
+        AvroValue::LocalTimestampMicros(t) => (*t as i64).into(),
         AvroValue::Double(d) => (*d).into(),
         AvroValue::String(s) => s.as_str().into(),
         AvroValue::Enum(_, s) => s.as_str().into(),
@@ -236,4 +247,29 @@ pub async fn produce_avro(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 判例（quake 模型评审阻断点①）：TimestampMicros 全链 produce→consume
+    /// 往返——json_to_avro 编码 + ocf_decode 解码（consumer 面）都不炸
+    #[test]
+    fn timestamp_micros_roundtrip() {
+        let avsc = r#"{"type":"record","name":"t","fields":[
+            {"name":"key","type":"string"},
+            {"name":"value","type":{"type":"record","name":"v","fields":[
+                {"name":"doc_id","type":"string","default":""},
+                {"name":"time","type":{"type":"long","logicalType":"timestamp-micros"},"default":0}
+            ]}}]}"#;
+        let rec = serde_json::json!({
+            "key": "k1",
+            "value": {"doc_id": "d1", "time": 1798700688660000i64}
+        });
+        let schema = Schema::parse_str(avsc).unwrap();
+        let encoded = ocf_encode(&schema, &rec).expect("encode ts-micros");
+        let decoded = ocf_decode(&encoded).expect("decode ts-micros");
+        assert_eq!(decoded[0]["value"]["time"].as_i64(), Some(1798700688660000));
+    }
 }
