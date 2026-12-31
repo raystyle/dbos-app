@@ -17,6 +17,10 @@
 .DS_Store
 # 本机交叉编译产物（Dockerfile.workers.prebuilt 构建上下文，不入 git）
 bins/
+# sops 加密凭据本文件（值虽密文但 key 在本机 age——密文+密钥同盘不入库）
+secrets.yaml
+# wrangler 本地状态/日志
+.wrangler/
 .codegraph/
 mcps/browser-control-mcp/target/
 *.log

@@ -42,7 +42,7 @@ if [ "${1:-}" = "--signals" ]; then
   q "SELECT count(*) AS deadline FROM \"logs\" WHERE message LIKE '%code=7%'"
   q "SELECT count(*) AS oversize FROM \"logs\" WHERE message LIKE '%exceeds the maximum%'"
   echo "== ERROR 级日志 top =="
-  q "SELECT service, count(*) AS c FROM \"logs\" WHERE level='ERROR' OR message LIKE '%ERROR%' GROUP BY service ORDER BY c DESC LIMIT 6"
+  q "SELECT service, count(*) AS c FROM \"logs\" WHERE message LIKE '%ERROR%' GROUP BY service ORDER BY c DESC LIMIT 6"
 elif [ -n "${1:-}" ]; then
   q "$1"
 else
