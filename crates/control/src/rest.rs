@@ -65,7 +65,13 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/scan/results", get(scan_results))
         .route("/api/v1/scan/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
-        .route("/api/v1/artifacts/share", post(share))
+        // 大件产物直传（宽表 CSV 可数十 MB）——share 单独提 body 帽
+        .route(
+            "/api/v1/artifacts/share",
+            post(share).layer(axum::extract::DefaultBodyLimit::max(
+                128 * 1024 * 1024,
+            )),
+        )
         .route("/api/v1/admin/recover", post(recover))
         // SSE
         .route("/api/v1/events", get(events))
