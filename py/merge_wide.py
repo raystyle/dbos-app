@@ -13,8 +13,8 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from pxtool import remote  # noqa: E402
 
-WIDE = "../pentest_console_master_wide.csv"
-OUT = "../pentest_console_master_wide_refresh.csv"
+WIDE = "../data/assets/pentest_console_master_wide.csv"
+OUT = "../data/assets/pentest_console_master_wide_refresh.csv"
 IP_JOB = "scan:scan:0:10-10"           # ① 全量 5367 裸 IP
 FOLLOW_JOB = "scan:scan:0:11-11-rerun-1798653205083"  # ② 跳转跟随
 DOMAIN_JOB = "scan:scan:0:12-12-rerun-1798653569005"  # ③ 域名 SNI
