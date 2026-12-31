@@ -1,15 +1,43 @@
 {
   "codec": "markdown",
-  "checkpoint_lsn": 0,
-  "commit_ts": 0,
-  "value_encoding": null,
-  "next_node_id": 1,
+  "checkpoint_lsn": 1,
+  "commit_ts": 1,
+  "value_encoding": 4,
+  "next_node_id": 2,
   "next_rel_id": 1,
   "indexes": [],
   "constraints": [],
+  "theater": {
+    "databases": {
+      "neo4j": [
+        25,
+        false
+      ],
+      "system": [
+        25,
+        false
+      ],
+      "system_ontologies": [
+        25,
+        false
+      ]
+    },
+    "index_details": {},
+    "index_options": {},
+    "graph_types": {},
+    "current_graph_type": {
+      "node_types": [],
+      "edge_types": [],
+      "constraints": [],
+      "drop_constraint_names": []
+    },
+    "derived_constraints": {}
+  },
   "read_only": false,
   "learned": {
-    "keys": {},
+    "keys": {
+      "Episode": "name"
+    },
     "rel_types": [],
     "folded_keys": []
   },
@@ -24,7 +52,15 @@
   },
   "embeddings": {},
   "guards_store_files": true,
-  "files": {},
-  "node_ids": {},
+  "files": {
+    "Episode/px-api-control-and-asset-refresh.md": {
+      "len": 1540,
+      "crc": 2840661464,
+      "mtime": 1798675839266933890
+    }
+  },
+  "node_ids": {
+    "Episode/px-api-control-and-asset-refresh": 1
+  },
   "rel_ids": {}
 }
