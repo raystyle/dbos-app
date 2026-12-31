@@ -12,7 +12,7 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::frames::{FrameReader, FrameTables, Route};
 use cdp_browser_lite::{BrowserClient, CdpError, CdpResult, Tab, WsResponse};
-use rust_mcp_sdk::schema::CallToolError;
+use crate::compat::CallToolError;
 use serde_json::{Value, json};
 use std::sync::Arc;
 

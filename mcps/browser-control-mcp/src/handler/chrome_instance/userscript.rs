@@ -1,6 +1,6 @@
 use crate::handler::{McpHandler, parse_args};
 use crate::util::userscript_store;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -91,7 +91,7 @@ impl ManageUserscriptTool {
         };
         let body = serde_json::to_string_pretty(&result)
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             format!(
                 "userscript {action:?} on profile {}\n{body}",
                 profile.display()

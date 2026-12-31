@@ -4,7 +4,7 @@
 //! with the same wording on Chrome and Firefox
 //! ([`crate::backend::BackendError::Navigation`]).
 
-use rust_mcp_sdk::schema::CallToolResult;
+use crate::compat::CallToolResult;
 use serde_json::{Value, json};
 
 /// How long a navigation may take to fire `load` before the tool answers
@@ -180,7 +180,7 @@ impl NavigationOutcome {
     /// The tool reply: `first_line`, then the reply object as pretty JSON.
     pub(crate) fn reply(&self, first_line: &str, tab_id: Option<&str>) -> CallToolResult {
         let body = serde_json::to_string_pretty(&self.to_json(tab_id)).unwrap_or_default();
-        CallToolResult::text_content(vec![format!("{first_line}\n{body}").into()])
+        crate::compat::text_content(vec![format!("{first_line}\n{body}").into()])
     }
 }
 

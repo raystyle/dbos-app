@@ -2,7 +2,7 @@
 //! implementation (`Network.emulateNetworkConditions`).
 
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -36,7 +36,7 @@ impl SetOfflineTool {
         };
         let body = json!({"offline": self.offline, "navigator_online": online});
         let body = serde_json::to_string_pretty(&body).unwrap_or_default();
-        CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+        crate::compat::text_content(vec![format!("{first}\n{body}").into()])
     }
 
     pub async fn handle(

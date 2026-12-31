@@ -1,5 +1,5 @@
 use crate::handler::{McpHandler, is_local_address};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -104,7 +104,7 @@ impl SendCdpCommandTool {
                 if let Some((_, note)) = NOTED.iter().find(|(m, _)| *m == tool.method) {
                     text.push_str(&format!("\nNote: {note}"));
                 }
-                Ok(CallToolResult::text_content(vec![text.into()]))
+                Ok(crate::compat::text_content(vec![text.into()]))
             }
             Err(e) => Err(CallToolError::from_message(format!(
                 "Failed to execute CDP command '{}': {}",
@@ -119,7 +119,7 @@ mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;

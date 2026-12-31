@@ -13,7 +13,7 @@ use crate::handler::lighthouse::trace::LoadMetrics;
 use crate::handler::lighthouse::{Findings, LighthouseReportTool};
 use crate::handler::{McpHandler, insights, parse_args};
 use bidi_browser_lite::Tab;
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 
 /// What Firefox's report cannot measure.

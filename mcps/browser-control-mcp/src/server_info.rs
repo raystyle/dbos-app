@@ -1,8 +1,6 @@
-//! What the server tells MCP clients about itself at `initialize`.
+/// What the server tells MCP clients about itself at `initialize`.
 
-use rust_mcp_sdk::schema::{
-    Implementation, InitializeResult, ProtocolVersion, ServerCapabilities, ServerCapabilitiesTools,
-};
+use crate::compat::{Implementation, InitializeResult, ProtocolVersion, ServerCapabilities};
 
 /// Human-readable product name.
 pub const TITLE: &str = "Browser Control MCP";
@@ -30,23 +28,21 @@ pub const INSTRUCTIONS: &str = concat!(
 /// The `initialize` result: name and version from Cargo, title, description,
 /// tools capability and instructions.
 pub fn initialize_result() -> InitializeResult {
-    InitializeResult {
-        server_info: Implementation {
-            name: env!("CARGO_PKG_NAME").into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            title: Some(TITLE.into()),
-            description: Some(DESCRIPTION.into()),
-            icons: vec![],
-            website_url: Some(env!("CARGO_PKG_REPOSITORY").into()),
-        },
-        capabilities: ServerCapabilities {
-            tools: Some(ServerCapabilitiesTools { list_changed: None }),
-            ..Default::default()
-        },
-        protocol_version: ProtocolVersion::V2025_11_25.into(),
-        instructions: Some(INSTRUCTIONS.to_string()),
-        meta: None,
-    }
+    // rmcp 模型 non_exhaustive：经构造器组装（字面构造被拒）
+    let mut info = Implementation::new(
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    info.title = Some(TITLE.into());
+    info.description = Some(DESCRIPTION.into());
+    info.website_url = Some(env!("CARGO_PKG_REPOSITORY").into());
+    let mut capabilities = ServerCapabilities::default();
+    capabilities.tools = Some(Default::default());
+    let mut result = InitializeResult::new(capabilities);
+    result.protocol_version = ProtocolVersion::V_2025_11_25;
+    result.server_info = info;
+    result.instructions = Some(INSTRUCTIONS.to_string());
+    result
 }
 
 #[cfg(test)]

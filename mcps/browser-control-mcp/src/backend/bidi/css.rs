@@ -11,7 +11,7 @@ use crate::handler::McpHandler;
 use crate::handler::css_styles::{self, CssStyles, GetCssStylesTool};
 use bidi_browser_lite::RdpClient;
 use bidi_browser_lite::bidi_lite::rdp::thread::TargetThread;
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 
 /// Why `get_css_styles` cannot run on a Firefox without its debugger port.

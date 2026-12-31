@@ -8,7 +8,7 @@ use crate::handler::cdp_domains::event_pump::error_kind;
 use crate::handler::routes::{MAX_BODY, MockResponse, RouteState};
 use base64::Engine;
 use cdp_browser_lite::NoParams;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -146,7 +146,7 @@ pub(crate) fn removed(ids: &[String], remaining: &RouteState) -> CallToolResult 
 
 fn text(first: &str, body: &Value) -> CallToolResult {
     let body = serde_json::to_string_pretty(body).unwrap_or_default();
-    CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+    crate::compat::text_content(vec![format!("{first}\n{body}").into()])
 }
 
 /// Why mocking and proxy authentication do not mix on Chrome.

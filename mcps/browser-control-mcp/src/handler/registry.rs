@@ -13,7 +13,7 @@ use crate::backend::{BrowserKind, Capability};
 #[cfg(test)]
 use crate::backend::{Capabilities, capabilities::CapabilityFlags};
 use crate::cli::ToolGroup;
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult, Tool};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult, Tool};
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -507,7 +507,7 @@ async fn dispatch(
         .into_iter()
         .find(|entry| (entry.tool)().name == params.name);
     let Some(entry) = entry else {
-        return Err(unknown_tool(params.name));
+        return Err(unknown_tool(params.name.clone().into_owned()));
     };
     if !entry.gate.is_open(handler) {
         return Err(CallToolError::from_message(
@@ -520,7 +520,7 @@ async fn dispatch(
     handler
         .capabilities(browser)
         .require(&params.name, &needs.collect::<Vec<_>>())?;
-    if !INPUT_TOOLS.contains(&params.name.as_str()) {
+    if !INPUT_TOOLS.contains(&params.name.as_ref()) {
         return run(&entry, browser, params, handler).await;
     }
     if let Some(paused) = paused_target(handler, browser, &params).await {
@@ -1108,7 +1108,7 @@ fn append_notes(
     notes: impl Iterator<Item = String>,
 ) {
     let first_text = result.content.iter_mut().find_map(|block| match block {
-        rust_mcp_sdk::schema::ContentBlock::TextContent(text) => Some(text),
+        crate::compat::ContentBlock::Text(text) => Some(text),
         _ => None,
     });
     let Some(text) = first_text else { return };
@@ -1191,8 +1191,9 @@ fn check_arguments(
 ) -> Result<(), CallToolError> {
     let known: Vec<&str> = tool
         .input_schema
-        .properties
-        .iter()
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .into_iter()
         .flat_map(|properties| properties.keys().map(String::as_str))
         .collect();
     let hidden = |name: &&str| {
@@ -1259,7 +1260,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn names(tools: Vec<Tool>) -> BTreeSet<String> {
-        tools.into_iter().map(|t| t.name).collect()
+        tools.into_iter().map(|t| t.name.to_string()).collect()
     }
 
     /// ISSUE-14: with --secrets, a value in a tool's result or error comes
@@ -1702,7 +1703,7 @@ The page reacted (the DOM changed) and settled after ",
         handler.tool_groups = vec![crate::cli::ToolGroup::All];
         // Then the listed names equal the table's names, without duplicates
         let listed = listed_tools(&handler);
-        let table_names: Vec<String> = table().iter().map(|e| (e.tool)().name).collect();
+        let table_names: Vec<String> = table().iter().map(|e| (e.tool)().name.to_string()).collect();
         assert_eq!(listed.len(), table_names.len());
         assert_eq!(names(listed), table_names.into_iter().collect());
     }
@@ -1739,10 +1740,14 @@ The page reacted (the DOM changed) and settled after ",
     /// of its array items): `tool.argument = value` and the arguments that
     /// give it.
     fn enum_arguments(tool: &Tool) -> Vec<(String, serde_json::Value)> {
-        let properties = tool.input_schema.properties.clone().unwrap_or_default();
+        let properties: std::collections::BTreeMap<String, serde_json::Value> = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         let mut out = Vec::new();
         for (name, property) in properties {
-            let property = serde_json::Value::Object(property);
             let (values, in_array) = match property["enum"].as_array() {
                 Some(values) => (values.clone(), false),
                 None => (
@@ -1896,7 +1901,7 @@ The page reacted (the DOM changed) and settled after ",
             let name = (entry.tool)().name;
             assert_eq!(
                 entry.needs.is_empty(),
-                instance_tools.contains(&name.as_str()),
+                instance_tools.contains(&&*name),
                 "{name}"
             );
         }
@@ -2127,7 +2132,7 @@ The page reacted (the DOM changed) and settled after ",
     #[test]
     fn descriptions_reference_existing_tools() {
         let tools = all_tools();
-        let known: BTreeSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let known: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
         for tool in &tools {
             let description = tool.description.clone().unwrap_or_default();
             for quoted in description.split(['\'', '`']).skip(1).step_by(2) {

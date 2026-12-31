@@ -8,7 +8,7 @@ use super::page;
 use super::session::FirefoxTab;
 use crate::handler::frames::{FrameReader, FrameTables};
 use bidi_browser_lite::{BrowserClient, Tab};
-use rust_mcp_sdk::schema::CallToolError;
+use crate::compat::CallToolError;
 use serde_json::Value;
 
 /// How Firefox reaches the frames of a tab's page.

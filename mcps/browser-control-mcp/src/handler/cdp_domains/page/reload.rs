@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -76,7 +76,7 @@ mod tests {
     use crate::handler::cdp_domains::tests::{
         call, committed_url, fire_load_after, mock_handler, reply_text, spawn_recording_mock,
     };
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     #[tokio::test]

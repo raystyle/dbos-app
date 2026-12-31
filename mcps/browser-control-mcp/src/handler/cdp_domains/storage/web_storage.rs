@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::util::js::STORAGE_MAX_ITEMS;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -129,7 +129,7 @@ impl WebStorageTool {
                 outcome["cleared"].as_u64().unwrap_or(0)
             ),
         };
-        Ok(CallToolResult::text_content(vec![text.into()]))
+        Ok(crate::compat::text_content(vec![text.into()]))
     }
 
     fn listed(&self, outcome: &Value) -> CallToolResult {
@@ -161,7 +161,7 @@ impl WebStorageTool {
             first.push_str("; values hidden (show_values: true returns them)");
         }
         let body = serde_json::to_string_pretty(&json!({ "items": items })).unwrap_or_default();
-        CallToolResult::text_content(vec![format!("{first}.\n{body}").into()])
+        crate::compat::text_content(vec![format!("{first}.\n{body}").into()])
     }
 
     pub async fn handle(

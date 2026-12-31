@@ -77,7 +77,7 @@ pub(crate) async fn left_to<I>(
 pub(crate) fn handled_leaving(
     dialog: Option<&OpenDialog>,
     reached: Option<&str>,
-) -> rust_mcp_sdk::schema::CallToolResult {
+) -> crate::compat::CallToolResult {
     let note = match reached {
         Some(url) => format!("The tab navigated to {url}."),
         None => format!(
@@ -87,7 +87,7 @@ pub(crate) fn handled_leaving(
     };
     let mut reply = handled(true, dialog);
     let first = reply.content.iter_mut().find_map(|block| match block {
-        rust_mcp_sdk::schema::ContentBlock::TextContent(text) => Some(text),
+        crate::compat::ContentBlock::Text(text) => Some(text),
         _ => None,
     });
     if let Some(text) = first {
@@ -221,7 +221,7 @@ pub(crate) async fn unless_blocked<T, I, B>(
 pub(crate) fn handled(
     accepted: bool,
     dialog: Option<&OpenDialog>,
-) -> rust_mcp_sdk::schema::CallToolResult {
+) -> crate::compat::CallToolResult {
     let first = if accepted {
         "Dialog accepted."
     } else {
@@ -232,7 +232,7 @@ pub(crate) fn handled(
         "dialog": dialog.map(OpenDialog::to_json),
     });
     let body = serde_json::to_string_pretty(&body).unwrap_or_default();
-    rust_mcp_sdk::schema::CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+    crate::compat::text_content(vec![format!("{first}\n{body}").into()])
 }
 
 #[cfg(test)]

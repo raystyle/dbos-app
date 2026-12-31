@@ -1,7 +1,7 @@
 use super::coverage;
 use crate::handler::cdp_domains::page::save_pdf::OutputFile;
 use crate::handler::{McpHandler, insights};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -333,7 +333,7 @@ async fn reply(
         result_json["insights"] = annotated;
     }
     let text = serde_json::to_string_pretty(&result_json).unwrap_or_default();
-    Ok(CallToolResult::text_content(vec![text.into()]))
+    Ok(crate::compat::text_content(vec![text.into()]))
 }
 
 /// The load timings a trace gives (from a load during it).
@@ -500,7 +500,7 @@ mod tests {
             ProfilePagePerformanceTool::tool(),
             true,
         );
-        let properties = tool.input_schema.properties.unwrap_or_default();
+        let properties: std::collections::BTreeMap<String, serde_json::Value> = tool.input_schema.get("properties").and_then(|p| p.as_object()).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
         // Then 'action' lists 'none' and 'reload'
         assert_eq!(properties["action"]["enum"], json!(["none", "reload"]));
         // And an unlisted value fails to parse

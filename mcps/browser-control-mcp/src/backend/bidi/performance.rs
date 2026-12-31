@@ -9,7 +9,7 @@ use crate::handler::cdp_domains::performance::get_performance_metrics::{
 };
 use crate::handler::cdp_domains::tracing::profile_page_performance::ProfilePagePerformanceTool;
 use crate::handler::{McpHandler, insights, parse_args};
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 
 type ToolResult = Result<CallToolResult, CallToolError>;
@@ -55,7 +55,7 @@ pub(crate) async fn metrics(params: CallToolRequestParams, handler: &McpHandler)
     let body = serde_json::to_string_pretty(&metrics).unwrap_or_default();
     let collected = args.collects_garbage().then_some(NOT_COLLECTED_NOTE);
     let blocks = [body.as_str(), METRICS_NOTE].into_iter().chain(collected);
-    Ok(CallToolResult::text_content(
+    Ok(crate::compat::text_content(
         blocks.map(|text| text.to_string().into()).collect(),
     ))
 }
@@ -98,7 +98,7 @@ pub(crate) async fn profile(params: CallToolRequestParams, handler: &McpHandler)
         insights::add_forced_reflows(&mut annotated, Err(NO_TRACE.into()));
         summary["insights"] = annotated;
     }
-    Ok(CallToolResult::text_content(vec![
+    Ok(crate::compat::text_content(vec![
         serde_json::to_string_pretty(&summary)
             .unwrap_or_default()
             .into(),
@@ -155,7 +155,7 @@ mod tests {
         // Then the metrics are JSON and the note says what is missing
         let body: Value = serde_json::from_str(&ts::text(&reply)).unwrap();
         assert_eq!(body["Nodes"], 12);
-        let note = reply.content[1].as_text_content().unwrap().text.clone();
+        let note = reply.content[1].as_text().unwrap().text.clone();
         assert!(note.contains("JSHeapUsedSize"), "{note}");
         let sent = &mock.bidi().commands_named("script.evaluate")[0].params;
         assert_eq!(sent["expression"], crate::util::js::PAGE_METRICS);
@@ -179,7 +179,7 @@ mod tests {
             .unwrap();
         let notes: Vec<String> = reply.content[1..]
             .iter()
-            .map(|c| c.as_text_content().unwrap().text.clone())
+            .map(|c| c.as_text().unwrap().text.clone())
             .collect();
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(

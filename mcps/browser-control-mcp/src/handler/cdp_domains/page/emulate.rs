@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -548,7 +548,7 @@ impl EmulateTool {
             "Emulating; the page sees:".to_string()
         };
         let body = serde_json::to_string_pretty(seen).unwrap_or_default();
-        CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+        crate::compat::text_content(vec![format!("{first}\n{body}").into()])
     }
 
     /// The CDP commands of the call, in order, the viewport and media ones

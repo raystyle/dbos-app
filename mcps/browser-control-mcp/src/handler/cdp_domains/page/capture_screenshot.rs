@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult, ContentBlock, ImageContent},
 };
@@ -339,15 +339,11 @@ fn format_of(data: &str) -> Option<&'static str> {
 /// `format`, the one requested), then `note` when there is one.
 pub(crate) fn image_reply(data: String, format: &str, note: Option<String>) -> CallToolResult {
     let format = format_of(&data).unwrap_or(format);
-    let image = ImageContent::new(data, format!("image/{format}"), None, None);
-    let mut content = vec![ContentBlock::ImageContent(image)];
-    content.extend(note.map(|text| ContentBlock::TextContent(text.into())));
-    CallToolResult {
-        content,
-        is_error: None,
-        meta: None,
-        structured_content: None,
-    }
+    let image = ImageContent::new(data, format!("image/{format}"));
+    let mut content = vec![ContentBlock::Image(image)];
+    content.extend(note.map(|text| ContentBlock::text(text)));
+    // rmcp 模型 non_exhaustive：success 构造器（is_error 默认 Some(false)）
+    CallToolResult::success(content)
 }
 
 /// Clips the capture to the whole document (`Page.getLayoutMetrics`), at
@@ -378,7 +374,7 @@ mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -566,7 +562,7 @@ mod tests {
         let sent = &mock.commands_named("Page.captureScreenshot")[0].params;
         assert_eq!(sent["clip"]["height"], FULL_PAGE_MAX);
         assert_eq!(sent["clip"]["width"], 1905.0);
-        let ContentBlock::TextContent(note) = &reply.content[1] else {
+        let ContentBlock::Text(note) = &reply.content[1] else {
             panic!("no note: {:?}", reply.content);
         };
         assert!(note.text.contains("16384 of 30000"), "{}", note.text);
@@ -696,7 +692,7 @@ mod tests {
     fn mime_type_follows_the_bytes() {
         let mime = |data: &str| {
             let reply = image_reply(data.to_string(), "jpeg", None);
-            let ContentBlock::ImageContent(image) = &reply.content[0] else {
+            let ContentBlock::Image(image) = &reply.content[0] else {
                 panic!("no image");
             };
             image.mime_type.clone()

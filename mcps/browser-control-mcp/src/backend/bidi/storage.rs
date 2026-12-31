@@ -10,7 +10,7 @@ use crate::handler::cdp_domains::storage::cookies::{
 use crate::handler::cdp_domains::storage::web_storage::WebStorageTool;
 use crate::handler::{McpHandler, parse_args};
 use bidi_browser_lite::Tab;
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 
 type ToolResult = Result<CallToolResult, CallToolError>;

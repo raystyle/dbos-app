@@ -10,7 +10,7 @@ use crate::handler::cdp_domains::fetch::enable_proxy_auth::{
 };
 use crate::handler::{McpHandler, parse_args};
 use bidi_browser_lite::{BidiClient, BidiResult, WsResponse};
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -143,7 +143,7 @@ pub(crate) async fn enable_proxy_auth(
         .tab
         .navigate(&prewarm, bidi_browser_lite::ReadinessState::None)
         .await;
-    Ok(CallToolResult::text_content(vec![
+    Ok(crate::compat::text_content(vec![
         "Proxy authentication is configured and active (proxy 407 challenges only). Pre-warming initiated.".into(),
     ]))
 }

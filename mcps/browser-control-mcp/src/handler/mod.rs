@@ -20,9 +20,8 @@ mod schema_compat;
 pub(crate) mod settle;
 pub(crate) mod shutdown;
 
-use async_trait::async_trait;
 use cdp_browser_lite::CdpClient;
-use rust_mcp_sdk::{McpServer, mcp_server::ServerHandler, schema::*};
+use crate::compat::schema::*;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -1828,30 +1827,90 @@ pub(crate) fn find_line_column(source: &str, pattern: &str) -> Option<(u32, u32)
     ))
 }
 
-#[async_trait]
-impl ServerHandler for McpHandler {
-    async fn handle_list_tools_request(
+impl McpHandler {
+    /// 工具清单（本地方法：测试直调站位保形——Arc<dyn McpServer> 参数
+    /// 保留，全部实现忽略它）。
+    pub async fn handle_list_tools_request(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _runtime: Arc<dyn McpServer>,
-    ) -> std::result::Result<ListToolsResult, RpcError> {
+        _runtime: Arc<dyn crate::compat::McpServer>,
+    ) -> std::result::Result<ListToolsResult, String> {
         let allow_cookie_import = self.flags.allow_cookie_import;
-        Ok(ListToolsResult {
-            tools: registry::listed_tools(self)
-                .into_iter()
-                .map(|t| schema_compat::normalize_tool_with_options(t, allow_cookie_import))
-                .collect(),
-            meta: None,
-            next_cursor: None,
-        })
+        // rmcp 模型 non_exhaustive：Default + 赋值（字面构造被拒）
+        let mut result = ListToolsResult::default();
+        result.tools = registry::listed_tools(self)
+            .into_iter()
+            .map(|t| schema_compat::normalize_tool_with_options(t, allow_cookie_import))
+            .collect();
+        Ok(result)
     }
 
-    async fn handle_call_tool_request(
+    /// 工具调用（本地方法，同上保形）。
+    pub async fn handle_call_tool_request(
         &self,
         params: CallToolRequestParams,
-        _runtime: Arc<dyn McpServer>,
-    ) -> std::result::Result<CallToolResult, CallToolError> {
+        _runtime: Arc<dyn crate::compat::McpServer>,
+    ) -> std::result::Result<CallToolResult, crate::compat::CallToolError> {
         registry::call(self, params).await
+    }
+}
+
+/// rmcp 3.17 的 ServerHandler 装配（transport 面接这里）：只覆写
+/// list_tools/call_tool 两法（trait 其余方法带默认实现），委托本地
+/// handle_*（错误/响应形在此转换）。
+impl rmcp::handler::server::ServerHandler for McpHandler {
+    /// initialize 应答（rmcp 经 negotiate_initialize 消费；ServerConfig
+    /// 即 InitializeResult 别名）。
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        crate::server_info::initialize_result()
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> std::result::Result<ListToolsResult, rmcp::model::ErrorData> {
+        self.handle_list_tools_request(None, std::sync::Arc::new(crate::compat::NoopMcpServer))
+            .await
+            .map_err(|e| rmcp::model::ErrorData::internal_error(e, None))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> std::result::Result<rmcp::model::CallToolResponse, rmcp::model::ErrorData> {
+        self.handle_call_tool_request(request, std::sync::Arc::new(crate::compat::NoopMcpServer))
+            .await
+            .map(rmcp::model::CallToolResponse::from)
+            .map_err(rmcp::model::ErrorData::from)
+    }
+}
+
+/// HTTP 会话工厂的共享句柄：McpHandler 字段有非 Arc 项不可 Clone，
+/// 但会话语义要的是同一 handler（浏览器池/注册表共享）——Arc 包一层，
+/// ServerHandler 三法委托。
+pub struct SharedMcpHandler(pub std::sync::Arc<McpHandler>);
+
+impl rmcp::handler::server::ServerHandler for SharedMcpHandler {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        self.0.get_info()
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> std::result::Result<ListToolsResult, rmcp::model::ErrorData> {
+        self.0.list_tools(_request, _context).await
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> std::result::Result<rmcp::model::CallToolResponse, rmcp::model::ErrorData> {
+        self.0.call_tool(request, _context).await
     }
 }
 
@@ -1866,7 +1925,7 @@ pub(crate) fn test_handler() -> McpHandler {
 pub(crate) fn listed_tool_names(handler: &McpHandler) -> Vec<String> {
     registry::listed_tools(handler)
         .into_iter()
-        .map(|t| t.name)
+        .map(|t| t.name.to_string())
         .collect()
 }
 
@@ -1917,61 +1976,9 @@ mod tests {
     struct DummyMcpServer {}
 
     // A dummy implementation of McpServer for testing
-    #[async_trait]
-    impl McpServer for DummyMcpServer {
-        async fn start(self: Arc<Self>) -> rust_mcp_sdk::error::SdkResult<()> {
-            Ok(())
-        }
-        async fn set_client_details(
-            &self,
-            _client_details: InitializeRequestParams,
-        ) -> rust_mcp_sdk::error::SdkResult<()> {
-            Ok(())
-        }
-        fn server_info(&self) -> &InitializeResult {
-            unimplemented!()
-        }
-        fn client_info(&self) -> Option<InitializeRequestParams> {
-            None
-        }
-        async fn auth_info(
-            &self,
-        ) -> tokio::sync::RwLockReadGuard<'_, Option<rust_mcp_sdk::auth::AuthInfo>> {
-            unimplemented!()
-        }
-        async fn auth_info_cloned(&self) -> Option<rust_mcp_sdk::auth::AuthInfo> {
-            None
-        }
-        async fn update_auth_info(&self, _auth_info: Option<rust_mcp_sdk::auth::AuthInfo>) {}
-        async fn wait_for_initialization(&self) {}
-        fn task_store(&self) -> Option<Arc<rust_mcp_sdk::task_store::ServerTaskStore>> {
-            None
-        }
-        fn client_task_store(&self) -> Option<Arc<rust_mcp_sdk::task_store::ClientTaskStore>> {
-            None
-        }
-        async fn stderr_message(&self, _message: String) -> rust_mcp_sdk::error::SdkResult<()> {
-            Ok(())
-        }
-        fn session_id(&self) -> Option<String> {
-            None
-        }
-        async fn send(
-            &self,
-            _message: MessageFromServer,
-            _request_id: Option<RequestId>,
-            _request_timeout: Option<std::time::Duration>,
-        ) -> rust_mcp_sdk::error::SdkResult<Option<ClientMessage>> {
-            Ok(None)
-        }
-        async fn send_batch(
-            &self,
-            _messages: Vec<ServerMessage>,
-            _request_timeout: Option<std::time::Duration>,
-        ) -> rust_mcp_sdk::error::SdkResult<Option<Vec<ClientMessage>>> {
-            Ok(None)
-        }
-    }
+    // （迁移判例：compat::McpServer 是空壳 trait——全部 handler 调用点
+    //   都忽略 runtime 参数，dummy 只保传参站位不保行为面）
+    impl crate::compat::McpServer for DummyMcpServer {}
     #[test]
     fn test_is_local_address() {
         let local = [
@@ -2378,7 +2385,7 @@ mod tests {
         // Without proxy, webmcp and tool groups, 37 tools are listed
         // (33 base + 4 userscript tools, always listed)
         assert_eq!(tools.len(), 37);
-        let tool_names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
+        let tool_names: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
         assert!(tool_names.contains(&"scroll".to_string()));
         assert!(tool_names.contains(&"capture_screenshot".to_string()));
         assert!(tool_names.contains(&"click_element".to_string()));
@@ -2410,7 +2417,7 @@ mod tests {
         // With proxy configured (and webmcp disabled), 38 tools are listed
         // (34 base + 4 userscript)
         assert_eq!(tools.len(), 38);
-        let tool_names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
+        let tool_names: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
         assert!(tool_names.contains(&"enable_proxy_auth".to_string()));
     }
 
@@ -2430,7 +2437,7 @@ mod tests {
         // With webmcp configured (33 + 5 = 38 tools)
         // 38 base + 4 userscript = 42
         assert_eq!(tools.len(), 42);
-        let tool_names: Vec<String> = tools.into_iter().map(|t| t.name).collect();
+        let tool_names: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
         assert!(tool_names.contains(&"webmcp_list_tools".to_string()));
         assert!(tool_names.contains(&"webmcp_invoke_tool".to_string()));
         assert!(tool_names.contains(&"webmcp_get_invocation".to_string()));

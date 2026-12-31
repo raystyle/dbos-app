@@ -140,13 +140,13 @@ pub(crate) mod tests {
     pub(crate) fn call(
         name: &str,
         arguments: serde_json::Value,
-    ) -> rust_mcp_sdk::schema::CallToolRequestParams {
+    ) -> crate::compat::CallToolRequestParams {
         serde_json::from_value(json!({"name": name, "arguments": arguments})).unwrap()
     }
 
     /// The text of a tool reply's first content block.
-    pub(crate) fn reply_text(result: &rust_mcp_sdk::schema::CallToolResult) -> String {
-        result.content[0].as_text_content().unwrap().text.clone()
+    pub(crate) fn reply_text(result: &crate::compat::CallToolResult) -> String {
+        result.content[0].as_text().unwrap().text.clone()
     }
 
     /// A handler whose default Chrome instance talks to the mock on `port`.

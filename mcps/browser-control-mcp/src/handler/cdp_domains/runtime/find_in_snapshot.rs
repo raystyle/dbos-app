@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::util::outline::FIND_MAX_MATCHES;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -59,7 +59,7 @@ impl FindInSnapshotTool {
                 outcome["text"].as_str().unwrap_or_default()
             )
         };
-        Ok(CallToolResult::text_content(vec![reply.into()]))
+        Ok(crate::compat::text_content(vec![reply.into()]))
     }
 
     pub async fn handle(

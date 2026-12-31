@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -230,13 +230,13 @@ impl CookiesTool {
             first.push_str("; values hidden (show_values: true returns them)");
         }
         let body = serde_json::to_string_pretty(&json!({ "cookies": shown })).unwrap_or_default();
-        CallToolResult::text_content(vec![format!("{first}.\n{body}").into()])
+        crate::compat::text_content(vec![format!("{first}.\n{body}").into()])
     }
 
     /// `set`'s reply.
     pub(crate) fn set_reply(&self, target: &str) -> CallToolResult {
         let name = self.name.as_deref().unwrap_or_default();
-        CallToolResult::text_content(vec![format!("Set cookie '{name}' for {target}.").into()])
+        crate::compat::text_content(vec![format!("Set cookie '{name}' for {target}.").into()])
     }
 
     /// Where 'set' put `cookie`: its domain, or `url`.
@@ -361,7 +361,7 @@ pub(crate) fn deleted_reply(deleted: &[Cookie]) -> CallToolResult {
     } else {
         format!("Deleted {} cookie(s): {}.", names.len(), names.join(", "))
     };
-    CallToolResult::text_content(vec![text.into()])
+    crate::compat::text_content(vec![text.into()])
 }
 
 #[cfg(test)]

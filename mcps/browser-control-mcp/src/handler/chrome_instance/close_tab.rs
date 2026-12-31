@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -111,7 +111,7 @@ impl CloseTabTool {
         until_gone(still_listed).await;
         let new_active = super::tab_lifecycle::forget_tab(&session.tabs, &tab_id).await;
 
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             serde_json::json!({
                 "closed_tab_id": tab_id,
                 "active_tab_id": new_active,

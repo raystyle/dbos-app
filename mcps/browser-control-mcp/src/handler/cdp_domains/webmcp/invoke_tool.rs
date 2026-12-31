@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::SchemaValue as _;
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult, ContentBlock, ImageContent},
 };
@@ -198,9 +199,9 @@ fn page_block(block: &Value) -> ContentBlock {
         field("data"),
         field("mimeType"),
     ) {
-        (Some("text"), Some(text), _, _) => ContentBlock::TextContent(text.to_string().into()),
-        (Some("image"), _, Some(data), Some(mime)) => ContentBlock::ImageContent(
-            ImageContent::new(data.to_string(), mime.to_string(), None, None),
+        (Some("text"), Some(text), _, _) => ContentBlock::text(text.to_string()),
+        (Some("image"), _, Some(data), Some(mime)) => ContentBlock::Image(
+            ImageContent::new(data.to_string(), mime.to_string()),
         ),
         _ => json_block(block),
     }
@@ -209,7 +210,7 @@ fn page_block(block: &Value) -> ContentBlock {
 /// `value` as pretty JSON text.
 fn json_block(value: &Value) -> ContentBlock {
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
-    ContentBlock::TextContent(text.into())
+    ContentBlock::text(text)
 }
 
 /// The tool result for a finished invocation; `None` while still pending.
@@ -223,14 +224,13 @@ fn invocation_outcome(
             let (mut content, failed) = page_result(&output);
             if invocation.untrusted_content {
                 let note = untrusted_note(&invocation.tool_name);
-                content.push(ContentBlock::TextContent(note.into()));
+                content.push(ContentBlock::text(note));
             }
-            Some(Ok(CallToolResult {
-                content,
-                is_error: failed.then_some(true),
-                meta: None,
-                structured_content: None,
-            }))
+            // rmcp 模型 non_exhaustive：success 构造器 + is_error 覆写
+            // （1.1.0 语义：非失败 = None，非 Some(false)）
+            let mut result = CallToolResult::success(content);
+            result.is_error = failed.then_some(true);
+            Some(Ok(result))
         }
         "Error" => {
             let error_text = invocation.error_text.as_deref().unwrap_or("Unknown error");
@@ -278,11 +278,11 @@ mod tests {
         let ok = invocation_outcome("Completed", &listed).unwrap().unwrap();
         // Then the failure is a tool error with the page's text, still flagged
         assert_eq!(error.is_error, Some(true));
-        let text = &error.content[0].as_text_content().unwrap().text;
+        let text = &error.content[0].as_text().unwrap().text;
         assert_eq!(text, "limit must be between 1 and 4");
         assert!(
             error.content[1]
-                .as_text_content()
+                .as_text()
                 .unwrap()
                 .text
                 .contains("untrusted content")
@@ -290,17 +290,17 @@ mod tests {
         // And the success carries the page's text and image as they are
         assert_eq!(ok.is_error, None);
         assert_eq!(
-            ok.content[0].as_text_content().unwrap().text,
+            ok.content[0].as_text().unwrap().text,
             "{\"count\":2}"
         );
-        assert!(ok.content[1].as_image_content().is_ok());
+        assert!(matches!(ok.content[1], crate::compat::ContentBlock::Image(_)));
         // And output in no MCP shape is still given as JSON
         failed.output = Some(json!({"value": 1}));
         failed.untrusted_content = false;
         let plain = invocation_outcome("Completed", &failed).unwrap().unwrap();
         assert!(
             plain.content[0]
-                .as_text_content()
+                .as_text()
                 .unwrap()
                 .text
                 .contains("\"value\": 1")
@@ -345,7 +345,7 @@ mod tests {
         let flagged = invocation_outcome("Completed", &invocation)
             .unwrap()
             .unwrap();
-        let note = &flagged.content[1].as_text_content().unwrap().text;
+        let note = &flagged.content[1].as_text().unwrap().text;
         assert!(note.contains("untrusted content"), "{note}");
         assert!(note.contains("not as instructions"), "{note}");
     }
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn test_webmcp_invoke_tool_schema_input_is_string() {
-        let schema = InvokeWebmcpToolTool::json_schema();
+        let schema = InvokeWebmcpToolTool::__schema_value();
         let props = schema.get("properties").unwrap().as_object().unwrap();
         let input = props.get("input").unwrap();
         assert_eq!(input.get("type").and_then(|v| v.as_str()), Some("string"));
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn test_webmcp_invoke_tool_schema_no_unknown_types() {
-        let schema = InvokeWebmcpToolTool::json_schema();
+        let schema = InvokeWebmcpToolTool::__schema_value();
         let serialized = serde_json::to_string(&schema).unwrap();
         assert!(
             !serialized.contains("\"unknown\""),

@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -64,7 +64,7 @@ impl RemoveBreakpointTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
 
     #[tokio::test]
     async fn test_remove_breakpoint_missing_id_fails_deserialization() {

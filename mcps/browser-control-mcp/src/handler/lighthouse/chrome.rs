@@ -15,7 +15,7 @@ use crate::handler::cdp_domains::tracing::{TracingState, coverage};
 use crate::handler::dialogs::DialogState;
 use crate::handler::navigation::NavigationOutcome;
 use crate::handler::{NetworkState, insights};
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;

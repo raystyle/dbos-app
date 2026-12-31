@@ -8,7 +8,7 @@
 //! are worked out here (neither browser marks them).
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -209,7 +209,7 @@ impl CssStyles {
                 "\nNote: {left_out} more rule(s) left out: raise max_rules, or ask for some properties."
             ));
         }
-        CallToolResult::text_content(vec![text.into()])
+        crate::compat::text_content(vec![text.into()])
     }
 }
 
@@ -990,7 +990,7 @@ mod tests {
                 "computed": {"color": "red"}})
         );
         let text = match &styles.reply(4).content[0] {
-            rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.clone(),
+            crate::compat::ContentBlock::Text(t) => t.text.clone(),
             _ => String::new(),
         };
         assert!(

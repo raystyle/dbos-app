@@ -4,10 +4,10 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::input::upload_file::allowed_roots;
 use base64::Engine;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{
-        BlobResourceContents, CallToolError, CallToolRequestParams, CallToolResult, ContentBlock,
+        CallToolError, CallToolRequestParams, CallToolResult, ContentBlock,
         EmbeddedResource,
     },
 };
@@ -136,7 +136,7 @@ impl SavePdfTool {
         );
         let body = json!({"path": shown, "bytes": pdf.len(), "pages": pages});
         let body = serde_json::to_string_pretty(&body).unwrap_or_default();
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             format!("{first}\n{body}").into(),
         ]))
     }
@@ -341,8 +341,15 @@ fn embedded(pdf: &[u8], pages: Option<usize>) -> Result<CallToolResult, CallTool
     }
     let blob = base64::engine::general_purpose::STANDARD.encode(pdf);
     let uri = "browser-control://save_pdf/page.pdf".to_string();
-    let contents = BlobResourceContents::new(blob, uri).with_mime_type("application/pdf");
-    let resource = EmbeddedResource::new(contents.into(), None, None);
+    // rmcp：ResourceContents 是 untagged 枚举（Blob/Text 为变体），
+    // EmbeddedResource::new(resource) 单参
+    let contents = crate::compat::EmbeddedResourceResource::BlobResourceContents {
+        uri,
+        blob,
+        mime_type: Some("application/pdf".to_string()),
+        meta: None,
+    };
+    let resource = EmbeddedResource::new(contents);
     let first = format!(
         "A {}-byte PDF{}.",
         pdf.len(),
@@ -350,15 +357,10 @@ fn embedded(pdf: &[u8], pages: Option<usize>) -> Result<CallToolResult, CallTool
             .map(|n| format!(" of {n} page(s)"))
             .unwrap_or_default()
     );
-    Ok(CallToolResult {
-        content: vec![
-            ContentBlock::TextContent(first.into()),
-            ContentBlock::EmbeddedResource(resource),
-        ],
-        is_error: None,
-        meta: None,
-        structured_content: None,
-    })
+    Ok(CallToolResult::success(vec![
+        ContentBlock::text(first),
+        ContentBlock::Resource(resource),
+    ]))
 }
 
 #[cfg(test)]
@@ -598,7 +600,7 @@ mod tests {
         let args = tool(json!({}));
         let data = base64::engine::general_purpose::STANDARD.encode(PDF);
         let reply = args.deliver(Some(&data), None).await.unwrap();
-        let ContentBlock::EmbeddedResource(resource) = &reply.content[1] else {
+        let ContentBlock::Resource(resource) = &reply.content[1] else {
             panic!("no embedded resource: {reply:?}");
         };
         let resource = serde_json::to_value(&resource.resource).unwrap();

@@ -5,7 +5,7 @@
 //! number an agent reads or writes is 0-based (Firefox's RDP counts from 1;
 //! the backends convert).
 
-use rust_mcp_sdk::schema::CallToolResult;
+use crate::compat::CallToolResult;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -457,7 +457,7 @@ pub(crate) fn pause_reason(native: &str) -> String {
     Eq,
     ::serde::Deserialize,
     ::serde::Serialize,
-    rust_mcp_sdk::macros::JsonSchema,
+    schemars::JsonSchema,
 )]
 pub enum PauseOnExceptions {
     // Each variant is renamed on its own: the schema derive ignores
@@ -541,7 +541,7 @@ pub(crate) fn frame_exception(thrown: &str) -> String {
 
 fn text(first_line: &str, body: &Value) -> CallToolResult {
     let body = serde_json::to_string_pretty(body).unwrap_or_default();
-    CallToolResult::text_content(vec![format!("{first_line}\n{body}").into()])
+    crate::compat::text_content(vec![format!("{first_line}\n{body}").into()])
 }
 
 #[cfg(test)]
@@ -659,7 +659,7 @@ mod tests {
         let first = |step: Step| {
             let reply = stepped(step, None);
             match &reply.content[0] {
-                rust_mcp_sdk::schema::ContentBlock::TextContent(t) => {
+                crate::compat::ContentBlock::Text(t) => {
                     t.text.lines().next().unwrap_or_default().to_string()
                 }
                 _ => String::new(),
@@ -716,7 +716,7 @@ mod tests {
                     {"function_name": "schedule", "url": "http://a/cart.js", "line_number": 20, "column_number": 2}]}]})
         );
         let text = match &stack.reply().content[0] {
-            rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.clone(),
+            crate::compat::ContentBlock::Text(t) => t.text.clone(),
             _ => String::new(),
         };
         assert!(text.starts_with("Paused (exception): 2 frame(s), innermost first; evaluate_on_call_frame takes a frame_index (and on Chrome a scope)."), "{text}");
@@ -734,7 +734,7 @@ mod tests {
             ("uncaught", PauseOnExceptions::None)
         );
         let text = match &PauseOnExceptions::All.reply().content[0] {
-            rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.clone(),
+            crate::compat::ContentBlock::Text(t) => t.text.clone(),
             _ => String::new(),
         };
         assert!(

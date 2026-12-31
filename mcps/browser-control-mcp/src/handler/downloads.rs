@@ -7,7 +7,7 @@
 //! reports each download; an input action that started one says where the
 //! file went, and `list_downloads` lists them.
 
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -351,7 +351,7 @@ async fn listed(state: &Arc<Mutex<DownloadState>>) -> CallToolResult {
     let state = state.lock().await;
     let body = json!({"directory": state.dir(), "downloads": state.since(0)});
     let text = serde_json::to_string_pretty(&body).unwrap_or_default();
-    CallToolResult::text_content(vec![text.into()])
+    crate::compat::text_content(vec![text.into()])
 }
 
 #[cfg(test)]

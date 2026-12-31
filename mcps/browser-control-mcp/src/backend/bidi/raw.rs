@@ -5,8 +5,8 @@ use crate::handler::cdp_domains::event_pump::ListenerHandles;
 use crate::handler::{CustomState, McpHandler, parse_args};
 use crate::util::sync::{read, write};
 use bidi_browser_lite::bidi_lite::rdp::client::RdpClient;
-use rust_mcp_sdk::macros;
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat as macros;
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
@@ -134,7 +134,7 @@ pub(crate) async fn send_bidi_command(
     let (_, tab) = session.tab(args.tab_id.as_deref()).await?;
     record_subscription(&session, &args.method, &bidi_params);
     let result = super::page::command(&tab.tab, &args.method, bidi_params).await?;
-    Ok(CallToolResult::text_content(vec![
+    Ok(crate::compat::text_content(vec![
         format!(
             "Command '{}' executed successfully.\n{}",
             args.method,
@@ -172,7 +172,7 @@ pub(crate) async fn send_rdp_request(
         .request(&to, &args.request_type, rdp_params)
         .await
         .map_err(|e| super::rdp_protocol_error(&args.request_type, &e))?;
-    Ok(CallToolResult::text_content(vec![
+    Ok(crate::compat::text_content(vec![
         serde_json::to_string_pretty(&reply.body)
             .unwrap_or_default()
             .into(),
@@ -334,7 +334,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let text = reply.content[0].as_text_content().unwrap().text.clone();
+        let text = reply.content[0].as_text().unwrap().text.clone();
         assert!(
             text.starts_with("Command 'browsingContext.getTree' executed successfully."),
             "{text}"

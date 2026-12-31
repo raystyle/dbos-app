@@ -1,7 +1,7 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::debugging;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -98,7 +98,7 @@ mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;

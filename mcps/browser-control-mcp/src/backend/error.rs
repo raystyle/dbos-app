@@ -56,7 +56,7 @@ pub enum BackendError {
     },
 }
 
-impl From<BackendError> for rust_mcp_sdk::schema::CallToolError {
+impl From<BackendError> for crate::compat::CallToolError {
     fn from(error: BackendError) -> Self {
         Self::from_message(error.to_string())
     }

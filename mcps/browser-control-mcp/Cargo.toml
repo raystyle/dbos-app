@@ -1,4 +1,5 @@
 [workspace]
+members = ["macros"]
 
 [package]
 name = "browser-control-mcp"
@@ -76,8 +77,11 @@ chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive"] }
 # Registrable domain (eTLD+1) for "same site" (Public Suffix List, embedded).
 psl = "2.1.241"
-rust-mcp-sdk = { version = "1.1.0", default-features = false, features = ["server", "macros", "stdio", "streamable-http"] }
-rust-mcp-axum = "1.0.2"
+# rmcp 3.17（选型普查裁定：fork 迁移主栈；过渡期 rust-mcp-sdk 保留至
+# 编译全绿后删除）
+rmcp = { version = "3.17", features = ["server", "transport-io", "transport-streamable-http-server"] }
+schemars = "1.2.3"
+bcm-tool-macros = { path = "macros" }
 # /ui 可视操作面的 WS 通道与路由挂载（版本对齐 rust-mcp-axum 的 0.8.9，
 # feature 合并只补 ws，不影响 MCP 面）。
 axum = { version = "0.8.9", features = ["ws", "query"] }

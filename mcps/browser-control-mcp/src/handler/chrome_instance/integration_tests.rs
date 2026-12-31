@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::handler::chrome_instance::ChromeManager;
 use crate::handler::chrome_instance::cdp_browser_manager::{CdpBrowserManager, RealLauncher};
 use crate::handler::chrome_instance::launch::LaunchParams;
-use rust_mcp_sdk::schema::{CallToolResult, ContentBlock};
+use crate::compat::{CallToolResult, ContentBlock};
 
 trait ContentBlockExt {
     fn as_text(&self) -> Option<&str>;
@@ -13,7 +13,7 @@ trait ContentBlockExt {
 impl ContentBlockExt for ContentBlock {
     fn as_text(&self) -> Option<&str> {
         match self {
-            ContentBlock::TextContent(t) => Some(&t.text),
+            ContentBlock::Text(t) => Some(&t.text),
             _ => None,
         }
     }
@@ -378,7 +378,7 @@ async fn given_real_chrome_when_multiple_tabs_opened_then_console_logs_are_isola
 async fn listed_tab_ids(handler: &crate::handler::McpHandler) -> Vec<String> {
     let list = call(handler, "list_tabs", json!({})).await;
     let json: serde_json::Value =
-        serde_json::from_str(list.content[0].as_text().expect("text")).expect("JSON");
+        serde_json::from_str(list.content[0].as_text().expect("text").text.as_str()).expect("JSON");
     json["tabs"]
         .as_array()
         .expect("tabs must be an array")
@@ -393,7 +393,7 @@ async fn call(
     name: &str,
     arguments: serde_json::Value,
 ) -> CallToolResult {
-    let params: rust_mcp_sdk::schema::CallToolRequestParams =
+    let params: crate::compat::CallToolRequestParams =
         serde_json::from_value(json!({"name": name, "arguments": arguments})).unwrap();
     crate::handler::registry::call(handler, params)
         .await
@@ -405,7 +405,9 @@ async fn call(
 fn extract_tab_id(result: &CallToolResult) -> String {
     let text = result.content[0]
         .as_text()
-        .expect("open_tab response must be text");
+        .expect("open_tab response must be text")
+        .text
+        .as_str();
     let json: serde_json::Value =
         serde_json::from_str(text).expect("open_tab response must be JSON");
     json["tab_id"]

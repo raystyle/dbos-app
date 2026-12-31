@@ -42,14 +42,14 @@ use crate::handler::{McpHandler, NetworkRequest, TargetArgs, parse_args};
 use crate::util::js::FillMode;
 use crate::util::sync::{read, write};
 use bidi_browser_lite::Tab;
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 type ToolResult = Result<CallToolResult, CallToolError>;
 
 fn text(value: impl Into<String>) -> CallToolResult {
-    CallToolResult::text_content(vec![value.into().into()])
+    crate::compat::text_content(vec![value.into().into()])
 }
 
 /// The session and tab a call addresses, refused while a JavaScript dialog
@@ -2565,7 +2565,7 @@ mod tests {
             sent["clip"],
             json!({"type": "box", "x": 0.0, "y": 0.0, "width": 1905.0, "height": FULL_PAGE_MAX})
         );
-        let note = &reply.content[1].as_text_content().unwrap().text;
+        let note = &reply.content[1].as_text().unwrap().text;
         assert!(note.contains("16384 of 30000"), "{note}");
         ts::stop(&handler).await;
     }

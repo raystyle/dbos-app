@@ -11,7 +11,7 @@
 //! [`exception_message`]'s wording. A result over [`EVAL_MAX_CHARS`] is cut
 //! (strings) or described (objects) and marked `truncated: true`.
 
-use rust_mcp_sdk::schema::CallToolResult;
+use crate::compat::CallToolResult;
 use serde_json::{Value, json};
 
 /// A page function declaring `bcmPreview` (`previewer!`) first: `concat_preview!(head,
@@ -248,7 +248,7 @@ impl Evaluation {
     /// The tool reply: the bounded reply object as pretty JSON.
     pub(crate) fn reply(&self) -> CallToolResult {
         let body = serde_json::to_string_pretty(&self.bounded().to_json()).unwrap_or_default();
-        CallToolResult::text_content(vec![body.into()])
+        crate::compat::text_content(vec![body.into()])
     }
 }
 

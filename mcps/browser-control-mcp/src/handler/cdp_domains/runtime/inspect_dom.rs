@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -36,7 +36,7 @@ impl InspectDomTool {
         let expression = crate::util::js::dom_query(args.query.as_deref(), before, after);
         let outcome = crate::handler::snippet_value(&target, &expression).await?;
         let report = crate::util::text::dom_report(&outcome, args.query.as_deref(), before, after);
-        Ok(CallToolResult::text_content(vec![report.into()]))
+        Ok(crate::compat::text_content(vec![report.into()]))
     }
 
     /// Characters of context before and after a match (defaults 200).
@@ -49,7 +49,7 @@ impl InspectDomTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     #[tokio::test]

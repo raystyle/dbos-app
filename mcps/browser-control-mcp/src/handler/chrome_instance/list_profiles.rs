@@ -1,4 +1,4 @@
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -39,7 +39,7 @@ impl ListProfilesTool {
                 "No stored profiles yet. open_instance with {\"profile\": \"<name>\"} creates one; its logins, cookies and extensions persist across restarts."
             );
         }
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             serde_json::to_string_pretty(&reply)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?
                 .into(),

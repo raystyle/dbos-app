@@ -2,7 +2,7 @@ use super::keys::Shortcut;
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::util::js::FillMode;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -116,7 +116,7 @@ pub(crate) fn selected_reply(count: Option<u64>, selector: &str) -> CallToolResu
         Some(1) => "1 option, one per line of the text,".to_string(),
         Some(count) => format!("{count} options, one per line of the text,"),
     };
-    CallToolResult::text_content(vec![
+    crate::compat::text_content(vec![
         format!("Successfully selected {what} in '{selector}'.").into(),
     ])
 }
@@ -132,7 +132,7 @@ fn set_reply(value: &Value, selector: &str) -> CallToolResult {
             "\nNote: '{selector}' holds {held:?}: the input adjusted the value (a range keeps to its step and bounds)."
         ));
     }
-    CallToolResult::text_content(vec![text.into()])
+    crate::compat::text_content(vec![text.into()])
 }
 
 /// The reply from the result snippet (`util::js::fill_result`): an error
@@ -150,10 +150,10 @@ pub(crate) fn fill_reply(value: &Value, selector: &str) -> Result<CallToolResult
         format!("Successfully filled input '{selector}' with text.")
     };
     if value["matches"].as_bool() == Some(true) {
-        return Ok(CallToolResult::text_content(vec![done.into()]));
+        return Ok(crate::compat::text_content(vec![done.into()]));
     }
     if value["unchecked"].as_bool() == Some(true) {
-        return Ok(CallToolResult::text_content(vec![
+        return Ok(crate::compat::text_content(vec![
             format!("{done}\nNote: '{selector}' is an editor of its own (such as Monaco): its content could not be read back, so the text was typed but not checked.").into(),
         ]));
     }
@@ -164,7 +164,7 @@ pub(crate) fn fill_reply(value: &Value, selector: &str) -> Result<CallToolResult
             "'{selector}' {state} after typing: the field rejected the text (for example letters in a number field, or a date field that needs its own format). Set the value with 'evaluate_js' instead."
         )));
     }
-    Ok(CallToolResult::text_content(vec![
+    Ok(crate::compat::text_content(vec![
         format!("{done}\nNote: the field holds something other than the text (the page or the field reformatted it, for example a mask or maxlength).").into(),
     ]))
 }
@@ -271,7 +271,7 @@ pub(crate) async fn fill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     /// ISSUE-81 (Chrome): a newline in a textarea or contenteditable is the
@@ -375,7 +375,7 @@ mod tests {
         let first_o = keys.iter().position(|(k, _)| k == "o").unwrap();
         assert!(first_a < first_o, "{keys:?}");
         assert_eq!(keys[first_a].1, 2, "Control held: {keys:?}");
-        let text = &reply.content[0].as_text_content().unwrap().text;
+        let text = &reply.content[0].as_text().unwrap().text;
         assert!(text.contains("could not be read back"), "{text}");
     }
 
@@ -395,7 +395,7 @@ mod tests {
             )
         };
         let reply = fill("2026-10-31").await.unwrap();
-        let text = &reply.content[0].as_text_content().unwrap().text;
+        let text = &reply.content[0].as_text().unwrap().text;
         assert_eq!(text, "Successfully set the value of '#d'.");
         assert!(mock.commands_named("Input.dispatchKeyEvent").is_empty());
         let snapped = json!({"status": "set", "matches": false, "value": "100"});
@@ -411,7 +411,7 @@ mod tests {
         let Ok(FillStart::Done(reply)) = fill_start(prepared, "#d") else {
             panic!("not done: {prepared}");
         };
-        reply.content[0].as_text_content().unwrap().text.clone()
+        reply.content[0].as_text().unwrap().text.clone()
     }
 
     /// ISSUE-32: append types after the content, says so, and fails when
@@ -441,7 +441,7 @@ mod tests {
             expressions[0].contains("const append = true;"),
             "{expressions:?}"
         );
-        let text = &reply.content[0].as_text_content().unwrap().text;
+        let text = &reply.content[0].as_text().unwrap().text;
         assert!(
             text.starts_with("Successfully appended text to '#q'."),
             "{text}"

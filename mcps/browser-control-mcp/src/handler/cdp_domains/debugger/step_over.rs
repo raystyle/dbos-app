@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::debugging::{self, Step};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -107,7 +107,7 @@ async fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     #[tokio::test]

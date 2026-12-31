@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -61,7 +61,7 @@ pub(crate) fn dragged_reply(
         text.push_str("\nNote: ");
         text.push_str(note);
     }
-    CallToolResult::text_content(vec![text.into()])
+    crate::compat::text_content(vec![text.into()])
 }
 
 impl DragTool {

@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -108,7 +108,7 @@ impl GetPerformanceMetricsTool {
         let body = serde_json::to_string_pretty(&metrics).unwrap_or_default();
         let note = args.collects_garbage().then_some(COLLECTED_NOTE);
         let blocks = std::iter::once(body).chain(note.map(str::to_string));
-        Ok(CallToolResult::text_content(
+        Ok(crate::compat::text_content(
             blocks.map(Into::into).collect(),
         ))
     }
@@ -269,7 +269,7 @@ mod tests {
             (json!(2.0), json!(50.0), json!(7.0))
         );
         assert_eq!(metrics["JSHeapUsedSize"], 1024.0);
-        let note = reply.content[1].as_text_content().unwrap().text.clone();
+        let note = reply.content[1].as_text().unwrap().text.clone();
         assert!(note.starts_with("Garbage was collected first"), "{note}");
         // And without it nothing is collected
         let args = json!({"tab_id": tab_id});

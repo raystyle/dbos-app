@@ -4,7 +4,7 @@
 use crate::backend::BrowserKind;
 use crate::handler::McpHandler;
 use bidi_browser_lite::test_support::MockFirefox;
-use rust_mcp_sdk::schema::{CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 
 /// How long a test waits for traffic that follows a call asynchronously.
@@ -42,7 +42,7 @@ pub(crate) fn call(name: &str, arguments: Value) -> CallToolRequestParams {
 
 /// The text of the first content block.
 pub(crate) fn text(result: &CallToolResult) -> String {
-    result.content[0].as_text_content().unwrap().text.clone()
+    result.content[0].as_text().unwrap().text.clone()
 }
 
 /// The JSON object a reply carries after its first line (or the whole

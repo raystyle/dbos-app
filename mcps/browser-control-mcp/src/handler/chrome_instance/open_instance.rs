@@ -4,7 +4,7 @@ use crate::handler::chrome_instance::cdp_browser_manager::{CdpBrowserManager, Re
 use crate::handler::chrome_instance::launch::{ChromeFeature, LaunchParams};
 use crate::handler::chrome_instance::registry::InstanceDescriptor;
 use crate::handler::{BrowserSession, McpHandler};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -167,7 +167,7 @@ impl OpenInstanceTool {
             "port": desc.port,
             "profile_dir": desc.profile_dir,
         });
-        Ok(CallToolResult::text_content(vec![reply.to_string().into()]))
+        Ok(crate::compat::text_content(vec![reply.to_string().into()]))
     }
 
     /// Whether the new instance runs headless: the `headless` argument, else

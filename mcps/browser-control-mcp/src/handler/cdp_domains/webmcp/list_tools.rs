@@ -1,6 +1,7 @@
 use crate::handler::McpHandler;
+use crate::compat::SchemaValue as _;
 use crate::handler::cdp_domains::webmcp::WebmcpAvailability;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -114,7 +115,7 @@ impl ListWebmcpToolsTool {
             content_list.push(warn_text.to_string().into());
         }
 
-        Ok(CallToolResult::text_content(content_list))
+        Ok(crate::compat::text_content(content_list))
     }
 }
 
@@ -260,7 +261,7 @@ mod tests {
 
     #[test]
     fn test_list_tools_schema_no_unknown_types() {
-        let schema = ListWebmcpToolsTool::json_schema();
+        let schema = ListWebmcpToolsTool::__schema_value();
         let serialized = serde_json::to_string(&schema).unwrap();
         assert!(
             !serialized.contains("\"unknown\""),

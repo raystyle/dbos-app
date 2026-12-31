@@ -7,7 +7,7 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::log::{LogState, canonical_level};
 use crate::util::outline::{ELEMENT_HELPERS, ELEMENT_LOCATORS};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -327,7 +327,7 @@ impl AuditPageTool {
         let audits = self.checks(&found, log, None).await;
         let url = found["url"].as_str().unwrap_or_default();
         let notes = found["notes"].clone();
-        CallToolResult::text_content(vec![summarize(&self.wanted(), url, audits, notes).into()])
+        crate::compat::text_content(vec![summarize(&self.wanted(), url, audits, notes).into()])
     }
 
     /// The checks the page ran, then (with best practices) the console's,

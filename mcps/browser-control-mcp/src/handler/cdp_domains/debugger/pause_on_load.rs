@@ -5,7 +5,7 @@
 
 use crate::handler::McpHandler;
 use crate::handler::debugging::{self, PauseLocation};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -149,7 +149,7 @@ fn reply(paused: Option<&PauseLocation>) -> CallToolResult {
         None => "Page reloaded, but it has not paused yet (within 5 s): the pause comes when the new document starts running; call_stack shows it, and resume continues it.".to_string(),
     };
     let body = serde_json::to_string_pretty(&debugging::pause_json(paused)).unwrap_or_default();
-    CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+    crate::compat::text_content(vec![format!("{first}\n{body}").into()])
 }
 
 #[cfg(test)]
@@ -158,7 +158,7 @@ mod tests {
     use crate::handler::McpHandler;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;

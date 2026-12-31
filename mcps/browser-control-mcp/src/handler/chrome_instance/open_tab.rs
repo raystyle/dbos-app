@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -207,7 +207,7 @@ impl OpenTabTool {
             None => url,
         };
 
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             serde_json::json!({
                 "tab_id": tab_id,
                 "target_id": target_id,

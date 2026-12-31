@@ -11,6 +11,8 @@
 //! is documented and testable.
 
 pub mod backend;
+pub mod compat;
+
 pub mod cli;
 mod handler;
 pub mod secrets;
@@ -18,8 +20,7 @@ pub mod server_info;
 pub mod util;
 
 pub use cli::Args;
-use handler::{HandlerParams, McpHandler};
-use rust_mcp_sdk::{mcp_server::server_runtime, *};
+use handler::{HandlerParams, McpHandler, SharedMcpHandler};
 
 /// Runs the MCP server over stdio until its transport ends or the process
 /// is asked to stop, then stops every browser it started (Firefox keeps an
@@ -37,26 +38,23 @@ pub async fn run(args: Args) -> std::process::ExitCode {
     if let Some(addr) = args.listen.clone() {
         return run_http(args, secrets, addr).await;
     }
-    let transport = match StdioTransport::new(TransportOptions::default()) {
-        Ok(transport) => transport,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot open the stdio transport");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
     let handler = build_handler(args, secrets);
     let shutdown = handler.shutdown_hook();
-    let server = server_runtime::create_server(mcp_server::McpServerOptions {
-        server_details: server_info::initialize_result(),
-        transport,
-        handler: handler.to_mcp_server_handler(),
-        task_store: None,
-        client_task_store: None,
-        message_observer: None,
-    });
-    let served = tokio::select! {
-        result = server.start() => result.map_err(|e| e.to_string()),
-        () = stop_signal() => Ok(()),
+    // rmcp：serve(stdio) 完成握手后返回 RunningService；waiting 等传输终
+    // 或 stop_signal 取消。server_info（initialize_result）经 rmcp 的
+    // negotiate_initialize 默认实现消费（ServerHandler::get_info）。
+    use rmcp::service::ServiceExt as _;
+    let running = handler.serve(rmcp::transport::stdio()).await;
+    let served = match running {
+        Ok(service) => {
+            tokio::select! {
+                result = service.waiting() => {
+                    result.map(|_| ()).map_err(|e| e.to_string())
+                }
+                () = stop_signal() => Ok(()),
+            }
+        }
+        Err(e) => Err(e.to_string()),
     };
     if let Err(e) = &served {
         tracing::error!(error = %e, "server stopped with an error");
@@ -160,45 +158,52 @@ async fn run_http(args: Args, secrets: secrets::Secrets, addr: String) -> std::p
             return std::process::ExitCode::FAILURE;
         }
     };
-    // hvperv:DNS-rebinding 防护接线——wildcard 绑定(0.0.0.0)时 SDK 无法自动推导
-    // allowed_hosts(只打警告),HTTP 面等于不设防;--allowed-hosts 显式给值后
-    // Host 头不匹配的请求 403(browser-tools-mcp 1.x RCE 坑史对拍项)。
-    let allowed_hosts = parse_allowed_hosts(args.allowed_hosts.as_deref());
+    // hvperv:DNS-rebinding 防护接线——wildcard 绑定(0.0.0.0)时
+    // StreamableHttpService 无法自动推导 allowed_hosts(只打警告),HTTP 面
+    // 等于不设防;--allowed-hosts 显式给值后 Host 头不匹配的请求 403
+    // (browser-tools-mcp 1.x RCE 坑史对拍项)。
+    let allowed_hosts = parse_allowed_hosts(args.allowed_hosts.as_deref()).unwrap_or_default();
     let handler = build_handler(args, secrets);
     let shutdown = handler.shutdown_hook();
-    // /ui 聚合面先行抽出（下方 to_mcp_server_handler(self) 消费 handler，
-    // /ui 路由此后只依赖 UiFace——registry/default_session 自持）
+    // /ui 聚合面先行抽出（/mcp 的会话工厂消费 handler，/ui 路由此后只
+    // 依赖 UiFace——registry/default_session 自持）
     let ui_face = handler.ui.clone();
-    let server = rust_mcp_axum::create_axum_server(
-        server_info::initialize_result(),
-        handler.to_mcp_server_handler(),
-        rust_mcp_axum::AxumServerOptions {
-            host,
-            port,
-            event_store: Some(std::sync::Arc::new(
-                rust_mcp_sdk::event_store::InMemoryEventStore::default(),
-            )),
-            dns_rebinding: rust_mcp_sdk::mcp_http::DnsRebindingOptions {
-                allowed_hosts,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
+    let handler = std::sync::Arc::new(handler);
+    // rmcp：StreamableHttpService 每会话经工厂拿一份 ServerHandler
+    // （McpHandler 字段全 Arc，clone 廉价；DNS-rebinding 经 with_allowed_hosts）
+    let mcp_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        move || Ok(SharedMcpHandler(handler.clone())),
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()
+            .into(),
+        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+            .with_allowed_hosts(allowed_hosts),
+    );
     // hvperv:/ui 可视操作面——CDP screencast 旁路（chrome-ui-cdp-screencast
     // 裁定）：静态页 + WS（帧下行/输入上行/租约仲裁）。守卫：自带 Origin
-    // 校验 + 可选 UI_TOKEN（/mcp 的 DnsRebindingOptions 不覆盖附加路由）。
-    .with_route(
-        "/ui",
-        axum::routing::get(crate::handler::ui::routes::serve_page),
-    )
-    .with_route(
-        "/ui/ws",
-        axum::routing::get(crate::handler::ui::routes::ws_upgrade)
-            .with_state(ui_face),
-    );
+    // 校验 + 可选 UI_TOKEN（/mcp 的 allowed_hosts 不覆盖附加路由）。
+    let app = axum::Router::new()
+        .route_service("/mcp", mcp_service)
+        .route(
+            "/ui",
+            axum::routing::get(crate::handler::ui::routes::serve_page),
+        )
+        .route(
+            "/ui/ws",
+            axum::routing::get(crate::handler::ui::routes::ws_upgrade)
+                .with_state(ui_face),
+        );
+    let listener = match tokio::net::TcpListener::bind((host.as_str(), port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot bind {host}:{port}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let served = tokio::select! {
-        result = server.start() => result.map_err(|e| e.to_string()),
+        result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        ) => result.map_err(|e| e.to_string()),
         () = stop_signal() => Ok(()),
     };
     if let Err(e) = &served {

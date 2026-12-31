@@ -1,5 +1,6 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::SchemaValue as _;
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -86,7 +87,7 @@ impl ListWebmcpInvocationsTool {
         let content = serde_json::to_string_pretty(&invocations).map_err(|e| {
             CallToolError::from_message(format!("Failed to serialize invocations: {}", e))
         })?;
-        Ok(CallToolResult::text_content(vec![content.into()]))
+        Ok(crate::compat::text_content(vec![content.into()]))
     }
 }
 
@@ -200,7 +201,7 @@ mod tests {
 
     #[test]
     fn test_list_invocations_schema_no_unknown_types() {
-        let schema = ListWebmcpInvocationsTool::json_schema();
+        let schema = ListWebmcpInvocationsTool::__schema_value();
         let serialized = serde_json::to_string(&schema).unwrap();
         assert!(
             !serialized.contains("\"unknown\""),

@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -46,7 +46,7 @@ impl StopChromeTool {
         } else {
             "Chrome instance stopped successfully.".to_string()
         };
-        Ok(CallToolResult::text_content(vec![text.into()]))
+        Ok(crate::compat::text_content(vec![text.into()]))
     }
 }
 
@@ -54,7 +54,7 @@ impl StopChromeTool {
 mod tests {
     use super::*;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;

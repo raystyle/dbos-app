@@ -1,5 +1,5 @@
 use cdp_browser_lite::{BrowserConfig, LaunchMode, ProfileMode};
-use rust_mcp_sdk::macros;
+use crate::compat as macros;
 
 /// Curated Chrome capability presets an MCP client may request when restarting
 /// the browser.

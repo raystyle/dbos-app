@@ -8,7 +8,7 @@ use super::save_pdf::OutputFile;
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use base64::Engine;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -110,7 +110,7 @@ impl RecordVideoTool {
             "start" => {
                 let method = "Page.startScreenRecording";
                 command(&target, method, args.start_params()).await?;
-                Ok(CallToolResult::text_content(vec![STARTED.into()]))
+                Ok(crate::compat::text_content(vec![STARTED.into()]))
             }
             _ => {
                 let reply = command(&target, "Page.stopScreenRecording", json!({})).await?;
@@ -240,7 +240,7 @@ async fn write_video(
     );
     let body = json!({"path": shown, "bytes": video.len(), "duration_s": duration});
     let body = serde_json::to_string_pretty(&body).unwrap_or_default();
-    Ok(CallToolResult::text_content(vec![
+    Ok(crate::compat::text_content(vec![
         format!("{first}\n{body}").into(),
     ]))
 }

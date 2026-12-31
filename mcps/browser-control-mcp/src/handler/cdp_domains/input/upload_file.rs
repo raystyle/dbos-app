@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -92,7 +92,7 @@ impl UploadFileTool {
             self.selector,
             names.join(", ")
         );
-        CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+        crate::compat::text_content(vec![format!("{first}\n{body}").into()])
     }
 
     pub async fn handle(

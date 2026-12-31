@@ -1,7 +1,7 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::evaluation::{self, Evaluation};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -213,7 +213,7 @@ mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -278,7 +278,7 @@ mod tests {
         assert!(!call_result.content.is_empty());
         // TOL-08: the reply is JSON, not the Rust Debug of the protocol message
         let text = call_result.content[0]
-            .as_text_content()
+            .as_text()
             .unwrap()
             .text
             .clone();

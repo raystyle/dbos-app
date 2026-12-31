@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::chrome_instance::launch::ChromeFeature;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -101,7 +101,7 @@ impl RestartChromeTool {
         drop(manager);
         record_features(handler, tool.instance_id.as_deref(), &features);
         first_tab_registered(&session).await;
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             format!("Chrome instance restarted successfully. Features: {summary}.").into(),
         ]))
     }
@@ -157,7 +157,7 @@ mod tests {
     use crate::handler::chrome_instance::ChromeManager;
     use crate::handler::chrome_instance::MockChromeManager;
     use crate::handler::chrome_instance::open_instance::OpenInstanceTool;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn given_every_feature_preset_when_building_tool_descriptions_then_literal_is_documented() {
         // Documented where the agent fills it in: the `features` argument.
-        let features = |tool: rust_mcp_sdk::schema::Tool| {
+        let features = |tool: crate::compat::Tool| {
             let schema = serde_json::to_value(tool.input_schema).unwrap();
             schema["properties"]["features"]["description"]
                 .as_str()

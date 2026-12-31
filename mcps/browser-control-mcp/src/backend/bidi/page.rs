@@ -526,7 +526,7 @@ pub(crate) async fn poll_snippet(
     });
     let method = "script.evaluate";
     let stop = |message: String| {
-        CheckError::Stop(rust_mcp_sdk::schema::CallToolError::from_message(message))
+        CheckError::Stop(crate::compat::CallToolError::from_message(message))
     };
     let relaxed = std::sync::atomic::Ordering::Relaxed;
     let reply = match tab.send_raw_command(method, params).await {

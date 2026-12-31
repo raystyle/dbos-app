@@ -11,7 +11,7 @@
 //! into something no longer masked, and images (screenshots, PDFs) are not
 //! masked.
 
-use rust_mcp_sdk::schema::{
+use crate::compat::{
     CallToolError, CallToolRequestParams, CallToolResult, ContentBlock, EmbeddedResourceResource,
 };
 use serde_json::Value;
@@ -143,7 +143,10 @@ impl Secrets {
                 for value in result
                     .structured_content
                     .iter_mut()
-                    .flat_map(|m| m.values_mut())
+                    .flat_map(|v| match v {
+                        serde_json::Value::Object(m) => m.values_mut().collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    })
                 {
                     self.mask_value(value);
                 }
@@ -163,12 +166,14 @@ impl Secrets {
 
     fn mask_block(&self, block: &mut ContentBlock) {
         match block {
-            ContentBlock::TextContent(content) => content.text = self.mask(&content.text),
-            ContentBlock::EmbeddedResource(embedded) => {
-                if let EmbeddedResourceResource::TextResourceContents(contents) =
+            ContentBlock::Text(content) => content.text = self.mask(&content.text),
+            // rmcp：Resource(ResourceContents) 变体，TextResourceContents
+            // 是具名域 struct 变体
+            ContentBlock::Resource(embedded) => {
+                if let EmbeddedResourceResource::TextResourceContents { text, .. } =
                     &mut embedded.resource
                 {
-                    contents.text = self.mask(&contents.text);
+                    *text = self.mask(text);
                 }
             }
             _ => {}
@@ -190,7 +195,7 @@ impl Secrets {
         &self,
         mut params: CallToolRequestParams,
     ) -> Result<CallToolRequestParams, CallToolError> {
-        if !TYPING_TOOLS.contains(&params.name.as_str()) {
+        if !TYPING_TOOLS.contains(&params.name.as_ref()) {
             return Ok(params);
         }
         let fill_form = params.name == "fill_form";
@@ -473,10 +478,10 @@ mod tests {
     #[test]
     fn outcomes_are_masked() {
         let s = secrets();
-        let mut result = CallToolResult::text_content(vec!["typed hunter22".to_string().into()]);
-        result.structured_content = Some(json!({"v": ["hunter22"]}).as_object().unwrap().clone());
+        let mut result = crate::compat::text_content(vec!["typed hunter22".to_string().into()]);
+        result.structured_content = Some(json!({"v": ["hunter22"]}));
         let masked = s.mask_outcome(Ok(result)).unwrap();
-        let text = masked.content[0].as_text_content().unwrap().text.clone();
+        let text = masked.content[0].as_text().unwrap().text.clone();
         assert_eq!(text, "typed <secret:PASS>");
         assert_eq!(masked.structured_content.unwrap()["v"][0], "<secret:PASS>");
         let error = s.mask_outcome(Err(CallToolError::from_message("threw hunter22")));

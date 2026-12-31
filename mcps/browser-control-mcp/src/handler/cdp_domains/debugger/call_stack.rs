@@ -5,7 +5,7 @@
 
 use crate::handler::McpHandler;
 use crate::handler::debugging::{self, PauseOnExceptions};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };

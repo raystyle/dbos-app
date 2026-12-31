@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::util::outline::SNAPSHOT_MAX_CHARS;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -50,7 +50,7 @@ impl SnapshotTool {
                 "\n[Cut at {SNAPSHOT_MAX_CHARS} characters: narrow it with 'selector' or 'depth', or search it with 'find_in_snapshot'.]"
             ));
         }
-        Ok(CallToolResult::text_content(vec![reply.into()]))
+        Ok(crate::compat::text_content(vec![reply.into()]))
     }
 
     /// The outline of the page with its frames of another origin in place

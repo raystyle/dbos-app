@@ -6,7 +6,7 @@ use crate::handler::navigation::{
     DOWNLOAD, LOAD_TIMEOUT, NOT_LOADED_NOTE, NavigationOutcome, document_response, load_before,
 };
 use crate::handler::{BrowserSession, McpHandler, is_local_address};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -686,7 +686,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -1663,7 +1663,7 @@ pub(crate) mod tests {
         .unwrap();
         let result = NavigateTool::handle(params, &handler).await.unwrap();
         // Then the text is the prefix followed by a JSON object
-        let text = result.content[0].as_text_content().unwrap().text.clone();
+        let text = result.content[0].as_text().unwrap().text.clone();
         let (prefix, body) = text.split_once('\n').unwrap();
         assert_eq!(prefix, "Navigated to https://example.com.");
         assert!(

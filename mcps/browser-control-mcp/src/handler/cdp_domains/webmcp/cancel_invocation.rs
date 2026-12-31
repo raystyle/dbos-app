@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -63,7 +63,7 @@ impl CancelWebmcpInvocationTool {
             "status": status,
         });
         let body = serde_json::to_string_pretty(&reply).unwrap_or_default();
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             format!("{note}\n{body}").into(),
         ]))
     }

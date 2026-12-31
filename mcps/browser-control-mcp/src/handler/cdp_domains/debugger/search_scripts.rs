@@ -1,5 +1,5 @@
 use crate::handler::{McpHandler, extract_from_value, find_line_column};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -32,7 +32,7 @@ impl SearchScriptsTool {
         // Check empty query BEFORE connecting — this is a pure state query
         if args.query.is_empty() {
             let count = debugger_state.lock().await.scripts.len();
-            return Ok(CallToolResult::text_content(vec![
+            return Ok(crate::compat::text_content(vec![
                 format!("Total cached scripts: {}", count).into(),
             ]));
         }
@@ -70,7 +70,7 @@ impl SearchScriptsTool {
         {
             report.add_released_inline(&args.query, &page, &known);
         }
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             report.text(&args.query).into(),
         ]))
     }
@@ -275,7 +275,7 @@ mod tests {
     use crate::handler::ScriptInfo;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;

@@ -1,6 +1,6 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::{McpHandler, NetworkRequest, WebSocketFrame};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -238,7 +238,7 @@ impl GetNetworkLogsTool {
         }
         if !filters.include_details {
             let text = summary(&filters, &snapshot, &notes);
-            return Ok(CallToolResult::text_content(vec![text.into()]));
+            return Ok(crate::compat::text_content(vec![text.into()]));
         }
         let mut output = serde_json::Map::new();
         if filters.want_rest {
@@ -252,7 +252,7 @@ impl GetNetworkLogsTool {
         if !notes.is_empty() {
             output.insert("notes".into(), json!(notes));
         }
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             serde_json::to_string_pretty(&output)
                 .unwrap_or_default()
                 .into(),
@@ -383,7 +383,7 @@ fn one_request(
         output.insert("notes".into(), json!(notes));
     }
     let text = serde_json::to_string_pretty(&output).unwrap_or_default();
-    Ok(CallToolResult::text_content(vec![text.into()]))
+    Ok(crate::compat::text_content(vec![text.into()]))
 }
 
 /// Largest response body fetched for `get_network_logs` (bytes): Firefox
@@ -523,7 +523,7 @@ mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::{NetworkRequest, WebSocketFrame};
-    use rust_mcp_sdk::schema::ContentBlock;
+    use crate::compat::ContentBlock;
 
     trait ContentBlockExt {
         fn as_text(&self) -> Option<&str>;
@@ -532,7 +532,7 @@ mod tests {
     impl ContentBlockExt for ContentBlock {
         fn as_text(&self) -> Option<&str> {
             match self {
-                ContentBlock::TextContent(t) => Some(&t.text),
+                ContentBlock::Text(t) => Some(&t.text),
                 _ => None,
             }
         }
@@ -746,7 +746,7 @@ mod tests {
         // When get_network_logs runs without options
         let reply = read(json!({})).await.unwrap();
         // Then each request and frame is one line, in order
-        let text = reply.content[0].as_text().unwrap().to_string();
+        let text = reply.content[0].as_text().unwrap().text.to_string();
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("2 request(s), oldest first"), "{text}");
         assert_eq!(
@@ -776,10 +776,10 @@ mod tests {
             .ws_frames
             .clear();
         let reply = read(json!({})).await.unwrap();
-        assert!(!reply.content[0].as_text().unwrap().contains("WebSocket"));
+        assert!(!reply.content[0].as_text().unwrap().text.contains("WebSocket"));
         let reply = read(json!({"type_filter": "websocket"})).await.unwrap();
         assert_eq!(
-            reply.content[0].as_text().unwrap(),
+            reply.content[0].as_text().unwrap().text.as_str(),
             "0 WebSocket frame(s), by connection:"
         );
     }
@@ -842,7 +842,7 @@ mod tests {
         };
         let reply = read(json!({"request_id": "req-1"})).await.unwrap();
         let one: serde_json::Value =
-            serde_json::from_str(reply.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(reply.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(one["request_id"], "req-1");
         assert_eq!(one["url"], "https://example.com/api/v1");
         assert!(one.get("request_headers").is_some(), "{one}");
@@ -963,7 +963,7 @@ mod tests {
 
         let result = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(result.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result.content[0].as_text().unwrap().text.as_str()).unwrap();
 
         assert!(json.get("requests").is_some());
         assert!(json.get("websocket_frames").is_none());
@@ -986,7 +986,7 @@ mod tests {
 
         let result = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(result.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result.content[0].as_text().unwrap().text.as_str()).unwrap();
 
         assert!(json.get("requests").is_none());
         assert!(json.get("websocket_frames").is_some());
@@ -1009,7 +1009,7 @@ mod tests {
 
         let result = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(result.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result.content[0].as_text().unwrap().text.as_str()).unwrap();
 
         assert_eq!(json["requests"].as_object().unwrap().len(), 1);
         assert!(json["requests"].as_object().unwrap().contains_key("req-1"));
@@ -1033,7 +1033,7 @@ mod tests {
 
         let result = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(result.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result.content[0].as_text().unwrap().text.as_str()).unwrap();
 
         let frames = &json["websocket_frames"]["ws-1"];
         assert_eq!(frames.as_array().unwrap().len(), 1);
@@ -1056,7 +1056,7 @@ mod tests {
 
         let result = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(result.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result.content[0].as_text().unwrap().text.as_str()).unwrap();
 
         let frames = &json["websocket_frames"]["ws-1"];
         assert_eq!(frames.as_array().unwrap().len(), 1);
@@ -1087,13 +1087,13 @@ mod tests {
             .await
             .unwrap();
         let json1: serde_json::Value =
-            serde_json::from_str(result1.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result1.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert!(!json1["requests"].as_object().unwrap().is_empty());
 
         // Second call should be empty
         let result2 = GetNetworkLogsTool::handle(params, &handler).await.unwrap();
         let json2: serde_json::Value =
-            serde_json::from_str(result2.content[0].as_text().unwrap()).unwrap();
+            serde_json::from_str(result2.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert!(json2["requests"].as_object().unwrap().is_empty());
         assert!(json2["websocket_frames"].as_object().unwrap().is_empty());
     }
@@ -1116,7 +1116,7 @@ mod tests {
             async move {
                 let params = crate::handler::cdp_domains::tests::call("get_network_logs", args);
                 let reply = GetNetworkLogsTool::handle(params, handler).await.unwrap();
-                serde_json::from_str::<serde_json::Value>(reply.content[0].as_text().unwrap())
+                serde_json::from_str::<serde_json::Value>(reply.content[0].as_text().unwrap().text.as_str())
                     .unwrap()
             }
         };

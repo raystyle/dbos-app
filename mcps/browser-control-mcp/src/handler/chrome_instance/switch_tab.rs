@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -53,7 +53,7 @@ impl SwitchTabTool {
             })?;
         }
 
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             serde_json::json!({
                 "active_tab_id": args.tab_id,
                 "activated_in_browser": activate,

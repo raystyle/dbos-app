@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -31,7 +31,7 @@ impl CloseInstanceTool {
             mgr.stop_instance().await.map_err(|e| {
                 CallToolError::from_message(format!("Failed to stop default instance: {}", e))
             })?;
-            return Ok(CallToolResult::text_content(vec![serde_json::json!({
+            return Ok(crate::compat::text_content(vec![serde_json::json!({
                 "instance_id": "default",
                 "stopped": true,
                 "removed_from_registry": false,
@@ -47,7 +47,7 @@ impl CloseInstanceTool {
             mgr.stop_instance().await.map_err(|e| {
                 CallToolError::from_message(format!("Failed to stop instance: {}", e))
             })?;
-            Ok(CallToolResult::text_content(vec![
+            Ok(crate::compat::text_content(vec![
                 serde_json::json!({
                     "instance_id": args.instance_id,
                     "stopped": true,

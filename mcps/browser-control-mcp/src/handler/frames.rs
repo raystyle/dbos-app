@@ -11,7 +11,7 @@
 //! `f2 >>> css` a CSS selector inside it. Every selector argument takes
 //! them; this table maps the number back to the frame.
 
-use rust_mcp_sdk::schema::CallToolError;
+use crate::compat::CallToolError;
 use serde_json::Value;
 use std::sync::RwLock;
 

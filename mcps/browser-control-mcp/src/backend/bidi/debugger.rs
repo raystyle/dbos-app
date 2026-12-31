@@ -30,7 +30,7 @@ use bidi_browser_lite::bidi_lite::rdp::debugger::{
 };
 use bidi_browser_lite::bidi_lite::rdp::resources::FrameInfo;
 use bidi_browser_lite::{BidiError, Browser, Debugger};
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::Value;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -1088,7 +1088,7 @@ pub(crate) async fn search_scripts(
 }
 
 fn text(value: impl Into<String>) -> CallToolResult {
-    CallToolResult::text_content(vec![value.into().into()])
+    crate::compat::text_content(vec![value.into().into()])
 }
 
 /// Detaches every tab's debugger (`detach` removes breakpoints first).

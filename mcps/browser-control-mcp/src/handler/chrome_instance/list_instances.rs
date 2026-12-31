@@ -1,5 +1,5 @@
 use crate::handler::{MIN_SUPPORTED_CHROME_MAJOR, McpHandler, parse_chrome_major};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -46,7 +46,7 @@ impl ListInstancesTool {
             content.push(warnings.join("\n\n").into());
         }
 
-        Ok(CallToolResult::text_content(content))
+        Ok(crate::compat::text_content(content))
     }
 }
 /// CLI-05: flags that do nothing on Firefox are reported, not silently dropped.
@@ -126,7 +126,7 @@ mod tests {
         // When list_instances is called
         let params = serde_json::from_value(serde_json::json!({"name": "list_instances"})).unwrap();
         let result = ListInstancesTool::handle(params, &handler).await.unwrap();
-        let text = result.content[0].as_text_content().unwrap().text.clone();
+        let text = result.content[0].as_text().unwrap().text.clone();
         let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         // Then each row has its browser and its sorted capabilities
         let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
@@ -151,7 +151,7 @@ mod tests {
         // When list_instances is called
         let params = serde_json::from_value(serde_json::json!({"name": "list_instances"})).unwrap();
         let result = ListInstancesTool::handle(params, &handler).await.unwrap();
-        let text = result.content[0].as_text_content().unwrap().text.clone();
+        let text = result.content[0].as_text().unwrap().text.clone();
         let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         // Then its row has the port Chrome runs on
         assert_eq!(rows[0]["port"], 9999, "{text}");

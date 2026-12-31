@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::{debugging, evaluation};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -145,7 +145,7 @@ impl EvaluateOnCallFrameTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
 
     #[tokio::test]
     async fn test_evaluate_on_call_frame_no_frame_error() {

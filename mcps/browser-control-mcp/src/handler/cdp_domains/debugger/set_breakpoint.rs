@@ -2,7 +2,7 @@ use super::frames::{ChromeBreakpoint, frame_script_id, split_script_id};
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::debugging::BreakpointSet;
 use crate::handler::{DebuggerState, McpHandler};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -334,7 +334,7 @@ const FAILURE: &str = "Failed to set breakpoint";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
 
     #[tokio::test]
     async fn test_set_breakpoint_validation() {

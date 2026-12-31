@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -40,7 +40,7 @@ impl HoverTool {
 
 /// The reply once the mouse is over the element.
 pub(crate) fn hovered_reply(selector: &str, (x, y): (f64, f64)) -> CallToolResult {
-    CallToolResult::text_content(vec![
+    crate::compat::text_content(vec![
         format!("Hovering over '{selector}' at ({x}, {y}).").into(),
     ])
 }

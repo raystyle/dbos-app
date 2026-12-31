@@ -4,8 +4,8 @@
 
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
-use rust_mcp_sdk::macros;
-use rust_mcp_sdk::schema::CallToolError;
+use crate::compat as macros;
+use crate::compat::CallToolError;
 use serde_json::{Value, json};
 
 /// A modifier key held during a key press or a click.

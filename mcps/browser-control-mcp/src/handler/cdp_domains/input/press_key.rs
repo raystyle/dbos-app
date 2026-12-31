@@ -2,7 +2,7 @@ use super::keys::{Key, Modifier, Shortcut};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -120,7 +120,7 @@ pub(crate) fn pressed_reply(
     let place = selector.map_or_else(|| "the focused element".to_string(), |s| format!("'{s}'"));
     let done = format!("Pressed {}{name} in {place}", super::keys::chord(held));
     let text = interrupted.map_or_else(|| format!("{done}."), |stopped| stopped.after(&done));
-    CallToolResult::text_content(vec![text.into()])
+    crate::compat::text_content(vec![text.into()])
 }
 
 #[cfg(test)]

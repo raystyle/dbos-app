@@ -16,7 +16,7 @@ use crate::handler::audit::AuditPageTool;
 use crate::handler::cdp_domains::log::LogState;
 use crate::handler::cdp_domains::page::emulate::NetworkThrottling;
 use crate::handler::navigation::NavigationOutcome;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolResult},
 };
@@ -496,7 +496,7 @@ impl LighthouseReportTool {
         found.notes.push(APPROXIMATE.to_string());
         body["notes"] = json!(found.notes);
         let text = serde_json::to_string_pretty(&body).unwrap_or_default();
-        CallToolResult::text_content(vec![format!("{first}\n{text}").into()])
+        crate::compat::text_content(vec![format!("{first}\n{text}").into()])
     }
 }
 
@@ -575,7 +575,7 @@ mod tests {
         };
         // When the report is put together
         let reply = args.report("Chrome", found);
-        let text = &reply.content[0].as_text_content().unwrap().text;
+        let text = &reply.content[0].as_text().unwrap().text;
         let (first, body) = text.split_once('\n').unwrap();
         let body: Value = serde_json::from_str(body).unwrap();
         // Then a11y is 10/(10+10+7) passed, SEO 3/4 (image-alt counts in
@@ -620,7 +620,7 @@ mod tests {
         };
         // When the report is put together
         let reply = args.report("Firefox", found);
-        let text = &reply.content[0].as_text_content().unwrap().text;
+        let text = &reply.content[0].as_text().unwrap().text;
         let body: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
         // Then performance is null and only it is scored
         assert_eq!(body["scores"], json!({"performance": null}));

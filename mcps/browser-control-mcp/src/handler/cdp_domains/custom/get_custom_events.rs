@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -59,7 +59,7 @@ impl GetCustomEventsTool {
             "total": total,
             "truncated": total > events.len(),
         });
-        CallToolResult::text_content(vec![
+        crate::compat::text_content(vec![
             serde_json::to_string_pretty(&reply)
                 .unwrap_or_default()
                 .into(),
@@ -175,7 +175,7 @@ mod tests {
         }
         let tool: GetCustomEventsTool = serde_json::from_value(args).unwrap();
         let reply = tool.report(&state).await;
-        let text = reply.content[0].as_text_content().unwrap().text.clone();
+        let text = reply.content[0].as_text().unwrap().text.clone();
         (serde_json::from_str(&text).unwrap(), state)
     }
 
@@ -233,7 +233,7 @@ mod tests {
         .unwrap();
         let result = GetCustomEventsTool::handle(params, &handler).await.unwrap();
         // Then all 150 are returned
-        let text = result.content[0].as_text_content().unwrap().text.clone();
+        let text = result.content[0].as_text().unwrap().text.clone();
         let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(reply["events"].as_array().unwrap().len(), 150, "{text}");
     }

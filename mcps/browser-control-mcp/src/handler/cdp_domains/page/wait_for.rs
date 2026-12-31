@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -238,7 +238,7 @@ fn waited(wanted: &[Condition], outcome: &Value, elapsed: Duration) -> CallToolR
     let body = json!({"elapsed_ms": ms, "url": outcome["href"]});
     let body = serde_json::to_string_pretty(&body).unwrap_or_default();
     let first = format!("Waited {ms} ms for {}.", named(wanted.iter()));
-    CallToolResult::text_content(vec![format!("{first}\n{body}").into()])
+    crate::compat::text_content(vec![format!("{first}\n{body}").into()])
 }
 
 /// The error once the timeout passed: what the last check still missed,

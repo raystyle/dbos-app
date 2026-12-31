@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -56,7 +56,7 @@ impl ScrollTool {
             .selector
             .as_deref()
             .map_or_else(|| "the viewport's centre".to_string(), |s| format!("'{s}'"));
-        CallToolResult::text_content(vec![
+        crate::compat::text_content(vec![
             format!("Dispatched a wheel event (deltaX {dx}, deltaY {dy}) at {at} ({x}, {y}).")
                 .into(),
         ])
@@ -141,7 +141,7 @@ impl ScrollTool {
             "Successfully scrolled.".to_string()
         };
         let body = serde_json::to_string_pretty(&body).unwrap_or_default();
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             format!("{first}\n{body}").into(),
         ]))
     }
@@ -188,7 +188,7 @@ impl crate::handler::SnippetTool for ScrollTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     /// ISSUE-81 (Chrome): `wheel: true` dispatches a real wheel event at

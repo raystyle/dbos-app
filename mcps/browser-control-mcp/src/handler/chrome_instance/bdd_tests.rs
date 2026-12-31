@@ -7,7 +7,7 @@ mod tests {
     use crate::handler::chrome_instance::open_instance::OpenInstanceTool;
 
     use crate::handler::chrome_instance::close_instance::CloseInstanceTool;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     // Feature: instance lifecycle

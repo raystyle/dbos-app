@@ -1,5 +1,5 @@
 /// Schema compatibility layer for Gemini/strict tool-calling engines.
-use rust_mcp_sdk::schema::Tool;
+use crate::compat::Tool;
 use serde_json::{Map, Value};
 
 /// Returns `tool` with every property schema normalized and cookie import properties filtered if disabled.
@@ -7,9 +7,15 @@ pub(crate) fn normalize_tool_with_options(mut tool: Tool, allow_cookie_import: b
     if !allow_cookie_import {
         filter_cookie_import(&mut tool);
     }
-    if let Some(properties) = tool.input_schema.properties.as_mut() {
+    // rmcp：input_schema 是 Arc<JsonObject>（原始 JSON Schema map），
+    // properties 是其中的键
+    let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(|p| p.as_object_mut())
+    {
         for property in properties.values_mut() {
-            normalize_object(property);
+            normalize_value(property);
         }
     }
     tool
@@ -20,18 +26,28 @@ pub(crate) const COOKIE_IMPORT_ARGS: [&str; 3] =
     ["copy_cookies", "source_profile", "confirm_restart"];
 
 fn filter_cookie_import(tool: &mut Tool) {
-    if let Some(properties) = tool.input_schema.properties.as_mut() {
+    let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(|p| p.as_object_mut())
+    {
         for name in COOKIE_IMPORT_ARGS {
             properties.remove(name);
         }
     }
-    tool.input_schema
-        .required
-        .retain(|r| !COOKIE_IMPORT_ARGS.contains(&r.as_str()));
+    if let Some(required) = std::sync::Arc::make_mut(&mut tool.input_schema)
+        .get_mut("required")
+        .and_then(|r| r.as_array_mut())
+    {
+        required.retain(|r| {
+            COOKIE_IMPORT_ARGS
+                .contains(&r.as_str().unwrap_or_default())
+        });
+    }
     if let Some(desc) = tool.description.as_mut()
         && let Some(idx) = desc.find(" Note: copy_cookies")
     {
-        desc.truncate(idx);
+        desc.to_mut().truncate(idx);
     }
 }
 

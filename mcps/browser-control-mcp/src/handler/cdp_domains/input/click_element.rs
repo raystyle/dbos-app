@@ -2,7 +2,7 @@ use super::keys::{Modifier, MouseButton};
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::interruption::Interruption;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -176,7 +176,7 @@ pub(crate) fn clicked_reply(
     let done =
         format!("Successfully clicked{how} on element '{selector}' at coordinates ({x}, {y})");
     let text = interrupted.map_or_else(|| done.clone(), |stopped| stopped.after(&done));
-    CallToolResult::text_content(vec![text.into()])
+    crate::compat::text_content(vec![text.into()])
 }
 
 /// How long a pointer action waits for its element to appear or to be
@@ -328,7 +328,7 @@ pub(crate) fn click_point(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
 
     #[tokio::test]

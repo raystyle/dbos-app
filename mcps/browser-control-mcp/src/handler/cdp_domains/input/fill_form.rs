@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -84,7 +84,7 @@ impl FillFormTool {
             }
         }
         let body = serde_json::to_string_pretty(&json!({ "fields": done })).unwrap_or_default();
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             format!("Filled {} fields.\n{body}", done.len()).into(),
         ]))
     }
@@ -155,7 +155,7 @@ fn text_of(reply: &CallToolResult) -> String {
     reply
         .content
         .first()
-        .and_then(|c| c.as_text_content().ok())
+        .and_then(|c| c.as_text())
         .map(|t| t.text.clone())
         .unwrap_or_default()
 }
@@ -219,14 +219,14 @@ mod tests {
 
         async fn fill(&self, selector: &str, _: &str) -> Result<CallToolResult, CallToolError> {
             self.calls.borrow_mut().push(format!("fill {selector}"));
-            Ok(CallToolResult::text_content(vec![
+            Ok(crate::compat::text_content(vec![
                 "Successfully filled".into(),
             ]))
         }
 
         async fn click(&self, selector: &str) -> Result<CallToolResult, CallToolError> {
             self.calls.borrow_mut().push(format!("click {selector}"));
-            Ok(CallToolResult::text_content(vec![
+            Ok(crate::compat::text_content(vec![
                 "Successfully clicked".into(),
             ]))
         }
@@ -327,7 +327,7 @@ mod tests {
     /// ISSUE-5: a click's note (a dialog it opened) reaches the outcome.
     #[test]
     fn click_notes_reach_the_outcome() {
-        let reply = CallToolResult::text_content(vec![
+        let reply = crate::compat::text_content(vec![
             "Successfully clicked on element '#t' at coordinates (1, 2). The page opened a JavaScript alert dialog (\"Hi\"), which blocks it: call handle_dialog with accept true or false to close it.\n{}".into(),
         ]);
         let outcome = with_note("checked", &reply);
@@ -335,7 +335,7 @@ mod tests {
             outcome.starts_with("checked; The page opened a JavaScript alert dialog"),
             "{outcome}"
         );
-        let plain = CallToolResult::text_content(vec![
+        let plain = crate::compat::text_content(vec![
             "Successfully clicked on element '#t' at coordinates (1, 2)".into(),
         ]);
         assert_eq!(with_note("checked", &plain), "checked");

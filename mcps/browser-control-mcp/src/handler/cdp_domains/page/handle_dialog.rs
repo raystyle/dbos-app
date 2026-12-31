@@ -1,6 +1,6 @@
 use crate::handler::McpHandler;
 use crate::handler::dialogs::{self, NO_DIALOG};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };

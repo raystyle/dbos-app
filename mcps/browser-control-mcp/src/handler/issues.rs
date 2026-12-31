@@ -8,7 +8,7 @@
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::log::{ConsoleMessage, LogState};
 use crate::util::outline::{ELEMENT_HELPERS, ELEMENT_LOCATORS};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -421,7 +421,7 @@ impl GetIssuesTool {
             lines.extend(notes.iter().map(|note| format!("Note: {note}")));
             lines.join("\n")
         };
-        CallToolResult::text_content(vec![text.into()])
+        crate::compat::text_content(vec![text.into()])
     }
 
     /// `get_issues` on a Chrome instance: the tab's `Audits` issues.
@@ -545,7 +545,7 @@ mod tests {
 
     fn text_of(reply: &CallToolResult) -> String {
         match &reply.content[0] {
-            rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.clone(),
+            crate::compat::ContentBlock::Text(t) => t.text.clone(),
             _ => String::new(),
         }
     }

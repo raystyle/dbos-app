@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -66,7 +66,7 @@ impl ListTabsTool {
             })
         };
 
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             result.to_string().into(),
         ]))
     }

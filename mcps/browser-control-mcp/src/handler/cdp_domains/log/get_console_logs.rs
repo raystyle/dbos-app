@@ -1,5 +1,5 @@
 use crate::handler::McpHandler;
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -72,7 +72,7 @@ impl GetConsoleLogsTool {
         drop(st);
         if !self.include_details.unwrap_or(false) {
             let text = summary(&messages, total, &notes);
-            return CallToolResult::text_content(vec![text.into()]);
+            return crate::compat::text_content(vec![text.into()]);
         }
         let mut reply = serde_json::json!({
             "messages": messages,
@@ -82,7 +82,7 @@ impl GetConsoleLogsTool {
         if !notes.is_empty() {
             reply["notes"] = serde_json::json!(notes);
         }
-        CallToolResult::text_content(vec![
+        crate::compat::text_content(vec![
             serde_json::to_string_pretty(&reply)
                 .unwrap_or_default()
                 .into(),
@@ -269,7 +269,7 @@ mod tests {
         args["include_details"] = json!(true);
         let tool: GetConsoleLogsTool = serde_json::from_value(args).unwrap();
         let reply = tool.report(state, None).await;
-        serde_json::from_str(&reply.content[0].as_text_content().unwrap().text).unwrap()
+        serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap()
     }
 
     fn texts(reply: &Value) -> Vec<&str> {
@@ -326,7 +326,7 @@ mod tests {
             async move {
                 let tool: GetConsoleLogsTool = serde_json::from_value(args).unwrap();
                 let reply = tool.report(&state, None).await;
-                reply.content[0].as_text_content().unwrap().text.clone()
+                reply.content[0].as_text().unwrap().text.clone()
             }
         };
         // When read without options

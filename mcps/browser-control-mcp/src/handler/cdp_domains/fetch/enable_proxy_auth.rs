@@ -2,7 +2,7 @@ use crate::handler::McpHandler;
 use crate::handler::cdp_domains::cdp_target::CdpTarget;
 use crate::handler::cdp_domains::event_pump::{ListenerHandles, error_kind};
 use cdp_browser_lite::{CdpResult, NoParams, WsResponse};
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -120,7 +120,7 @@ impl EnableProxyAuthTool {
             .await
             .insert(tool.tab_id.clone(), tasks);
 
-        Ok(CallToolResult::text_content(vec![
+        Ok(crate::compat::text_content(vec![
             "Proxy authentication is configured and active (30s timeout). Pre-warming initiated."
                 .into(),
         ]))
@@ -308,7 +308,7 @@ mod tests {
     use super::*;
     use crate::handler::cdp_domains::tests::spawn_mock_chrome_server;
     use crate::handler::chrome_instance::MockChromeManager;
-    use rust_mcp_sdk::schema::CallToolRequestParams;
+    use crate::compat::CallToolRequestParams;
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::Mutex;

@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rust_mcp_sdk::{
+use crate::compat::{
     macros,
     schema::{CallToolError, CallToolRequestParams, CallToolResult},
 };
@@ -324,7 +324,7 @@ async fn resolve_profile_dir(handler: &McpHandler, profile: Option<&str>) -> Res
 }
 
 fn text_ok(v: Value) -> CallToolResult {
-    CallToolResult::text_content(vec![serde_json::to_string_pretty(&v).unwrap_or_default().into()])
+    crate::compat::text_content(vec![serde_json::to_string_pretty(&v).unwrap_or_default().into()])
 }
 
 fn err<E: std::fmt::Display>(e: E) -> CallToolError {

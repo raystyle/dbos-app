@@ -16,7 +16,7 @@ use crate::handler::cdp_domains::network::set_offline::{self, SetOfflineTool};
 use crate::handler::routes::{MockResponse, RouteState};
 use crate::handler::{McpHandler, parse_args};
 use bidi_browser_lite::{BidiClient, WsResponse};
-use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult};
+use crate::compat::{CallToolError, CallToolRequestParams, CallToolResult};
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
@@ -86,7 +86,7 @@ fn noted(mut reply: CallToolResult, offline_with_routes: bool) -> CallToolResult
         return reply;
     }
     match reply.content.first_mut() {
-        Some(rust_mcp_sdk::schema::ContentBlock::TextContent(first)) => {
+        Some(crate::compat::ContentBlock::Text(first)) => {
             first.text = match first.text.split_once('\n') {
                 Some((line, body)) => format!("{line}\n{OFFLINE_ROUTES}\n{body}"),
                 None => format!("{}\n{OFFLINE_ROUTES}", first.text),
@@ -94,7 +94,7 @@ fn noted(mut reply: CallToolResult, offline_with_routes: bool) -> CallToolResult
         }
         _ => {
             let note =
-                rust_mcp_sdk::schema::ContentBlock::TextContent(OFFLINE_ROUTES.to_string().into());
+                crate::compat::ContentBlock::text(OFFLINE_ROUTES);
             reply.content.insert(0, note);
         }
     }
