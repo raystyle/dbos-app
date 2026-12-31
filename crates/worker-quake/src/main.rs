@@ -369,22 +369,20 @@ async fn quake_scroll_page(
     };
     let url = format!("{}{}", quake_host(), path);
 
-    // 原实现 cachedQuake 的闸门循环语义：wait 一轮内重试，超限即弃
-    // （retryable——工作流 ERROR 后 rerun/resume 从已完成页续跑，拉取面
-    // 暂停友好）。只问不睡：睡完重问。
-    let mut attempt = 0u32;
+    // 闸门循环（quake-mcp acquire 只问不睡语义的 worker 形改）：多任务
+    // 共享全局限流器时 2-3s 排队等待是正常节流（非风暴）——原 CLI 的
+    // 「attempt>0 即弃」防挂终端语义在拉取器里会误杀排队批（48 任务
+    // 18 撞墙实证）。worker 形：只弃超额单次等待（> 一轮静默 35s =
+    // 真风暴），正常间隔排队无限耐心睡完重问。
     loop {
         let gate = rl.acquire().await;
         if gate.wait_ms > 0 {
-            // 超过一轮静默才放弃（原实现 attempt>0 || wait>35s 判例），
-            // 防严重限流下无限等待吃死 worker
-            if attempt > 0 || gate.wait_ms > RL_COOLDOWN_MS + 5_000 {
+            if gate.wait_ms > RL_COOLDOWN_MS + 5_000 {
                 return Err(QuakeError::Quake(format!(
                     "限流等待超限（需 {}ms，{}）——稍后 rerun/resume 续跑",
                     gate.wait_ms, gate.reason
                 )));
             }
-            attempt += 1;
             if gate.wait_ms > 2_000 {
                 tracing::info!(wait_ms = gate.wait_ms, reason = gate.reason, "quake 闸门等待");
             }
