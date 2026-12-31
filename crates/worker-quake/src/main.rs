@@ -29,8 +29,8 @@ use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::publish::produce_json;
 
 const APP_NAME: &str = "worker-quake";
-const INPUT_TOPIC: &str = "quake";
-const OUTPUT_TOPIC: &str = "quake-done";
+const INPUT_TOPIC: &str = "asset";
+const OUTPUT_TOPIC: &str = "asset-done";
 const DATA_TOPIC: &str = "quake-assets";
 const ID_PREFIX: &str = "quake";
 

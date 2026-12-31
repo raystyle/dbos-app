@@ -353,17 +353,17 @@ async fn submit_browse(
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(
         &state.kafka_broker,
-        "browse",
+        "web",
         0,
         vec![(Some(key), serde_json::Value::Object(m))],
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("browse:browse:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("browse:web:0:{o}-{o}"));
     Ok(Json(json!({
         "submitted": true,
         "url": req.url,
-        "topic": "browse",
+        "topic": "web",
         "offset": offset,
         "workflow_id_hint": hint,
         "hint": "px jobs 查进度；产物落 R2 cleaned/ + pages 流"
@@ -479,17 +479,17 @@ async fn submit_quake(
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(
         &state.kafka_broker,
-        "quake",
+        "asset",
         0,
         vec![(Some(key), serde_json::Value::Object(m))],
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("quake:quake:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("quake:asset:0:{o}-{o}"));
     Ok(Json(json!({
         "submitted": true,
         "query": req.query,
-        "topic": "quake",
+        "topic": "asset",
         "offset": offset,
         "workflow_id_hint": hint,
         "hint": "px jobs 查实际 workflow_id / 限流由 worker 内 AIMD 自适应"

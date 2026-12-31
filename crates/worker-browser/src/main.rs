@@ -25,7 +25,7 @@ use worker_core::r2::build_store;
 mod mcp;
 
 const APP_NAME: &str = "worker-browser";
-const INPUT_TOPIC: &str = "browse";
+const INPUT_TOPIC: &str = "web";
 const ID_PREFIX: &str = "browse";
 /// R2 清洗产物前缀（与 worker-downloader 的 cleaned/ 同根）
 const R2_PREFIX: &str = "cleaned";
