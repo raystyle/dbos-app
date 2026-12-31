@@ -25,5 +25,7 @@ if ! command -v sops >/dev/null; then
   exit 1
 fi
 
-# exec-env 单串命令形（判例 #1469）；$$ 透传所有参数
-exec sops exec-env deploy/secrets.enc.env "exec docker compose -f deploy/compose.pi.yaml $*"
+# exec-env 单串命令形（判例 #1469）；--project-directory 钉根目录
+# （compose v5 缺省按 -f 文件目录解析相对路径——gost.yml/schema 挂载
+# 漂到 deploy/deploy/、deploy/etc/ 判例）；$$ 透传所有参数
+exec sops exec-env deploy/secrets.enc.env "exec docker compose -f deploy/compose.pi.yaml --project-directory . $*"
