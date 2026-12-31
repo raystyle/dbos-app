@@ -60,6 +60,8 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/workflows/{id}/rerun", post(rerun_workflow))
         .route("/api/v1/scan/jobs", post(submit_scan))
         .route("/api/v1/quake/jobs", post(submit_quake))
+        .route("/api/v1/browse/jobs", post(submit_browse))
+        .route("/api/v1/shell/jobs", post(submit_shell))
         .route("/api/v1/scan/results", get(scan_results))
         .route("/api/v1/scan/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
@@ -311,6 +313,114 @@ async fn submit_scan(
         "offset": offset,
         "workflow_id_hint": hint,
         "hint": "px jobs 查实际 workflow_id / px watch 等终态"
+    })))
+}
+
+/// 投递浏览器任务（browse topic → worker-browser → bcm-fork MCP）
+#[derive(Deserialize)]
+struct BrowseSubmitReq {
+    /// 目标页 URL
+    url: String,
+    /// 抽取表达式（JS，IIFE 或末值表达式；返回 {title,text}）
+    #[serde(default)]
+    js: Option<String>,
+    /// R2 key 前缀（cleaned/ 下）
+    #[serde(default)]
+    key_prefix: Option<String>,
+    /// bcm-fork 实例 id（多实例分流）
+    #[serde(default)]
+    instance_id: Option<String>,
+}
+
+async fn submit_browse(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BrowseSubmitReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.url.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "url 空".into()));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("url".into(), json!(req.url));
+    if let Some(j) = req.js.filter(|j| !j.trim().is_empty()) {
+        m.insert("js".into(), json!(j));
+    }
+    if let Some(p) = req.key_prefix.filter(|p| !p.trim().is_empty()) {
+        m.insert("key_prefix".into(), json!(p));
+    }
+    if let Some(i) = req.instance_id.filter(|i| !i.trim().is_empty()) {
+        m.insert("instance_id".into(), json!(i));
+    }
+    let key = format!("px-{}", _now_millis());
+    let offset = worker_core::publish::produce_json(
+        &state.kafka_broker,
+        "browse",
+        0,
+        vec![(Some(key), serde_json::Value::Object(m))],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let hint = offset.map(|o| format!("browse:browse:0:{o}-{o}"));
+    Ok(Json(json!({
+        "submitted": true,
+        "url": req.url,
+        "topic": "browse",
+        "offset": offset,
+        "workflow_id_hint": hint,
+        "hint": "px jobs 查进度；产物落 R2 cleaned/ + pages 流"
+    })))
+}
+
+/// 投递 shell 任务（nushell 结构化数据操作；worker-shell 消费）
+#[derive(Deserialize)]
+struct ShellSubmitReq {
+    /// 白名单脚本名（deploy/scripts/nu/ 下）
+    script: String,
+    /// inline 单文档 或 r2_refs 对象引用
+    input: serde_json::Value,
+    /// 透传参数
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+    /// 结果产出 topic
+    #[serde(default)]
+    output: Option<String>,
+}
+
+async fn submit_shell(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ShellSubmitReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.script.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "script 空".into()));
+    }
+    if !req.input.is_object() {
+        return Err((StatusCode::BAD_REQUEST, "input 须为对象 {kind:...}".into()));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("script".into(), json!(req.script));
+    m.insert("input".into(), req.input);
+    if let Some(p) = req.params.filter(|p| !p.is_null()) {
+        m.insert("params".into(), json!(p));
+    }
+    if let Some(t) = req.output.filter(|t| !t.trim().is_empty()) {
+        m.insert("output".into(), json!(t));
+    }
+    let key = format!("px-{}", _now_millis());
+    let offset = worker_core::publish::produce_json(
+        &state.kafka_broker,
+        "shell",
+        0,
+        vec![(Some(key), serde_json::Value::Object(m))],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let hint = offset.map(|o| format!("shell:shell:0:{o}-{o}"));
+    Ok(Json(json!({
+        "submitted": true,
+        "script": req.script,
+        "topic": "shell",
+        "offset": offset,
+        "workflow_id_hint": hint,
+        "hint": "px jobs 查进度；结果入 output topic（>900KB 走 R2 引用行）"
     })))
 }
 

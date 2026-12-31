@@ -8589,6 +8589,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "worker-shell"
+version = "0.1.0"
+dependencies = [
+ "dbos",
+ "object_store 0.14.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "worker-core",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,20 @@
+[package]
+name = "worker-shell"
+description = "nushell 结构化数据操作 worker：git 白名单脚本（deploy/scripts/nu/）+ envelope 三形输入（inline/R2 refs）+ hash 血缘 + 大对象 R2 引用 + 结果入流（Nisshi→Basin）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+object_store = { workspace = true }
+
+[[bin]]
+name = "worker-shell"
+path = "src/main.rs"

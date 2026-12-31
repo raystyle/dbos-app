@@ -301,6 +301,30 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
+  worker-shell:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-shell
+    restart: unless-stopped
+    entrypoint: ["worker-shell"]
+    environment:
+      <<: *shared-env
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      DBOS__VMID: pi-worker-shell-1
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      KAFKA_BOOTSTRAP: nisshi:9092
+      WORKER_ADMIN_PORT: "3009"
+      # R2 引用道（大对象输入/输出）+ 结果落位
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+    volumes:
+      - ./deploy/scripts/nu:/scripts/nu:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
+
   control:
     image: dbos-app-workers:latest
     container_name: dbos-control
@@ -332,7 +356,8 @@ services:
          {"app":"worker-browser","admin_url":"http://worker-browser:3005"},
          {"app":"worker-scan","admin_url":"http://worker-scan:3006"},
          {"app":"worker-port","admin_url":"http://worker-port:3007"},
-         {"app":"worker-quake","admin_url":"http://worker-quake:3008"}]
+         {"app":"worker-quake","admin_url":"http://worker-quake:3008"},
+         {"app":"worker-shell","admin_url":"http://worker-shell:3009"}]
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}

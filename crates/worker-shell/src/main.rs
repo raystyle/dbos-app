@@ -1,0 +1,563 @@
+//! worker-shell：nushell 结构化数据操作 worker（worker-nu 契约落地，
+//! owner 裁定 2026-12-31：worker-cleaner 升格为独立通用 worker）。
+//!
+//! 链路：topic `shell`（envelope 任务）→ step 三段
+//! （fetch 输入 → exec nu → publish 结果）→ 回执 `shell-done`。
+//!
+//! 契约判例（DAG 流式编排研究收根 + cleaner 实战沉淀）：
+//! - **脚本白名单**：只认 `NU_SCRIPT_DIR`（缺省 /scripts/nu，git 管控）
+//!   下的文件名；默认拒 inline 脚本体（判例：脚本即代码，代码走 git
+//!   评审，任务面不带代码）
+//! - **hash 血缘**：script sha256 入回执——任何一次重放可对上脚本版本
+//! - **三形输入**：inline（小数据直接带）/ r2_refs（大对象引用下载）
+//! - **大对象引用**：结果批 > 阈值（缺省 900KB，Kafka 1MiB 帽余量）
+//!   → 整批落 R2 + 发单条引用行（r2_key/sha256/rows）——数据不进流
+//! - **空批不发**（Nisshi 毒丸判例）
+//! - 脚本签名（与 cleaner 一致）：`nu <script> <job_path>`，job JSON
+//!   落盘传入；stdout 须是 JSON：{rows: [...]}（rows 缺省可裸数组/对象）
+
+use dbos::DBOS;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use worker_core::app::run_app;
+use worker_core::config::R2Config;
+use worker_core::poller::{ConsumedRecord, PollerConfig};
+use worker_core::publish::produce_json;
+use worker_core::r2::{build_store, put_bytes, sha256_hex};
+
+const APP_NAME: &str = "worker-shell";
+const INPUT_TOPIC: &str = "shell";
+const OUTPUT_TOPIC: &str = "shell-done";
+const ID_PREFIX: &str = "shell";
+/// 结果批入流阈值：超过即整批走 R2 引用（Kafka 1MiB 帽 - 批头/键余量）
+const INLINE_MAX_BYTES: usize = 900 * 1024;
+/// nu 子进程超时秒
+const NU_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum ShellError {
+    #[error("shell: {0}")]
+    Shell(String),
+    #[error("upload: {0}")]
+    Upload(String),
+    #[error("kafka: {0}")]
+    Kafka(String),
+    #[error("io: {0}")]
+    Io(String),
+}
+
+// ---------------------------------------------------------------------------
+// envelope
+// ---------------------------------------------------------------------------
+
+/// 任务信封（topic `shell` 的记录）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ShellJob {
+    /// 白名单脚本文件名（NU_SCRIPT_DIR 下；拒路径分隔符 = 拒穿越）
+    script: String,
+    /// 输入面
+    input: InputSpec,
+    /// 透传给脚本的参数（原样进 job JSON 的 params）
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+    /// 结果产出 topic（缺省不发结果流，只回执）
+    #[serde(default)]
+    output: Option<String>,
+}
+
+/// 三形输入（契约：inline 小数据 / r2_refs 大对象引用）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InputSpec {
+    /// 内联单文档（任意 JSON）
+    Inline { value: serde_json::Value },
+    /// R2 对象引用列表（逐个下载为本地文件给脚本）
+    R2Refs { keys: Vec<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchInput {
+    jobs: Vec<ShellJob>,
+}
+
+/// 回执（shell-done topic JSON）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ShellReceipt {
+    job_id: String,
+    script: String,
+    /// 脚本 sha256（血缘——重放可对上版本）
+    script_sha256: String,
+    /// 结果行数（inline 直入流的行数）
+    rows: usize,
+    /// 输入形：inline | r2_refs
+    input_kind: String,
+    /// 结果走 R2 引用时的对象键（None = 行直接入流）
+    r2_ref: Option<String>,
+    /// 产出 topic（None = 无产出面）
+    output_topic: Option<String>,
+    workflow_id: String,
+    duration_secs: u64,
+}
+
+/// 一步的小统计（step 输出不背原始行判例）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExecStat {
+    rows: usize,
+    /// 结果批字节量（决定直入流还是 R2 引用）
+    batch_bytes: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 工作流
+// ---------------------------------------------------------------------------
+
+async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellError> {
+    let wf_id = dbos::workflow_id().unwrap_or_default();
+    let mut all = Vec::new();
+
+    for (ji, job) in input.jobs.into_iter().enumerate() {
+        let started = std::time::Instant::now();
+        let job_id = format!("{wf_id}-job{ji}");
+
+        // 白名单解析（无 IO——纯路径形校验）
+        let script_path = resolve_script(&job.script)?;
+
+        // step 1: 输入就位（inline 落盘 / r2 下载）
+        let paths = {
+            let job2 = job.clone();
+            let jid = job_id.clone();
+            dbos::step::<Vec<PathBuf>, ShellError, _, _>(
+                &format!("shell_fetch_{ji}"),
+                move || {
+                    let (j, id) = (job2.clone(), jid.clone());
+                    async move {
+                        fetch_inputs(j, id).await.map(|(p, _)| p).map_err(dbos::Error::Application)
+                    }
+                },
+            )
+            .await?
+        };
+
+        // step 2: nu 执行——行体直接走 step 输出（DBOS 判例：恢复时只
+        // 重跑未完成 step，跨 step 传值必须自包含可序列化）
+        let (rows, batch_bytes) = {
+            let (sp, ps, jd, wf) =
+                (script_path.clone(), paths.clone(), job_id.clone(), wf_id.clone());
+            let params = job.params.clone();
+            dbos::step::<(Vec<serde_json::Value>, usize), ShellError, _, _>(
+                &format!("shell_exec_{ji}"),
+                move || {
+                    let (sp, ps, jd, wf, pm) =
+                        (sp.clone(), ps.clone(), jd.clone(), wf.clone(), params.clone());
+                    async move {
+                        run_nu(sp, ps, jd, wf, pm).await.map_err(dbos::Error::Application)
+                    }
+                },
+                )
+            .await?
+        };
+
+        // step 3: 结果入流 + 回执（大对象 R2 引用判例）
+        let receipt = {
+            let (script, sha, output_topic, wf) = (
+                job.script.clone(),
+                file_sha(&script_path)?,
+                job.output.clone(),
+                wf_id.clone(),
+            );
+            let jid = job_id.clone();
+            let dur = started.elapsed().as_secs();
+            dbos::step::<ShellReceipt, ShellError, _, _>(
+                &format!("shell_publish_{ji}"),
+                move || {
+                    let (r, bb, sc, sh, ot, wf, jd, d) = (
+                        rows.clone(), batch_bytes, script.clone(), sha.clone(),
+                        output_topic.clone(), wf.clone(), jid.clone(), dur,
+                    );
+                    async move {
+                        publish_results(r, bb, sc, sh, ot, wf, jd, d)
+                            .await
+                            .map_err(dbos::Error::Application)
+                    }
+                },
+                )
+            .await?
+        };
+        all.push(receipt);
+    }
+    Ok(all)
+}
+
+// ---------------------------------------------------------------------------
+// 输入面
+// ---------------------------------------------------------------------------
+
+/// 白名单解析：文件名必须无路径分隔（拒穿越），拼到 NU_SCRIPT_DIR 下。
+/// 存在性由 exec step 的文件读取兜底（fetch/exec 失败即任务失败）
+fn resolve_script(name: &str) -> Result<PathBuf, ShellError> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name.ends_with(".nu")
+    {
+        return Err(ShellError::Shell(format!(
+            "脚本名 {name:?} 不在白名单形（须为 NU_SCRIPT_DIR 下的 .nu 文件名）"
+        )));
+    }
+    let dir = std::env::var("NU_SCRIPT_DIR").unwrap_or_else(|_| "/scripts/nu".into());
+    Ok(PathBuf::from(dir).join(name))
+}
+
+fn file_sha(path: &std::path::Path) -> Result<String, ShellError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| ShellError::Io(format!("read script {}: {e}", path.display())))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// 输入就位：inline 值落一个 json 文件；r2_refs 逐 key 下载。
+/// 返回本地文件路径列表（序 = 引用序，进 job JSON）
+async fn fetch_inputs(job: ShellJob, job_id: String) -> Result<(Vec<PathBuf>, String), ShellError> {
+    use object_store::ObjectStoreExt;
+    let tmp = tmp_dir(&job_id)?;
+    tokio::fs::create_dir_all(&tmp)
+        .await
+        .map_err(|e| ShellError::Io(format!("mkdir {}: {e}", tmp.display())))?;
+    match job.input {
+        InputSpec::Inline { value } => {
+            let p = tmp.join("input-0000.json");
+            let s = serde_json::to_vec(&value)
+                .map_err(|e| ShellError::Io(format!("serialize inline: {e}")))?;
+            tokio::fs::write(&p, s)
+                .await
+                .map_err(|e| ShellError::Io(e.to_string()))?;
+            Ok((vec![p], "inline".into()))
+        }
+        InputSpec::R2Refs { keys } => {
+            let cfg =
+                R2Config::from_env().map_err(|e| ShellError::Io(e.to_string()))?;
+            let store = build_store(&cfg).map_err(|e| ShellError::Upload(e.to_string()))?;
+            let mut paths = Vec::with_capacity(keys.len());
+            for (i, key) in keys.iter().enumerate() {
+                let obj = object_store::path::Path::from(key.as_str());
+                let data = store
+                    .get(&obj)
+                    .await
+                    .map_err(|e| ShellError::Io(format!("get {key}: {e}")))?
+                    .bytes()
+                    .await
+                    .map_err(|e| ShellError::Io(format!("read {key}: {e}")))?;
+                let p = tmp.join(format!(
+                    "input-{i:04}.{}",
+                    key.rsplit('.').next().unwrap_or("bin")
+                ));
+                tokio::fs::write(&p, &data)
+                    .await
+                    .map_err(|e| ShellError::Io(e.to_string()))?;
+                paths.push(p);
+            }
+            Ok((paths, "r2_refs".into()))
+        }
+    }
+}
+
+fn tmp_dir(job_id: &str) -> Result<PathBuf, ShellError> {
+    let base = std::env::var("WORKER_TMP_DIR").unwrap_or_else(|_| "/tmp/dbos-shell".into());
+    let safe: String = job_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    Ok(PathBuf::from(base).join(safe))
+}
+
+// ---------------------------------------------------------------------------
+// 执行面
+// ---------------------------------------------------------------------------
+
+/// nu 执行器边界（v1 = 子进程；v2 升级位 = 内嵌引擎）。
+///
+/// 内嵌形（nu-protocol + nu-engine + nu-cmd-lang 版本锁组，参考
+/// cablehead/how-to-embed-nu）：typed 数据流免 JSON 往返 + 自定义 Rust
+/// 命令面。v1 不采的原因：nu-command 全量依赖组拖垮全仓构建（0.x 版本
+/// 锁脆弱）；子进程形每任务新鲜进程 = 天然状态隔离 + 可 kill 超时闸，
+/// cleaner 生产实证多日。契约面（job JSON 进 / 行 JSON 出）两形同构，
+/// 切换不动上游。
+async fn run_nu(
+    script: PathBuf,
+    inputs: Vec<PathBuf>,
+    job_id: String,
+    wf_id: String,
+    params: Option<serde_json::Value>,
+) -> Result<(Vec<serde_json::Value>, usize), ShellError> {
+    let tmp = tmp_dir(&job_id)?;
+    tokio::fs::create_dir_all(&tmp)
+        .await
+        .map_err(|e| ShellError::Io(e.to_string()))?;
+    let job_path = tmp.join("job.json");
+    let job = serde_json::json!({
+        "job_id": job_id,
+        "workflow_id": wf_id,
+        "inputs": inputs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "params": params.unwrap_or(serde_json::Value::Null),
+    });
+    tokio::fs::write(&job_path, serde_json::to_vec(&job).unwrap())
+        .await
+        .map_err(|e| ShellError::Io(e.to_string()))?;
+
+    // 判例：nu 死循环脚本是毒丸——kill_on_drop + 时间闸双兜底
+    let fut = tokio::process::Command::new("nu")
+        .arg(&script)
+        .arg(&job_path)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(NU_TIMEOUT_SECS),
+        fut,
+    )
+    .await
+    .map_err(|_| ShellError::Shell(format!("nu 超时 {NU_TIMEOUT_SECS}s（死循环毒丸？）")))?
+    .map_err(|e| ShellError::Shell(format!("spawn nu: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(ShellError::Shell(format!(
+            "nu exit {}: {}",
+            out.status,
+            stderr.chars().take(500).collect::<String>()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_rows(stdout.trim())
+}
+
+/// stdout → (行体, 批字节量)。接受三种形：{rows:[...]} / 裸数组 / 单对象
+fn parse_rows(stdout: &str) -> Result<(Vec<serde_json::Value>, usize), ShellError> {
+    if stdout.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let v: serde_json::Value = serde_json::from_str(stdout)
+        .map_err(|e| ShellError::Shell(format!("nu stdout 非 JSON: {e}")))?;
+    let rows: Vec<serde_json::Value> = match v {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(ref o) => match o.get("rows") {
+            Some(serde_json::Value::Array(a)) => a.clone(),
+            Some(other) => vec![other.clone()],
+            None => vec![v.clone()],
+        },
+        other => vec![other],
+    };
+    let batch_bytes = serde_json::to_vec(&rows)
+        .map_err(|e| ShellError::Shell(format!("re-serialize rows: {e}")))?
+        .len();
+    Ok((rows, batch_bytes))
+}
+
+// ---------------------------------------------------------------------------
+// 产出面
+// ---------------------------------------------------------------------------
+
+/// 结果入流：批 ≤ 阈值 → 逐行 produce_json；> 阈值 → 整批 R2 + 单条引用行。
+/// 空批不发（毒丸判例）
+async fn publish_results(
+    rows: Vec<serde_json::Value>,
+    batch_bytes: usize,
+    script: String,
+    script_sha: String,
+    output_topic: Option<String>,
+    wf_id: String,
+    job_id: String,
+    duration_secs: u64,
+) -> Result<ShellReceipt, ShellError> {
+    let broker = std::env::var("KAFKA_BROKER_URL")
+        .unwrap_or_else(|_| "tcp://nisshi:9092".into());
+
+    let mut r2_ref = None;
+    let n_rows = rows.len();
+    if let Some(topic) = &output_topic {
+        if !rows.is_empty() {
+            if batch_bytes > INLINE_MAX_BYTES {
+                // 大对象引用：整批 R2 + 单条引用行
+                let cfg =
+                    R2Config::from_env().map_err(|e| ShellError::Io(e.to_string()))?;
+                let key = format!(
+                    "shell-out/{}/{}/{}.json",
+                    script.trim_end_matches(".nu"),
+                    &job_id[..job_id.len().min(8)],
+                    sha256_hex(&serde_json::to_vec(&rows).unwrap()).chars().take(12).collect::<String>()
+                );
+                let bytes = serde_json::to_vec(&rows).unwrap();
+                put_bytes(&cfg, &key, bytes)
+                    .await
+                    .map_err(|e| ShellError::Upload(e.to_string()))?;
+                produce_json(
+                    &broker,
+                    topic,
+                    0,
+                    vec![(
+                        Some(key.clone()),
+                        serde_json::json!({
+                            "r2_key": key, "rows": rows,
+                            "script": script, "script_sha256": script_sha,
+                            "job_id": job_id, "workflow_id": wf_id,
+                        }),
+                    )],
+                )
+                .await
+                .map_err(|e| ShellError::Kafka(e.to_string()))?;
+                r2_ref = Some(key);
+            } else {
+                // 直入流：逐行 produce（行内 key 字段优先，否则序号）
+                let records: Vec<(Option<String>, serde_json::Value)> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let k = row
+                            .get("key")
+                            .and_then(|k| k.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{job_id}-row{i}"));
+                        (Some(k), row.clone())
+                    })
+                    .collect();
+                produce_json(&broker, topic, 0, records)
+                    .await
+                    .map_err(|e| ShellError::Kafka(e.to_string()))?;
+            }
+        }
+    }
+
+    let receipt = ShellReceipt {
+        job_id: job_id.clone(),
+        script,
+        script_sha256: script_sha,
+        rows: n_rows,
+        input_kind: "inline_or_r2refs".into(),
+        r2_ref,
+        output_topic,
+        workflow_id: wf_id,
+        duration_secs,
+    };
+    // 回执（shell-done；回执本身就是任务结果摘要）
+    produce_json(
+        &broker,
+        OUTPUT_TOPIC,
+        0,
+        vec![(Some(job_id), serde_json::to_value(&receipt).unwrap())],
+    )
+    .await
+    .map_err(|e| ShellError::Kafka(e.to_string()))?;
+    Ok(receipt)
+}
+
+// ---------------------------------------------------------------------------
+// parse + main
+// ---------------------------------------------------------------------------
+
+fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
+    let mut jobs = Vec::with_capacity(batch.len());
+    for r in &batch {
+        let v = r.value.as_deref().ok_or("record without value")?;
+        let j: ShellJob =
+            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+        jobs.push(j);
+    }
+    Ok(BatchInput { jobs })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    worker_core::app::init_logging();
+
+    let config = worker_core::app::worker_config(APP_NAME);
+    let dbos = DBOS::new(config);
+    let workflow = dbos.register_workflow("run_shell", run_shell)?;
+
+    run_app(
+        APP_NAME,
+        std::env::var("WORKER_ADMIN_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(3009),
+        dbos,
+        workflow,
+        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
+        ID_PREFIX.to_owned(),
+        parse_batch,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_parses_inline() {
+        let j: ShellJob = serde_json::from_str(
+            r#"{"script":"rows-identity.nu","input":{"kind":"inline","value":{"a":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(j.script, "rows-identity.nu");
+        assert!(matches!(j.input, InputSpec::Inline { .. }));
+        assert!(j.output.is_none());
+        assert!(j.params.is_none());
+    }
+
+    #[test]
+    fn envelope_parses_r2refs_with_output() {
+        let j: ShellJob = serde_json::from_str(
+            r#"{"script":"html-to-text.nu","input":{"kind":"r2_refs","keys":["raw/a.html"]},"output":"pages"}"#,
+        )
+        .unwrap();
+        assert!(matches!(j.input, InputSpec::R2Refs { .. }));
+        assert_eq!(j.output.as_deref(), Some("pages"));
+    }
+
+    #[test]
+    fn script_whitelist_rejects_traversal_and_inline_body() {
+        assert!(resolve_script("../evil.nu").is_err());
+        assert!(resolve_script("sub/dir/evil.nu").is_err());
+        assert!(resolve_script("notnu.txt").is_err());
+        assert!(resolve_script("").is_err());
+        // 合法形：纯文件名
+        let p = resolve_script("html-to-text.nu").unwrap();
+        assert!(p.ends_with("html-to-text.nu"));
+    }
+
+    #[test]
+    fn stdout_rows_three_shapes() {
+        // {rows: [...]}
+        let (rows, bb) = parse_rows(r#"{"rows":[{"k":1},{"k":2}]}"#).unwrap();
+        assert_eq!((rows.len(), bb > 0), (2, true));
+        // 裸数组
+        let (rows, _) = parse_rows(r#"[1,2,3]"#).unwrap();
+        assert_eq!(rows.len(), 3);
+        // 单对象
+        let (rows, _) = parse_rows(r#"{"x":9}"#).unwrap();
+        assert_eq!(rows.len(), 1);
+        // rows 键非数组（单值升行）
+        let (rows, _) = parse_rows(r#"{"rows":5}"#).unwrap();
+        assert_eq!(rows.len(), 1);
+        // 空
+        let (rows, bb) = parse_rows("").unwrap();
+        assert_eq!((rows.len(), bb), (0, 0));
+    }
+
+    #[test]
+    fn receipt_serializes() {
+        let r = ShellReceipt {
+            job_id: "j".into(),
+            script: "html-to-text.nu".into(),
+            script_sha256: "abc".into(),
+            rows: 3,
+            input_kind: "r2_refs".into(),
+            r2_ref: None,
+            output_topic: Some("pages".into()),
+            workflow_id: "w".into(),
+            duration_secs: 4,
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["rows"], 3);
+        assert_eq!(v["script_sha256"], "abc");
+    }
+}

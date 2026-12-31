@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/worker-core", "crates/worker-quickstats", "crates/worker-metrics", "crates/worker-downloader", "crates/worker-cleaner", "crates/worker-indexer", "crates/worker-browser", "crates/worker-scan", "crates/worker-port", "crates/worker-quake", "crates/control"]
+members = ["crates/worker-core", "crates/worker-quickstats", "crates/worker-metrics", "crates/worker-downloader", "crates/worker-cleaner", "crates/worker-indexer", "crates/worker-browser", "crates/worker-scan", "crates/worker-port", "crates/worker-quake", "crates/worker-shell", "crates/control"]
 
 [workspace.package]
 version = "0.1.0"
