@@ -74,6 +74,10 @@ struct QuakeJob {
     /// 截止时间（UTC）
     #[serde(default)]
     end_time: Option<String>,
+    /// IP 圈定列表（body ip_list——查询 DSL 不收 IP 列表判例，quake-mcp
+    /// 单设此参的原因；与 query 正交：query 描述"什么服务"，ips 圈"哪些资产"）
+    #[serde(default)]
+    ips: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,6 +626,9 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
         }
         if let Some(t) = job.end_time.as_deref().filter(|t| !t.is_empty()) {
             body["end_time"] = serde_json::json!(t);
+        }
+        if let Some(ips) = job.ips.as_deref().filter(|i| !i.is_empty()) {
+            body["ip_list"] = serde_json::json!(ips);
         }
 
         // 逐页入流：每页一个 step = 检查点 = 流批次；step 输出只回

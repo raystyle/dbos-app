@@ -441,6 +441,9 @@ struct QuakeSubmitReq {
     start_time: Option<String>,
     #[serde(default)]
     end_time: Option<String>,
+    /// IP 圈定列表（body ip_list；宽表 IP 集拉取用）
+    #[serde(default)]
+    ips: Option<Vec<String>>,
 }
 
 async fn submit_quake(
@@ -475,6 +478,9 @@ async fn submit_quake(
     }
     if let Some(t) = req.end_time.filter(|t| !t.trim().is_empty()) {
         m.insert("end_time".into(), json!(t));
+    }
+    if let Some(ips) = req.ips.as_deref().filter(|i| !i.is_empty()) {
+        m.insert("ips".into(), json!(ips));
     }
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(
