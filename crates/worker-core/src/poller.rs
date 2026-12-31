@@ -103,13 +103,59 @@ pub async fn run<P, R, E>(
             })
             .collect();
 
-        match dispatch(&workflow, &id_prefix, parse, consumed).await {
-            Ok(id) => tracing::info!(workflow = %id, "dispatched"),
+        // ── 判例（evo R1 实锤 2026-12-31）：poll() 返回即推进 position，
+        // commit_sync(None) 提交各分区当前位置——失败批「continue 不提交」
+        // 挡不住下批成功把位置越顶带过去 = 静默丢批。
+        // 正道（DBOS 官方 receiver 语义）：批就地处决——解析失败（毒丸）
+        // 即时 DLQ；派发失败（基础设施）原地限次重试，耗尽 DLQ；DLQ 后
+        // 显式提交越位（DLQ 本身就是持久留痕，批不放行不丢）。
+        let first = consumed.first().map(|r| r.offset).unwrap_or(0);
+        let last = consumed.last().map(|r| r.offset).unwrap_or(0);
+        let topic = consumed.first().map(|r| r.topic.clone()).unwrap_or_default();
+        let partition = consumed.first().map(|r| r.partition).unwrap_or(0);
+
+        let input = match parse(consumed.clone()) {
+            Ok(i) => i,
             Err(e) => {
-                // 不提交 offset：下轮重投，幂等 workflow_id 吸收重复
-                tracing::error!(?e, "batch dispatch failed（offset 不提交，下轮重投）");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                let err = format!("parse batch [{topic}:{first}-{last}]: {e}");
+                tracing::error!(%err, "毒丸批（解析失败）→ DLQ");
+                dead_letter(&cfg, &err, Some(&consumed)).await;
+                if let Err(e) = consumer.commit_sync(None, None).await {
+                    tracing::error!(?e, "commit after DLQ failed");
+                }
                 continue;
+            }
+        };
+        let wf_id = default_workflow_id(&id_prefix, topic.as_str(), partition, first, last);
+        let mut attempt = 0u32;
+        loop {
+            match workflow
+                .start_with(
+                    input.clone(),
+                    StartOptions {
+                        workflow_id: Some(&wf_id),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    tracing::info!(workflow = %wf_id, "dispatched");
+                    break;
+                }
+                Err(e) if attempt < 5 => {
+                    // 基础设施错（sysdb 不可达/启动冲突）：5s→80s 倍增原地重试
+                    let wait = 5u64 << attempt;
+                    tracing::error!(?e, attempt, wait_s = wait, "dispatch failed（原地重试）");
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    let err = format!("dispatch [{topic}:{first}-{last}] 重试耗尽: {e}");
+                    tracing::error!(%err, "→ DLQ");
+                    dead_letter(&cfg, &err, Some(&consumed)).await;
+                    break;
+                }
             }
         }
         if let Err(e) = consumer.commit_sync(None, None).await {
@@ -118,32 +164,30 @@ pub async fn run<P, R, E>(
     }
 }
 
-async fn dispatch<P, R, E>(
-    workflow: &WorkflowRef<P, R, E>,
-    id_prefix: &str,
-    parse: ParseBatch<P>,
-    batch: Vec<ConsumedRecord>,
-) -> Result<String, anyhow::Error>
-where
-    P: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-    R: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-    E: serde::Serialize + DeserializeOwned + Clone + Send + Sync + std::error::Error + 'static,
-{
-    let first = batch.first().map(|r| r.offset).unwrap_or(0);
-    let last = batch.last().map(|r| r.offset).unwrap_or(0);
-    let topic = batch.first().map(|r| r.topic.clone()).unwrap_or_default();
-    let partition = batch.first().map(|r| r.partition).unwrap_or(0);
-
-    let input = parse(batch).map_err(|e| anyhow::anyhow!("parse batch [{topic}:{first}-{last}]: {e}"))?;
-    let wf_id = default_workflow_id(id_prefix, &topic, partition, first, last);
-    let handle = workflow
-        .start_with(
-            input,
-            StartOptions {
-                workflow_id: Some(&wf_id),
-                ..Default::default()
-            },
-        )
-        .await?;
-    Ok(handle.workflow_id().to_owned())
+/// 毒丸/耗尽批 → dead-letter topic（持久留痕，携原始记录 b64）。
+/// DLQ 后调用方提交越位——批不放行不丢（Kafka Connect DLQ 判例形）
+async fn dead_letter(cfg: &PollerConfig, error: &str, records: Option<&[ConsumedRecord]>) {
+    fn hex(v: &[u8]) -> String {
+        v.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    }
+    let payload = serde_json::json!({
+        "worker": cfg.group_id,
+        "topic": cfg.topics.first().cloned().unwrap_or_default(),
+        "error": error,
+        "records": records.map(|rs| rs.iter().map(|r| serde_json::json!({
+            "topic": r.topic, "partition": r.partition, "offset": r.offset,
+            "key": r.key.as_ref().map(|k| hex(k)),
+            "value": r.value.as_ref().map(|v| hex(v)),
+        })).collect::<Vec<_>>()),
+    });
+    if let Err(e) = crate::publish::produce_json(
+        &format!("tcp://{}", cfg.bootstrap),
+        "dead-letter",
+        0,
+        vec![(None, payload)],
+    )
+    .await
+    {
+        tracing::error!(?e, "dead-letter produce 失败（DLQ topic 存在？）");
+    }
 }
