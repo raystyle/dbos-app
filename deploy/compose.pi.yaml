@@ -244,6 +244,7 @@ services:
       WORKER_ADMIN_PORT: "3006"
       WORKER_TMP_DIR: /tmp/scan
       SCAN_AVSC: /schema/scan-results.avsc
+      CONTENT_AVSC: /schema/scan-content.avsc
     volumes:
       - ./etc/schema:/schema:ro
     depends_on:

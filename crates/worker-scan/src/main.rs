@@ -239,17 +239,14 @@ async fn scan_chunk_stream(
     for h in handles {
         match h.await {
             Ok(Ok(p)) => {
-                let (content_key, content_len) = if content && !p.body.is_empty() {
-                    match archive_content(&job_id, &p.body, &p.content_type).await {
-                        Ok(key) => (key, p.body.len() as i64),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "content archive failed");
-                            (String::new(), 0)
-                        }
+                // 内容归档（Iceberg 表 schema 冻结判例：scan-results 不扩列
+                // ——引用走独立 scan-content topic）
+                if content && !p.body.is_empty() {
+                    match archive_content(&job_id, &p).await {
+                        Ok(()) => {}
+                        Err(e) => tracing::warn!(error = %e, "content archive failed"),
                     }
-                } else {
-                    (String::new(), 0)
-                };
+                }
                 rows.push(parse::ScanRow {
                     url: p.url,
                     status: p.status,
@@ -258,8 +255,6 @@ async fn scan_chunk_stream(
                     techs: p.techs,
                     job_id: job_id.clone(),
                     workflow_id: wf_id.clone(),
-                    content_key,
-                    content_len,
                 });
             }
             // 单目标失败（网络/超时）不废批——毒丸容忍判例
@@ -275,22 +270,66 @@ async fn scan_chunk_stream(
 }
 
 /// 页面内容归档：R2 `scan-content/<job 前 8>/<sha8>.<ext>`（内容寻址
-/// ——同内容跨任务只存一份；ext 按 Content-Type 粗判）。
-async fn archive_content(job_id: &str, body: &[u8], content_type: &str) -> Result<String, ScanError> {
+/// ——同内容跨任务只存一份）+ 引用行入 scan-content topic。
+async fn archive_content(
+    job_id: &str,
+    probe: &worker_core::probe::HttpProbe,
+) -> Result<(), ScanError> {
     let cfg = worker_core::config::R2Config::from_env().map_err(|e| ScanError::Io(e.to_string()))?;
-    let sha = worker_core::r2::sha256_hex(body);
-    let ext = if content_type.contains("json") {
+    let sha = worker_core::r2::sha256_hex(&probe.body);
+    let ext = if probe.content_type.contains("json") {
         "json"
-    } else if content_type.contains("xml") {
+    } else if probe.content_type.contains("xml") {
         "xml"
     } else {
         "html"
     };
-    let key = format!("scan-content/{}/{}.{}", &job_id[..job_id.len().min(8)], &sha[..8], ext);
-    worker_core::r2::put_bytes(&cfg, &key, body.to_vec())
+    let prefix = format!("scan-content/{}", &job_id[..job_id.len().min(8)]);
+    let key = format!("{}/{}.{}", prefix, &sha[..8], ext);
+    // 原始响应两物件：body 原文 + 全响应头（owner 裁定：原始响应内容
+    // 与解析字段都要——头以原始序保真）
+    worker_core::r2::put_bytes(&cfg, &key, probe.body.to_vec())
         .await
         .map_err(|e| ScanError::Upload(e.to_string()))?;
-    Ok(key)
+    let headers_key = format!("{}/{}.{}.headers.json", prefix, &sha[..8], ext);
+    let headers_json = serde_json::to_string_pretty(&probe.headers).unwrap_or_default();
+    worker_core::r2::put_bytes(&cfg, &headers_key, headers_json.into_bytes())
+        .await
+        .map_err(|e| ScanError::Upload(e.to_string()))?;
+
+    // 引用行入 scan-content topic（独立 schema；块内第二 produce——
+    // at-least-once 重复由消费端 (job_id,url) 去重）
+    let broker =
+        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
+    let avsc = std::fs::read_to_string(
+        std::env::var("CONTENT_AVSC").unwrap_or_else(|_| "/schema/scan-content.avsc".into()),
+    )
+    .map_err(|e| ScanError::Io(format!("read avsc: {e}")))?;
+    let wf = probe_url_to_wf(job_id);
+    worker_core::avro::produce_avro(
+        &broker,
+        "scan-content",
+        0,
+        &avsc,
+        vec![(
+            Some(probe.url.clone()),
+            serde_json::json!({
+                "url": probe.url, "content_key": key,
+                "content_len": probe.body.len() as i64, "sha256": sha,
+                "headers": probe.headers.join("\n"),
+                "job_id": job_id, "workflow_id": wf,
+            }),
+        )],
+    )
+    .await
+    .map_err(|e| ScanError::Kafka(e.to_string()))?;
+    Ok(())
+}
+
+/// 归档行的 workflow_id 就用 job_id 所属工作流（同值——job_id 形如
+/// `<wf>-job<N>`）。
+fn probe_url_to_wf(job_id: &str) -> String {
+    job_id.rsplit_once("-job").map(|(wf, _)| wf.to_string()).unwrap_or_else(|| job_id.to_string())
 }
 
 /// 块结果行立即入 scan-results 流（Avro OCF；Nisshi→Basin 自动湖写）
@@ -312,7 +351,6 @@ async fn produce_chunk_rows(rows: &[ScanRow]) -> Result<(), ScanError> {
                     "url": r.url, "status": r.status, "title": r.title,
                     "rt_ms": r.rt_ms, "techs": r.techs,
                     "job_id": r.job_id, "workflow_id": r.workflow_id,
-                    "content_key": r.content_key, "content_len": r.content_len,
                 }),
             )
         })

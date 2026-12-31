@@ -13,9 +13,7 @@
         { "name": "rt_ms", "type": "double" },
         { "name": "techs", "type": "string" },
         { "name": "job_id", "type": "string" },
-        { "name": "workflow_id", "type": "string" },
-        { "name": "content_key", "type": "string" },
-        { "name": "content_len", "type": "long" }
+        { "name": "workflow_id", "type": "string" }
       ]
     } }
   ]

@@ -32,6 +32,9 @@ pub struct HttpProbe {
     pub body: bytes::Bytes,
     /// Content-Type（归档扩展名判定）
     pub content_type: String,
+    /// 全部响应头（原始序保持，`Name: Value` 行数组——owner 裁定
+    /// 2026-12-31：要原始响应内容和解析字段，头也是原始面）
+    pub headers: Vec<String>,
 }
 
 /// TCP 端口探测结果（port-results 流的 value 字段同形）
@@ -72,6 +75,10 @@ pub async fn http_probe(
     let status = resp.status().as_u16() as i64;
     let final_url = resp.url().to_string();
     let headers = resp.headers().clone();
+    let raw_headers: Vec<String> = headers
+        .iter()
+        .map(|(n, v)| format!("{}: {}", n.as_str(), v.to_str().unwrap_or("")))
+        .collect();
     let content_type = headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -95,6 +102,7 @@ pub async fn http_probe(
         final_url,
         body,
         content_type,
+        headers: raw_headers,
     })
 }
 

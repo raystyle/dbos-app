@@ -1,0 +1,20 @@
+{
+  "type": "record",
+  "name": "scan_content",
+  "fields": [
+    { "name": "key", "type": "string" },
+    { "name": "value", "type": {
+      "type": "record",
+      "name": "content_ref",
+      "fields": [
+        { "name": "url", "type": "string" },
+        { "name": "content_key", "type": "string" },
+        { "name": "content_len", "type": "long" },
+        { "name": "sha256", "type": "string" },
+        { "name": "headers", "type": "string" },
+        { "name": "job_id", "type": "string" },
+        { "name": "workflow_id", "type": "string" }
+      ]
+    } }
+  ]
+}
