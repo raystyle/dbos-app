@@ -68,10 +68,10 @@ services:
       ICEBERG_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
       # vended-credentials 模式（补丁）：不注入静态 S3 props，
       # 让 Basin loadTable 响应自带的临时凭据生效。
-      # 2026-12-31 判例：新 basin token（ccoe-basin）的表元数据不携带
-      # vended-credentials 属性 → 数据 PUT AccessDenied；静态键实测可写
-      # __r2_data_catalog 前缀（rclone 探针过），回落 0 走静态键道
-      ICEBERG_CATALOG_VENDED: ${ICEBERG_CATALOG_VENDED:-0}
+      # 2026-12-31 判例：ccoe-basin 扩权（Admin RW 形 4 组）后 vend 复活
+      # 全绿；曾因 token 只剩 Catalog RW 而 vend 出废凭据（数据面 403）。
+      # 静态键道（=0）实测同通——两组对照留作 fallback
+      ICEBERG_CATALOG_VENDED: ${ICEBERG_CATALOG_VENDED:-1}
       # 遥测：原生 OTLP 直连栈内 OpenObserve（推优先直连判例）
       OTEL_EXPORTER_OTLP_ENDPOINT: http://openobserve:5080/api/default
       OTEL_EXPORTER_OTLP_HEADERS: ${OO_OTLP_AUTH:-}
