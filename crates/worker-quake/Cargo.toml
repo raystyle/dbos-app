@@ -1,0 +1,20 @@
+[package]
+name = "worker-quake"
+description = "360 Quake 资产查询 worker： quake-mcp（raystyle/quake-mcp）API 契约的 Rust 化—— scroll 游标翻页拉取资产数据， AIMD 自适应限流， 结果 Avro 流入 quake-assets topic（Nisshi→Basin 三温度层）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+[[bin]]
+name = "worker-quake"
+path = "src/main.rs"

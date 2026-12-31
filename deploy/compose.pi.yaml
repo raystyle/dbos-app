@@ -276,6 +276,28 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
+  worker-quake:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-quake
+    restart: unless-stopped
+    entrypoint: ["worker-quake"]
+    environment:
+      <<: *shared-env
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      DBOS__VMID: pi-worker-quake-1
+      KAFKA_BROKER_URL: tcp://nisshi:9092
+      KAFKA_BOOTSTRAP: nisshi:9092
+      WORKER_ADMIN_PORT: "3008"
+      QUAKE_AVSC: /schema/quake-assets.avsc
+      QUAKE_API_KEY: ${QUAKE_API_KEY:-}
+      QUAKE_HOST: ${QUAKE_HOST:-https://qiye.quake.360.net}
+    volumes:
+      - ./etc/schema:/schema:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      nisshi: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
+
   control:
     image: dbos-app-workers:latest
     container_name: dbos-control
@@ -300,6 +322,14 @@ services:
       # 遥测分析：CF GraphQL 计费水位查询
       CF_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
       QUICKWIT_URL: http://quickwit:7280
+      # worker 恢复注册表（admin 代理面）——新增 worker 须同步登记
+      CONTROL_WORKERS: >-
+        [{"app":"worker-metrics","admin_url":"http://worker-metrics:3001"},
+         {"app":"worker-downloader","admin_url":"http://worker-downloader:3002"},
+         {"app":"worker-browser","admin_url":"http://worker-browser:3005"},
+         {"app":"worker-scan","admin_url":"http://worker-scan:3006"},
+         {"app":"worker-port","admin_url":"http://worker-port:3007"},
+         {"app":"worker-quake","admin_url":"http://worker-quake:3008"}]
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}

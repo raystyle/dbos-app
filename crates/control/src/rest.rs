@@ -59,6 +59,7 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/workflows/{id}/resume", post(resume_workflow))
         .route("/api/v1/workflows/{id}/rerun", post(rerun_workflow))
         .route("/api/v1/scan/jobs", post(submit_scan))
+        .route("/api/v1/quake/jobs", post(submit_quake))
         .route("/api/v1/scan/results", get(scan_results))
         .route("/api/v1/scan/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
@@ -310,6 +311,78 @@ async fn submit_scan(
         "offset": offset,
         "workflow_id_hint": hint,
         "hint": "px jobs 查实际 workflow_id / px watch 等终态"
+    })))
+}
+
+/// 投递 Quake 资产查询任务（quake topic 经 control produce）
+#[derive(Deserialize)]
+struct QuakeSubmitReq {
+    query: String,
+    /// service（默认）| host
+    #[serde(default)]
+    dataset: Option<String>,
+    #[serde(default)]
+    size: Option<u32>,
+    #[serde(default)]
+    max_pages: Option<u32>,
+    #[serde(default)]
+    latest: Option<bool>,
+    #[serde(default)]
+    start_time: Option<String>,
+    #[serde(default)]
+    end_time: Option<String>,
+}
+
+async fn submit_quake(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<QuakeSubmitReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.query.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "query 空".into()));
+    }
+    if let Some(d) = req.dataset.as_deref() {
+        if !matches!(d, "service" | "host") {
+            return Err((StatusCode::BAD_REQUEST, format!("未知 dataset: {d}")));
+        }
+    }
+    // 只序列化有值字段——null 会挂 schema 校验（InvalidRecord 87 判例）
+    let mut m = serde_json::Map::new();
+    m.insert("query".into(), json!(req.query));
+    if let Some(d) = req.dataset.filter(|d| !d.trim().is_empty()) {
+        m.insert("dataset".into(), json!(d));
+    }
+    if let Some(s) = req.size {
+        m.insert("size".into(), json!(s));
+    }
+    if let Some(p) = req.max_pages {
+        m.insert("max_pages".into(), json!(p));
+    }
+    if let Some(l) = req.latest {
+        m.insert("latest".into(), json!(l));
+    }
+    if let Some(t) = req.start_time.filter(|t| !t.trim().is_empty()) {
+        m.insert("start_time".into(), json!(t));
+    }
+    if let Some(t) = req.end_time.filter(|t| !t.trim().is_empty()) {
+        m.insert("end_time".into(), json!(t));
+    }
+    let key = format!("px-{}", _now_millis());
+    let offset = worker_core::publish::produce_json(
+        &state.kafka_broker,
+        "quake",
+        0,
+        vec![(Some(key), serde_json::Value::Object(m))],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let hint = offset.map(|o| format!("quake:quake:0:{o}-{o}"));
+    Ok(Json(json!({
+        "submitted": true,
+        "query": req.query,
+        "topic": "quake",
+        "offset": offset,
+        "workflow_id_hint": hint,
+        "hint": "px jobs 查实际 workflow_id / 限流由 worker 内 AIMD 自适应"
     })))
 }
 

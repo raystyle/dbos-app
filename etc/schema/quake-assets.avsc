@@ -1,0 +1,25 @@
+{
+  "type": "record",
+  "name": "quake_assets",
+  "fields": [
+    { "name": "key", "type": "string" },
+    { "name": "value", "type": {
+      "type": "record",
+      "name": "quake_asset",
+      "fields": [
+        { "name": "doc_id", "type": "string" },
+        { "name": "ip", "type": "string" },
+        { "name": "port", "type": "long", "default": 0 },
+        { "name": "transport", "type": "string" },
+        { "name": "service_name", "type": "string" },
+        { "name": "hostname", "type": "string" },
+        { "name": "country", "type": "string" },
+        { "name": "time", "type": "string" },
+        { "name": "raw_json", "type": "string" },
+        { "name": "query", "type": "string" },
+        { "name": "job_id", "type": "string" },
+        { "name": "workflow_id", "type": "string" }
+      ]
+    } }
+  ]
+}

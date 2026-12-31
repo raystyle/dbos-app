@@ -1,6 +1,8 @@
 # 密钥与环境（.env.example 也含真实 token，一律忽略）
 .env
 .env.*
+# sops 加密版入 git（值全密文，age key 在各机 ~/.config/sops/age/keys.txt）
+!deploy/secrets.enc.env
 
 # Rust
 /target

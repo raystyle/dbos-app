@@ -1,0 +1,9 @@
+creation_rules:
+  # dbos-app 生产凭据：值逐项 AES256_GCM，age key 在各机
+  # ~/.config/sops/age/keys.txt（0600）；公钥列在这里，私钥永不进 git。
+  # 加密产物扩展名必须 .env 结尾（sops 按扩展名判 dotenv——.env.enc 会
+  # 被当 JSON 炸掉，exec-env 无 --input-type 旗标，判例已实测）。
+  - path_regex: \.env$
+    age: >-
+      age1urgwl65tudjzcxw9a43rlyvmluj6y9s2d8u994vguew5sj4y75espwdw9q,
+      age1x5p4cv9r67mjf20n7g2fqnh75kujkqtvexwwqf68mp8ars4jxqgskcm4cu

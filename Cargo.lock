@@ -8472,6 +8472,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.27",
  "tokio",
  "tokio-socks",
@@ -8536,6 +8537,20 @@ name = "worker-port"
 version = "0.1.0"
 dependencies = [
  "dbos",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "worker-core",
+]
+
+[[package]]
+name = "worker-quake"
+version = "0.1.0"
+dependencies = [
+ "dbos",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
