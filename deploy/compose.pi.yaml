@@ -291,7 +291,8 @@ services:
       KAFKA_BROKER_URL: tcp://nisshi:9092
       KAFKA_BOOTSTRAP: nisshi:9092
       WORKER_ADMIN_PORT: "3008"
-      QUAKE_AVSC: /schema/quake-assets.avsc
+      QUAKE_SERVICE_AVSC: /schema/quake-service.avsc
+      QUAKE_HOST_AVSC: /schema/quake-host.avsc
       QUAKE_API_KEY: ${QUAKE_API_KEY:-}
       QUAKE_HOST: ${QUAKE_HOST:-https://qiye.quake.360.net}
     volumes:
