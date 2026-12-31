@@ -28,6 +28,10 @@ pub struct ScanRow {
     pub techs: String,
     pub job_id: String,
     pub workflow_id: String,
+    /// 内容归档键（content=false 时 ""，非空缺省判例）
+    pub content_key: String,
+    /// 内容字节数（未抓 0）
+    pub content_len: i64,
 }
 
 
@@ -131,6 +135,7 @@ mod tests {
         ScanRow {
             url: url.into(), status, title: title.into(), rt_ms,
             techs: techs.into(), job_id: "j".into(), workflow_id: "w".into(),
+            content_key: String::new(), content_len: 0,
         }
     }
 

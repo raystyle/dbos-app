@@ -38,3 +38,25 @@ pub async fn presign_get(
     let path = Path::from(key);
     Ok(store.signed_url(Method::GET, &path, ttl).await?)
 }
+
+/// 直写对象（content 抓取归档用：探测核抓的页面原文落 R2）。
+pub async fn put_bytes(cfg: &R2Config, key: &str, bytes: Vec<u8>) -> Result<(), anyhow::Error> {
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let store = build_store(cfg)?;
+    store
+        .put(
+            &object_store::path::Path::from(key),
+            object_store::PutPayload::from(bytes),
+        )
+        .await?;
+    Ok(())
+}
+
+/// sha256 十六进制（内容指纹/键名派生）。
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    let out = h.finalize();
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}

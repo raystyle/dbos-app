@@ -65,6 +65,15 @@ struct ScanJob {
     /// 10s 平衡死目标快断与慢站误杀；job 可经 timeout_secs 覆盖）
     #[serde(default)]
     timeout_secs: Option<u32>,
+    /// 页面内容抓取归档（默认 false）：body 落 R2 `scan-content/…`，
+    /// 行携带 content_key/content_len（owner 裁定 2026-12-31：http 扫描
+    /// 还要获取网页内容）
+    #[serde(default)]
+    content: Option<bool>,
+    /// 自定义路径集（owner 裁定 2026-12-31）：targets 被视为源
+    /// （scheme://host[:port]），每个源 × 每条 path 展开成完整 URL
+    #[serde(default)]
+    paths: Option<Vec<String>>,
     /// 每块目标数（默认 100）：块=检查点粒度=流批次粒度，钳 1..=1000
     #[serde(default)]
     chunk_size: Option<usize>,
@@ -102,18 +111,34 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
         let timeout = job.timeout_secs.unwrap_or(10);
         // 自研核：tech/rt 恒有；follow 由 extras 携带；其余 extras 已废
         let follow = job.extras.iter().any(|e| e == "follow");
+        let content = job.content.unwrap_or(false);
+        // paths 展开：源 × 路径（owner 裁定 2026-12-31——自定义 URL 扫描；
+        // 带 path 的 target 不受影响，只有「纯源」才展开）
+        let expanded: Vec<String> = match &job.paths {
+            Some(paths) if !paths.is_empty() => job
+                .targets
+                .iter()
+                .flat_map(|origin| {
+                    let base = origin.trim_end_matches('/');
+                    paths
+                        .iter()
+                        .map(move |p| format!("{base}/{}", p.trim_start_matches('/')))
+                })
+                .collect(),
+            _ => job.targets.clone(),
+        };
 
         // 逐块入流（用户裁定 2026-12-31：一次性归档不科学——批攒内存末把
         // 入流=热层零产出直到终局，长扫描崩溃=数据全迟）：每块 = httpx 批
         // → 解析 → **立即 produce_avro 入 scan-results**；step 输出只回小
         // 统计碎片（检查点不背原始行）。块级 at-least-once：崩溃重放该块
         // 可能重复入流，消费端按 (job_id, url) 去重（control 端点已做）。
-        let total = job.targets.len();
+        let total = expanded.len();
         // 块大小 job 级可调（缺省 100）：块=检查点粒度=流批次粒度——
         // 小=崩溃损失小/流批次密，大=检查点开销低。钳 1..=1000 防极端。
         let chunk_size = job.chunk_size.unwrap_or(CHUNK).clamp(1, 1000);
         let mut stats: Vec<parse::ChunkStat> = Vec::new();
-        for (ci, chunk) in job.targets.chunks(chunk_size).enumerate() {
+        for (ci, chunk) in expanded.chunks(chunk_size).enumerate() {
             let part_targets: Vec<String> = chunk.to_vec();
             let proxy2 = proxy.clone();
             let job2 = job_id.clone();
@@ -121,10 +146,11 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
             let stat = dbos::step::<parse::ChunkStat, ScanError, _, _>(
                 &format!("scan_chunk_{ji}_{ci}"),
                 move || {
-                    let (t, p, f) = (part_targets.clone(), proxy2.clone(), follow);
+                    let (t, p, f, c) =
+                        (part_targets.clone(), proxy2.clone(), follow, content);
                     let (j, w) = (job2.clone(), wf2.clone());
                     async move {
-                        scan_chunk_stream(t, rate, p, f, timeout, j, w)
+                        scan_chunk_stream(t, rate, p, f, c, timeout, j, w)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -165,6 +191,7 @@ async fn scan_chunk_stream(
     rate: u32,
     proxy: String,
     follow: bool,
+    content: bool,
     timeout_secs: u32,
     job_id: String,
     wf_id: String,
@@ -211,15 +238,30 @@ async fn scan_chunk_stream(
     let mut rows = Vec::with_capacity(handles.len());
     for h in handles {
         match h.await {
-            Ok(Ok(p)) => rows.push(parse::ScanRow {
-                url: p.url,
-                status: p.status,
-                title: p.title,
-                rt_ms: p.rt_ms,
-                techs: p.techs,
-                job_id: job_id.clone(),
-                workflow_id: wf_id.clone(),
-            }),
+            Ok(Ok(p)) => {
+                let (content_key, content_len) = if content && !p.body.is_empty() {
+                    match archive_content(&job_id, &p.body, &p.content_type).await {
+                        Ok(key) => (key, p.body.len() as i64),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "content archive failed");
+                            (String::new(), 0)
+                        }
+                    }
+                } else {
+                    (String::new(), 0)
+                };
+                rows.push(parse::ScanRow {
+                    url: p.url,
+                    status: p.status,
+                    title: p.title,
+                    rt_ms: p.rt_ms,
+                    techs: p.techs,
+                    job_id: job_id.clone(),
+                    workflow_id: wf_id.clone(),
+                    content_key,
+                    content_len,
+                });
+            }
             // 单目标失败（网络/超时）不废批——毒丸容忍判例
             Ok(Err(e)) => tracing::warn!(error = %e, "probe failed"),
             Err(e) => tracing::warn!(error = %e, "probe task panicked"),
@@ -230,6 +272,25 @@ async fn scan_chunk_stream(
     // 入流（逐块 produce 判例）
     produce_chunk_rows(&rows).await?;
     Ok(parse::chunk_stat(&rows))
+}
+
+/// 页面内容归档：R2 `scan-content/<job 前 8>/<sha8>.<ext>`（内容寻址
+/// ——同内容跨任务只存一份；ext 按 Content-Type 粗判）。
+async fn archive_content(job_id: &str, body: &[u8], content_type: &str) -> Result<String, ScanError> {
+    let cfg = worker_core::config::R2Config::from_env().map_err(|e| ScanError::Io(e.to_string()))?;
+    let sha = worker_core::r2::sha256_hex(body);
+    let ext = if content_type.contains("json") {
+        "json"
+    } else if content_type.contains("xml") {
+        "xml"
+    } else {
+        "html"
+    };
+    let key = format!("scan-content/{}/{}.{}", &job_id[..job_id.len().min(8)], &sha[..8], ext);
+    worker_core::r2::put_bytes(&cfg, &key, body.to_vec())
+        .await
+        .map_err(|e| ScanError::Upload(e.to_string()))?;
+    Ok(key)
 }
 
 /// 块结果行立即入 scan-results 流（Avro OCF；Nisshi→Basin 自动湖写）
@@ -251,6 +312,7 @@ async fn produce_chunk_rows(rows: &[ScanRow]) -> Result<(), ScanError> {
                     "url": r.url, "status": r.status, "title": r.title,
                     "rt_ms": r.rt_ms, "techs": r.techs,
                     "job_id": r.job_id, "workflow_id": r.workflow_id,
+                    "content_key": r.content_key, "content_len": r.content_len,
                 }),
             )
         })

@@ -9,6 +9,7 @@ license.workspace = true
 apache-avro = "0.22"  # 与 nisshi 对齐（OCF 跨版本判例）
 object_store = { workspace = true }
 tokio-socks = "0.5"
+sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 polars = { workspace = true }
 tokio = { workspace = true }

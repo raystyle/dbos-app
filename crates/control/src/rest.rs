@@ -245,6 +245,12 @@ struct ScanSubmitReq {
     /// 每块目标数（缺省 100，钳 1..=1000——块=检查点/流批次粒度）
     #[serde(default)]
     chunk_size: Option<usize>,
+    /// 页面内容抓取归档（body 落 R2，行携带 content_key）
+    #[serde(default)]
+    content: Option<bool>,
+    /// 自定义路径集（源×路径展开）
+    #[serde(default)]
+    paths: Option<Vec<String>>,
 }
 
 async fn submit_scan(
@@ -279,6 +285,12 @@ async fn submit_scan(
     }
     if let Some(c) = req.chunk_size {
         m.insert("chunk_size".into(), json!(c));
+    }
+    if req.content == Some(true) {
+        m.insert("content".into(), json!(true));
+    }
+    if let Some(paths) = req.paths.as_deref().filter(|p| !p.is_empty()) {
+        m.insert("paths".into(), json!(paths));
     }
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(

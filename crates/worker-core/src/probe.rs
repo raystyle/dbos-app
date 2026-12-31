@@ -28,6 +28,10 @@ pub struct HttpProbe {
     pub techs: String,
     /// 跟随重定向后的落点（未跟随=同 url）
     pub final_url: String,
+    /// 响应体原文（有界 512KB；content 抓取归档用，不进流行）
+    pub body: bytes::Bytes,
+    /// Content-Type（归档扩展名判定）
+    pub content_type: String,
 }
 
 /// TCP 端口探测结果（port-results 流的 value 字段同形）
@@ -68,15 +72,29 @@ pub async fn http_probe(
     let status = resp.status().as_u16() as i64;
     let final_url = resp.url().to_string();
     let headers = resp.headers().clone();
-    let body = resp.text().await.unwrap_or_default();
+    let content_type = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // 有界读 512KB（内容归档与 title/指纹都够了；防超大页撑内存）
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    let body = if body.len() > 512 * 1024 {
+        body.slice(0..512 * 1024)
+    } else {
+        body
+    };
+    let body_text = String::from_utf8_lossy(&body);
     let rt_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(HttpProbe {
         url: url.to_string(),
         status,
-        title: extract_title(&body),
+        title: extract_title(&body_text),
         rt_ms: (rt_ms * 1000.0).round() / 1000.0,
-        techs: fingerprint(&headers, &body),
+        techs: fingerprint(&headers, &body_text),
         final_url,
+        body,
+        content_type,
     })
 }
 
