@@ -8,21 +8,27 @@
 #   px submit <urls.txt> [--rate N] [--tech|--rt|--ip]   # 远程投递（经 pi-server nisshi）
 #   px watch <workflow-id>           # 轮询到终态再取
 #
-# 数据面：R2 直连（凭据从本仓 .env 取，永不出现在输出/日志）
+# 数据面：R2 直连（凭据经 sops exec-env secrets.yaml 注入本进程环境，
+# 永不出现在输出/日志；明文 .env 已退役——owner 裁定 2026-12-31）
 set -e
-cd "$(dirname "$0")/../.."   # 仓根（.env 所在）
+cd "$(dirname "$0")/../.."   # 仓根（secrets.yaml 所在）
+
+# sops 包道：未包裹时经 exec-env 重入自身（key 在本机 age keyfile）。
+# exec-env 命令是单串形（判例同 deploy/up.sh），非 argv 透传
+if [ -z "${PX_SOPS_WRAPPED:-}" ]; then
+  command -v sops >/dev/null 2>&1 || { echo "缺 sops（brew install sops）"; exit 1; }
+  [ -f secrets.yaml ] || { echo "仓根缺 secrets.yaml（sops 加密凭据）"; exit 1; }
+  PX_SOPS_WRAPPED=1 exec sops exec-env secrets.yaml "$0 $*"
+fi
 
 PXDATA="./px-data"
 R2_BUCKET="${R2_BUCKET:-dbos-app-data}"
 
 load_env() {
-  # .env 的 R2 三键 + account（仅入环境，不回显）
-  set -a
-  . ./.env 2>/dev/null || true
-  set +a
-  : "${R2_ACCOUNT_ID:?本机 .env 缺 R2_ACCOUNT_ID}"
-  : "${R2_ACCESS_KEY_ID:?本机 .env 缺 R2_ACCESS_KEY_ID}"
-  : "${R2_SECRET_ACCESS_KEY:?本机 .env 缺 R2_SECRET_ACCESS_KEY}"
+  # 断言保留（owner 裁定）：值已由 sops exec-env 注入，缺键=secrets.yaml 缺该键
+  : "${R2_ACCOUNT_ID:?secrets.yaml 缺 R2_ACCOUNT_ID}"
+  : "${R2_ACCESS_KEY_ID:?secrets.yaml 缺 R2_ACCESS_KEY_ID}"
+  : "${R2_SECRET_ACCESS_KEY:?secrets.yaml 缺 R2_SECRET_ACCESS_KEY}"
 }
 
 s3() {  # aws s3 包装（R2 endpoint + 凭据）
@@ -44,9 +50,7 @@ cmd_jobs() {
 fetch_one() {
   WF="$1"
   mkdir -p "$PXDATA"
-  # scan/<wf>-jobN.{txt,analysis.json} —— R2 list 后逐个取
-  KEYS=$(load_env; s3 s3 ls "s3://$R2_BUCKET/scan/" --recursive 2>/dev/null | awk '{print $4}' | grep "^scan/$(echo "$WF" | sed 's/^scan://;s/:.*//;s/^/scan:/' | head -c0; echo "$WF" | sed 's/^scan://')"" 2>/dev/null || true)
-  # 简化：直接用 wf 前缀匹配（scan:<wf> 的 sanitize 形）
+  # wf 前缀匹配（scan:<wf> 的 sanitize 形）；旧 KEYS 预扫行是解析地雷已删
   load_env
   PREFIX=$(echo "$WF" | sed 's/^scan://' | tr ':' '_')
   COUNT=0
@@ -89,7 +93,9 @@ cmd_submit() {
   TARGETS=$(sed 's/"/\\"/g' "$FILE" | awk 'NF{printf "\"%s\",", $0}' | sed 's/,$//')
   EXJ=$(echo "$EXTRAS" | awk 'NF{for(i=1;i<=NF;i++)printf "\"%s\",",$i}' | sed 's/,$//')
   PAYLOAD="{\"key\": \"px-$(date +%s)\", \"value\": {\"targets\": [$TARGETS], \"rate\": $RATE, \"extras\": [$EXJ]}}"
-  ssh ubuntu@pi-server "docker exec dbos-nisshi sh -c 'echo $(printf '%s' "$PAYLOAD" | sed "s/\"/\\\\\\\"/g") | nisshi cat produce scan -'" 2>&1 | tail -1
+  # stdin 道投递（判例：原 echo+sed 转义嵌套是解析地雷——docker exec -i
+  # 直通管道，零转义）
+  printf '%s' "$PAYLOAD" | ssh ubuntu@pi-server "docker exec -i dbos-nisshi sh -c 'nisshi cat produce scan -'" 2>&1 | tail -1
   echo "==> 已投递（px jobs 查进度 / px watch 等终态）"
 }
 
@@ -100,7 +106,11 @@ cmd_watch() {
     ST=$(ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c \"SELECT status FROM workflow_status WHERE workflow_uuid='$WF'\"" 2>/dev/null)
     case "$ST" in
       SUCCESS) echo "SUCCESS ✓"; fetch_one "$WF"; return ;;
-      ERROR)   echo "ERROR ✗"; ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c \"SELECT LEFT(error,300) FROM operation_outputs WHERE workflow_uuid='$WF' AND error IS NOT NULL\""; exit 1 ;;
+      ERROR)
+        ERRQ="SELECT LEFT(error,300) FROM operation_outputs WHERE workflow_uuid='$WF' AND error IS NOT NULL"
+        echo "ERROR ✗"
+        ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c \"$ERRQ\""
+        exit 1 ;;
     esac
     sleep 5
   done

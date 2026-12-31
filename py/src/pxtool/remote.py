@@ -5,6 +5,8 @@ cancel/resume/rerun/receipts 全部 REST，结果订阅走 /api/v1/scan/results
 （热层 Avro 流经 control 解 OCF）。
 
 凭据：CONTROL_TOKEN 环境变量；缺省回落本地 `py/.env.local`
+（owner 裁定 2026-12-31：此回落保留——本地开发面；生产凭据
+统一走 deploy/secrets.enc.env / secrets.yaml 的 sops exec-env 道）
 （gitignore，CONTROL_TOKEN=... 形）。
 """
 from __future__ import annotations
