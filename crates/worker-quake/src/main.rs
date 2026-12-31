@@ -31,7 +31,10 @@ use worker_core::publish::produce_json;
 const APP_NAME: &str = "worker-quake";
 const INPUT_TOPIC: &str = "asset";
 const OUTPUT_TOPIC: &str = "asset-done";
-const DATA_TOPIC: &str = "quake-assets";
+/// 数据面分表判例（owner 2026-12-31）：service 面与 host 面文档结构
+/// 不同——不同数据表，不挤一流
+const SERVICE_TOPIC: &str = "quake-service";
+const HOST_TOPIC: &str = "quake-host";
 const ID_PREFIX: &str = "quake";
 
 // ---------------------------------------------------------------------------
@@ -105,11 +108,12 @@ struct PageStat {
     pagination_id: Option<String>,
 }
 
-/// 流入 quake-assets 的行（与 quake-assets.avsc value 同形）。
-/// port 用 0 哨兵（Iceberg/nisshi 校验对 nullable union 挂 InvalidRecord 87
-/// 判例——worker-port 的 port-results 同款平 schema）
+/// service 面行（与 quake-service.avsc value 同形；宽表同粒度
+/// doc_id = ip_port_transport）。
+/// port 用 0 哨兵（Iceberg/nisshi 校验对 nullable union 挂
+/// InvalidRecord 87 判例——port-results 同款平 schema）
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct AssetRow {
+struct ServiceRow {
     doc_id: String,
     ip: String,
     port: i64,
@@ -117,7 +121,9 @@ struct AssetRow {
     service_name: String,
     hostname: String,
     country: String,
-    time: String,
+    /// 观测时间（epoch millis；avsc logicalType timestamp-millis——
+    /// ISO string 落湖废分区变换判例，建表窗口内修正）
+    time: i64,
     /// 原始文档 JSON 原文（审计面——解析字段之外的字段都在里面）
     raw_json: String,
     query: String,
@@ -125,35 +131,108 @@ struct AssetRow {
     workflow_id: String,
 }
 
+/// host 面行（与 quake-host.avsc value 同形；host 文档结构与 service
+/// 完全不同——独立表，doc_id = ip）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HostRow {
+    doc_id: String,
+    ip: String,
+    hostname: String,
+    org: String,
+    asn: String,
+    country: String,
+    province: String,
+    city: String,
+    time: i64,
+    raw_json: String,
+    query: String,
+    job_id: String,
+    workflow_id: String,
+}
+
 // ---------------------------------------------------------------------------
-// AIMD 自适应限流（ratelimit.ts 判例 Rust 化；进程内单实例即够——
-// 每 worker 顺序翻页，无跨进程共享需求）
+// AIMD 自适应限流（raystyle/quake-mcp ratelimit.ts 忠实移植）
+// 语义四要点（与原实现逐条对齐）：
+// - acquire 只问不睡：返回需等待毫秒与原因，调用方睡完重问
+// - 抖动 0-500ms：多等待方同时解禁时错峰（惊群防 q3005 连撞）
+// - clamp 域 [800ms, 300s]：成功线性收紧、限流指数退避均在域内
+// - 状态落盘（ratelimit.json 临时文件+rename 原子写）：重启/重部署
+//   不丢已学节奏；损坏文件逐字段回落默认（原实现同款容错）
+// 原实现的跨进程文件锁（Windows 无 flock → wx 锁文件+陈旧偷取）在本
+// 形不需要——单进程 tokio Mutex 即互斥；落盘只为跨启动存续
 // ---------------------------------------------------------------------------
 
 const RL_INIT_MS: u64 = 3_000;
 const RL_MIN_MS: u64 = 800;
+const RL_MAX_MS: u64 = 300_000;
 const RL_STEP_DOWN_MS: u64 = 200;
 const RL_COOLDOWN_MS: u64 = 30_000;
 
-#[derive(Debug, Clone)]
+fn rl_clamp(v: u64) -> u64 {
+    v.min(RL_MAX_MS).max(RL_MIN_MS)
+}
+
+/// epoch 毫秒基（持久化用；跨启动存续——rl_persist/rl_load 面）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 struct RateState {
     min_interval_ms: u64,
-    last_call_at: Option<std::time::Instant>,
-    cooldown_until: Option<std::time::Instant>,
+    last_call_at_ms: Option<u64>,
+    cooldown_until_ms: Option<u64>,
     consecutive_limited: u32,
+    consecutive_ok: u32,
     total_calls: u64,
     total_limited: u64,
 }
 
-impl Default for RateState {
-    fn default() -> Self {
-        Self {
-            min_interval_ms: RL_INIT_MS,
-            last_call_at: None,
-            cooldown_until: None,
-            consecutive_limited: 0,
-            total_calls: 0,
-            total_limited: 0,
+impl RateState {
+    fn fresh() -> Self {
+        Self { min_interval_ms: RL_INIT_MS, ..Default::default() }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn rl_state_path() -> std::path::PathBuf {
+    let base = std::env::var("WORKER_TMP_DIR").unwrap_or_else(|_| "/tmp/dbos-quake".into());
+    std::path::PathBuf::from(base).join("ratelimit.json")
+}
+
+/// 损坏/缺失文件逐字段回落默认（原实现同款容错：数值域校验才收）
+fn rl_load() -> RateState {
+    let Ok(text) = std::fs::read_to_string(rl_state_path()) else {
+        return RateState::fresh();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return RateState::fresh();
+    };
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    RateState {
+        min_interval_ms: num("min_interval_ms").map(rl_clamp).unwrap_or(RL_INIT_MS),
+        last_call_at_ms: num("last_call_at_ms"),
+        cooldown_until_ms: num("cooldown_until_ms"),
+        consecutive_limited: num("consecutive_limited").unwrap_or(0) as u32,
+        consecutive_ok: num("consecutive_ok").unwrap_or(0) as u32,
+        total_calls: num("total_calls").unwrap_or(0),
+        total_limited: num("total_limited").unwrap_or(0),
+    }
+}
+
+/// 原子写（原实现同款：临时文件 + rename，读方永不见半截）
+fn rl_persist(st: &RateState) {
+    let p = rl_state_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_vec(st) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
         }
     }
 }
@@ -161,79 +240,95 @@ impl Default for RateState {
 #[derive(Clone)]
 struct RateLimiter(Arc<Mutex<RateState>>);
 
+/// 闸门应答：0 = 已获发射权（本次调用已占位）；>0 = 需等待毫秒
+struct Gate {
+    wait_ms: u64,
+    reason: &'static str, // "cooldown" | "interval" | ""
+}
+
 impl RateLimiter {
+    /// 进程级单例 + 落盘恢复（判例 2026-12-31：per-workflow 实例在并发
+    /// 工作流下 = N 倍速率打爆 q3005——全 worker 一把闸；且节奏跨重启
+    /// 存续，重部署不重新学起）
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(RateState::default())))
+        static GLOBAL: std::sync::OnceLock<Arc<Mutex<RateState>>> = std::sync::OnceLock::new();
+        Self(GLOBAL.get_or_init(|| Arc::new(Mutex::new(rl_load()))).clone())
     }
 
-    /// 调用前闸门：到点自动等到点；静默期内自动等完（最长等一轮）。
-    /// 返回等待原因（仅日志面）。
-    async fn acquire(&self) {
-        loop {
-            let wait = {
-                let mut st = self.0.lock().await;
-                let now = std::time::Instant::now();
-                // 静默期
-                if let Some(until) = st.cooldown_until {
-                    if until > now {
-                        let w = until - now;
-                        drop(st);
-                        tracing::info!(secs = w.as_secs(), "quake 限流静默期等待");
-                        tokio::time::sleep(w).await;
-                        continue;
-                    }
-                    st.cooldown_until = None;
-                }
-                // 最小间隔
-                if let Some(last) = st.last_call_at {
-                    let elapsed = now.duration_since(last);
-                    if elapsed.as_millis() < st.min_interval_ms as u128 {
-                        let w = std::time::Duration::from_millis(st.min_interval_ms)
-                            - elapsed;
-                        drop(st);
-                        if w.as_secs() >= 2 {
-                            tracing::info!(secs = w.as_secs(), "quake 自适应间隔等待");
-                        }
-                        tokio::time::sleep(w).await;
-                        continue;
-                    }
-                }
-                st.last_call_at = Some(now);
-                st.total_calls += 1;
-                String::new()
-            };
-            let _ = wait;
-            return;
+    /// 调用前问一次（原实现 acquire 语义：只问不睡，占位即扣）
+    async fn acquire(&self) -> Gate {
+        let mut st = self.0.lock().await;
+        let now = now_ms();
+        if let Some(until) = st.cooldown_until_ms {
+            if until > now {
+                return Gate { wait_ms: until - now + jitter(), reason: "cooldown" };
+            }
+            st.cooldown_until_ms = None;
         }
+        if let Some(last) = st.last_call_at_ms {
+            if now > last && now - last < st.min_interval_ms {
+                return Gate {
+                    wait_ms: st.min_interval_ms - (now - last) + jitter(),
+                    reason: "interval",
+                };
+            }
+        }
+        st.last_call_at_ms = Some(now);
+        st.total_calls += 1;
+        rl_persist(&st);
+        Gate { wait_ms: 0, reason: "" }
     }
 
-    /// 成功反馈：间隔线性收紧 200ms/次，不低于 800ms
+    /// 成功上报：线性收紧（clamp 域内）
     async fn report_ok(&self) {
         let mut st = self.0.lock().await;
+        st.min_interval_ms = rl_clamp(st.min_interval_ms.saturating_sub(RL_STEP_DOWN_MS));
+        st.consecutive_ok += 1;
         st.consecutive_limited = 0;
-        st.min_interval_ms = st.min_interval_ms.saturating_sub(RL_STEP_DOWN_MS).max(RL_MIN_MS);
+        rl_persist(&st);
     }
 
-    /// 限流反馈：指数退避（间隔 × 2^n）+ 静默期（本地 30s 与服务端
-    /// Retry-After 取 max）
+    /// q3005/429 上报：指数退避 + 静默期（本地 30s 与 Retry-After 取
+    /// max，clamp 到 5min 帽——原实现防服务端异常巨值冻结整天）
     async fn report_limited(&self, retry_after_secs: Option<u64>) {
         let mut st = self.0.lock().await;
-        st.consecutive_limited += 1;
+        let n = st.consecutive_limited + 1;
+        st.min_interval_ms = rl_clamp(st.min_interval_ms.saturating_mul(1 << n.min(8)));
+        st.consecutive_limited = n;
+        st.consecutive_ok = 0;
         st.total_limited += 1;
-        let n = st.consecutive_limited.min(8) as u32;
-        st.min_interval_ms = (st.min_interval_ms.saturating_mul(1 << n)).min(300_000);
-        let local_cooldown = std::time::Duration::from_millis(RL_COOLDOWN_MS);
-        let cooldown = match retry_after_secs {
-            Some(s) => local_cooldown.max(std::time::Duration::from_secs(s)),
-            None => local_cooldown,
-        };
-        st.cooldown_until = Some(std::time::Instant::now() + cooldown);
+        let cooldown_ms = RL_MAX_MS.min(RL_COOLDOWN_MS.max(
+            retry_after_secs.unwrap_or(0).saturating_mul(1000),
+        ));
+        st.cooldown_until_ms = Some(now_ms() + cooldown_ms);
+        rl_persist(&st);
         tracing::warn!(
             min_interval_ms = st.min_interval_ms,
-            cooldown_secs = cooldown.as_secs(),
+            cooldown_ms,
             "quake 限流退避（q3005/429）"
         );
     }
+
+    /// 节奏概览（不占额度；日志/回执面用）
+    async fn peek(&self) -> (u64, bool, u64) {
+        let st = self.0.lock().await;
+        let now = now_ms();
+        (
+            st.min_interval_ms,
+            st.cooldown_until_ms.map(|u| u > now).unwrap_or(false),
+            st.cooldown_until_ms.map(|u| u.saturating_sub(now)).unwrap_or(0),
+        )
+    }
+}
+
+/// 0-500ms 随机抖动：多等待方同时解禁时错峰（原实现惊群防）
+fn jitter() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (nanos % 500) as u64
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +365,28 @@ async fn quake_scroll_page(
     };
     let url = format!("{}{}", quake_host(), path);
 
+    // 原实现 cachedQuake 的闸门循环语义：wait 一轮内重试，超限即弃
+    // （retryable——工作流 ERROR 后 rerun/resume 从已完成页续跑，拉取面
+    // 暂停友好）。只问不睡：睡完重问。
+    let mut attempt = 0u32;
     loop {
-        rl.acquire().await;
+        let gate = rl.acquire().await;
+        if gate.wait_ms > 0 {
+            // 超过一轮静默才放弃（原实现 attempt>0 || wait>35s 判例），
+            // 防严重限流下无限等待吃死 worker
+            if attempt > 0 || gate.wait_ms > RL_COOLDOWN_MS + 5_000 {
+                return Err(QuakeError::Quake(format!(
+                    "限流等待超限（需 {}ms，{}）——稍后 rerun/resume 续跑",
+                    gate.wait_ms, gate.reason
+                )));
+            }
+            attempt += 1;
+            if gate.wait_ms > 2_000 {
+                tracing::info!(wait_ms = gate.wait_ms, reason = gate.reason, "quake 闸门等待");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(gate.wait_ms)).await;
+            continue;
+        }
         let res = client
             .post(&url)
             .header("X-QuakeToken", &token)
@@ -322,29 +437,20 @@ async fn quake_scroll_page(
     }
 }
 
-/// 响应 → 行：非法/缺失 doc id 返回 None（拒收计数判例——空串会令
-/// 多条非法文档共享主键互相覆盖）
-fn to_asset_row(
+/// service 面行化：非法/缺失 doc id 返回 None（拒收计数判例——空串
+/// 会令多条非法文档共享主键互相覆盖）
+fn to_service_row(
     it: &serde_json::Value,
     query: &str,
     job_id: &str,
     wf_id: &str,
-) -> Option<AssetRow> {
+) -> Option<ServiceRow> {
     let id = it.get("id")?.as_str()?.trim();
     if id.is_empty() {
         return None;
     }
     let port = it.get("port").and_then(|p| p.as_i64()).unwrap_or(0);
-    let hostname = match it.get("hostname") {
-        Some(serde_json::Value::Array(a)) => a
-            .iter()
-            .filter_map(|h| h.as_str())
-            .collect::<Vec<_>>()
-            .join(","),
-        Some(serde_json::Value::String(s)) => s.clone(),
-        _ => String::new(),
-    };
-    Some(AssetRow {
+    Some(ServiceRow {
         doc_id: id.to_string(),
         ip: str_field(it, &["ip"]),
         port,
@@ -354,18 +460,102 @@ fn to_asset_row(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        hostname,
+        hostname: hostname_field(it),
         country: it
             .pointer("/location/country_cn")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        time: str_field(it, &["time"]),
+        time: iso_to_epoch_ms(&str_field(it, &["time"])),
         raw_json: serde_json::to_string(it).unwrap_or_default(),
         query: query.to_string(),
         job_id: job_id.to_string(),
         workflow_id: wf_id.to_string(),
     })
+}
+
+/// host 面行化：doc_id = ip（host 文档无服务粒度 id）
+fn to_host_row(
+    it: &serde_json::Value,
+    query: &str,
+    job_id: &str,
+    wf_id: &str,
+) -> Option<HostRow> {
+    let ip = it.get("ip")?.as_str()?.trim();
+    if ip.is_empty() {
+        return None;
+    }
+    Some(HostRow {
+        doc_id: ip.to_string(),
+        ip: ip.to_string(),
+        hostname: hostname_field(it),
+        org: str_field(it, &["org"]),
+        asn: str_field(it, &["asn"]),
+        country: it
+            .pointer("/location/country_cn")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        province: it
+            .pointer("/location/province_cn")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        city: it
+            .pointer("/location/city_cn")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        time: iso_to_epoch_ms(&str_field(it, &["time", "update_time"])),
+        raw_json: serde_json::to_string(it).unwrap_or_default(),
+        query: query.to_string(),
+        job_id: job_id.to_string(),
+        workflow_id: wf_id.to_string(),
+    })
+}
+
+/// quake ISO 时间（2026-12-31T07:04:48.660Z 形）→ epoch millis。
+/// 解析失败回 0（缺时间字段的 doc 保持可入流——time 是观测面非主键）
+fn iso_to_epoch_ms(s: &str) -> i64 {
+    let s = s.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    let inner = || -> Option<i64> {
+        let (date, rest) = s.split_once('T')?;
+        let mut d = date.split('-');
+        let y: i64 = d.next()?.parse().ok()?;
+        let mo: i64 = d.next()?.parse().ok()?;
+        let da: i64 = d.next()?.parse().ok()?;
+        let (tim, _zone) = rest.split_once(['Z', '+']).unwrap_or((rest, ""));
+        let mut t = tim.split(':');
+        let h: i64 = t.next()?.parse().ok()?;
+        let mi: i64 = t.next()?.parse().ok()?;
+        let secf: f64 = t.next().unwrap_or("0").parse().unwrap_or(0.0);
+        // days from civil epoch（Howard Hinnant 算法）
+        let yy = if mo <= 2 { y - 1 } else { y };
+        let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+        let yoe = yy - era * 400;
+        let mp = (mo + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + da - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        Some(days * 86_400_000 + h * 3_600_000 + mi * 60_000 + (secf * 1000.0) as i64)
+    };
+    inner().unwrap_or(0)
+}
+
+/// hostname 字段：数组 join / 单串 / 缺失三形
+fn hostname_field(it: &serde_json::Value) -> String {
+    match it.get("hostname") {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|h| h.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
 }
 
 fn str_field(v: &serde_json::Value, names: &[&str]) -> String {
@@ -484,7 +674,7 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
             fetched,
             rejected,
             total,
-            data_topic: DATA_TOPIC.to_owned(),
+            data_topic: match dataset { "host" => HOST_TOPIC, _ => SERVICE_TOPIC }.to_owned(),
             workflow_id: wf_id.clone(),
             duration_secs: started.elapsed().as_secs(),
         };
@@ -520,31 +710,51 @@ async fn quake_page_step(
         .cloned()
         .unwrap_or_default();
     let mut rejected = 0usize;
-    let mut rows = Vec::with_capacity(items.len());
-    for it in &items {
-        match to_asset_row(it, query, job_id, wf_id) {
-            Some(r) => rows.push(r),
-            None => rejected += 1,
+    let stat = match dataset {
+        "host" => {
+            let mut rows = Vec::with_capacity(items.len());
+            for it in &items {
+                match to_host_row(it, query, job_id, wf_id) {
+                    Some(r) => rows.push(r),
+                    None => rejected += 1,
+                }
+            }
+            let n = rows.len();
+            if !rows.is_empty() {
+                produce_hosts(&rows).await?;
+            }
+            n
         }
-    }
-    let stat = PageStat {
-        count: rows.len(),
+        _ => {
+            let mut rows = Vec::with_capacity(items.len());
+            for it in &items {
+                match to_service_row(it, query, job_id, wf_id) {
+                    Some(r) => rows.push(r),
+                    None => rejected += 1,
+                }
+            }
+            let n = rows.len();
+            if !rows.is_empty() {
+                produce_services(&rows).await?;
+            }
+            n
+        }
+    };
+    Ok(PageStat {
+        count: stat,
         rejected,
         total: total_of(&json),
         pagination_id: pagination_id_of(&json),
-    };
-    if !rows.is_empty() {
-        produce_rows(&rows).await?;
-    }
-    Ok(stat)
+    })
 }
 
-/// 页结果行立即入 quake-assets 流（Avro OCF；Nisshi→Basin 自动湖写；
-/// 空页不发空批——Nisshi 毒丸判例）
-async fn produce_rows(rows: &[AssetRow]) -> Result<(), QuakeError> {
+/// service 行入 quake-service 流（Avro OCF；Nisshi→Basin 湖写；
+/// 空页不发空批——毒丸判例；字节切块防 1MiB 帽）
+async fn produce_services(rows: &[ServiceRow]) -> Result<(), QuakeError> {
     let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
     let avsc = std::fs::read_to_string(
-        std::env::var("QUAKE_AVSC").unwrap_or_else(|_| "/schema/quake-assets.avsc".into()),
+        std::env::var("QUAKE_SERVICE_AVSC")
+            .unwrap_or_else(|_| "/schema/quake-service.avsc".into()),
     )
     .map_err(|e| QuakeError::Io(format!("read avsc: {e}")))?;
     let records: Vec<(Option<String>, serde_json::Value)> = rows
@@ -562,9 +772,64 @@ async fn produce_rows(rows: &[AssetRow]) -> Result<(), QuakeError> {
             )
         })
         .collect();
-    produce_avro(&broker, DATA_TOPIC, 0, &avsc, records)
-        .await
-        .map_err(|e| QuakeError::Kafka(e.to_string()))
+    produce_byte_bounded(&broker, SERVICE_TOPIC, &avsc, records).await
+}
+
+/// host 行入 quake-host 流
+async fn produce_hosts(rows: &[HostRow]) -> Result<(), QuakeError> {
+    let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
+    let avsc = std::fs::read_to_string(
+        std::env::var("QUAKE_HOST_AVSC")
+            .unwrap_or_else(|_| "/schema/quake-host.avsc".into()),
+    )
+    .map_err(|e| QuakeError::Io(format!("read avsc: {e}")))?;
+    let records: Vec<(Option<String>, serde_json::Value)> = rows
+        .iter()
+        .map(|r| {
+            (
+                Some(r.doc_id.clone()),
+                serde_json::json!({
+                    "doc_id": r.doc_id, "ip": r.ip, "hostname": r.hostname,
+                    "org": r.org, "asn": r.asn,
+                    "country": r.country, "province": r.province, "city": r.city,
+                    "time": r.time, "raw_json": r.raw_json, "query": r.query,
+                    "job_id": r.job_id, "workflow_id": r.workflow_id,
+                }),
+            )
+        })
+        .collect();
+    produce_byte_bounded(&broker, HOST_TOPIC, &avsc, records).await
+}
+
+/// 判例：quake doc raw_json 肥（页均可达 180KB），100 行批 18MB 超
+/// Kafka 1MiB record batch 帽（code=10 实证）——按字节切块逐批入流
+async fn produce_byte_bounded(
+    broker: &str,
+    topic: &str,
+    avsc: &str,
+    records: Vec<(Option<String>, serde_json::Value)>,
+) -> Result<(), QuakeError> {
+    const BATCH_CAP: usize = 800 * 1024;
+    let mut batch: Vec<(Option<String>, serde_json::Value)> = Vec::new();
+    let mut batch_bytes = 0usize;
+    for (k, v) in records {
+        let sz = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(0);
+        if !batch.is_empty() && batch_bytes + sz > BATCH_CAP {
+            let chunk = std::mem::take(&mut batch);
+            produce_avro(broker, topic, 0, avsc, chunk)
+                .await
+                .map_err(|e| QuakeError::Kafka(e.to_string()))?;
+            batch_bytes = 0;
+        }
+        batch_bytes += sz;
+        batch.push((k, v));
+    }
+    if !batch.is_empty() {
+        produce_avro(broker, topic, 0, avsc, batch)
+            .await
+            .map_err(|e| QuakeError::Kafka(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
@@ -622,7 +887,7 @@ mod tests {
             "service": {"name": "https"}, "time": "2026-12-01T00:00:00",
             "location": {"country_cn": "美国"}
         });
-        let r = to_asset_row(&doc, "q", "j", "w").unwrap();
+        let r = to_service_row(&doc, "q", "j", "w").unwrap();
         assert_eq!(r.doc_id, "abc123");
         assert_eq!(r.port, 443);
         assert_eq!(r.service_name, "https");
@@ -633,9 +898,9 @@ mod tests {
 
     #[test]
     fn asset_row_rejects_missing_id() {
-        assert!(to_asset_row(&serde_json::json!({"ip": "1.1.1.1"}), "q", "j", "w").is_none());
+        assert!(to_service_row(&serde_json::json!({"ip": "1.1.1.1"}), "q", "j", "w").is_none());
         // 空 id 同拒（共享主键互相覆盖判例）
-        assert!(to_asset_row(&serde_json::json!({"id": "", "ip": "1.1.1.1"}), "q", "j", "w").is_none());
+        assert!(to_service_row(&serde_json::json!({"id": "", "ip": "1.1.1.1"}), "q", "j", "w").is_none());
     }
 
     #[test]
@@ -662,6 +927,17 @@ mod tests {
     }
 
     #[test]
+    fn iso_time_parses_to_epoch_ms() {
+        // quake 实形：毫秒 + Z
+        assert_eq!(iso_to_epoch_ms("2026-12-31T07:04:48.660Z"), 1798700688660);
+        // 无毫秒形
+        assert_eq!(iso_to_epoch_ms("2026-01-01T00:00:00Z"), 1767225600000);
+        // 坏形/空回 0（可入流判例）
+        assert_eq!(iso_to_epoch_ms(""), 0);
+        assert_eq!(iso_to_epoch_ms("not-a-time"), 0);
+    }
+
+    #[test]
     fn receipt_serializes() {
         let r = QuakeReceipt {
             job_id: "j".into(),
@@ -671,12 +947,12 @@ mod tests {
             fetched: 290,
             rejected: 2,
             total: Some(1234),
-            data_topic: DATA_TOPIC.into(),
+            data_topic: SERVICE_TOPIC.into(),
             workflow_id: "w".into(),
             duration_secs: 42,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["fetched"], 290);
-        assert_eq!(v["data_topic"], "quake-assets");
+        assert_eq!(v["data_topic"], "quake-service");
     }
 }

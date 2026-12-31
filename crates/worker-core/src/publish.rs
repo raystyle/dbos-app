@@ -70,6 +70,13 @@ pub async fn produce_json(
                 .offset_delta(i as i32),
         );
     }
+        // 压缩判例（2026-12-31 quake 模型评审 D4）：broker 1MiB 帽按线上批
+    // 字节计，缺省 Compression::None 直发肥批必撞（18MB 实证）；Zstd 是
+    // 大 JSON 载荷的第一道（Confluent 口径），claim-check/切块才是次选
+    batch_builder.attributes = nisshi_sans_io::BatchAttribute::default()
+        .compression(nisshi_sans_io::Compression::Zstd)
+        .timestamp(nisshi_sans_io::TimestampType::CreateTime)
+        .into();
     batch_builder.last_offset_delta = (records.len() - 1) as i32;
     let batch = batch_builder
         .build()

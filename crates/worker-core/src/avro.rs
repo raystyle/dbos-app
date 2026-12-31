@@ -187,6 +187,10 @@ pub async fn produce_avro(
                 .offset_delta(i as i32),
         );
     }
+        batch_builder.attributes = nisshi_sans_io::BatchAttribute::default()
+        .compression(nisshi_sans_io::Compression::Zstd)
+        .timestamp(nisshi_sans_io::TimestampType::CreateTime)
+        .into();
     batch_builder.last_offset_delta = (encoded.len() - 1) as i32;
     let batch = batch_builder
         .build()

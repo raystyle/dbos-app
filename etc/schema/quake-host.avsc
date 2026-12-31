@@ -1,0 +1,87 @@
+{
+  "type": "record",
+  "name": "quake_host_assets",
+  "fields": [
+    {
+      "name": "key",
+      "type": "string"
+    },
+    {
+      "name": "value",
+      "type": {
+        "type": "record",
+        "name": "quake_host_asset",
+        "fields": [
+          {
+            "name": "doc_id",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "ip",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "hostname",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "org",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "asn",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "country",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "province",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "city",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "time",
+            "type": {
+              "type": "long",
+              "logicalType": "timestamp-millis"
+            },
+            "default": 0
+          },
+          {
+            "name": "raw_json",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "query",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "job_id",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "workflow_id",
+            "type": "string",
+            "default": ""
+          }
+        ]
+      }
+    }
+  ]
+}
