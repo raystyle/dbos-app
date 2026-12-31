@@ -25,8 +25,8 @@ mod parse;
 use parse::{ScanRow, ScanSummary};
 
 const APP_NAME: &str = "worker-scan";
-const INPUT_TOPIC: &str = "scan";
-const OUTPUT_TOPIC: &str = "scan-done";
+const INPUT_TOPIC: &str = "http";
+const OUTPUT_TOPIC: &str = "http-done";
 /// 数据流 topic（Avro；Nisshi 校验 → Basin Iceberg 冷层）
 const DATA_TOPIC: &str = "scan-results";
 const ID_PREFIX: &str = "scan";

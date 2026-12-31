@@ -2,8 +2,9 @@
 # 契约：`nu port-open-to-scan.nu <job.json>`
 # 输入（topic_ref 形）：input-0000.json = port-results 行集
 #   [{host, port, state, banner, ...}]
-# 产出：{rows: [{targets: [...], rate, timeout_secs}]}——每行一个 scan
-#   批任务（直 produce 到 scan topic，worker-scan poller 接力）
+# 产出：{rows: [{targets: [...], rate, timeout_secs}]}——每行一个
+#   http 扫描批任务（直 produce 到 http topic，worker-scan poller 接力；
+#   workflow id 形 scan:http:0:N——与上游 scan:port:0:N 对仗成族）
 # 聚合规则（owner 漏斗裁定）：端口扫描=快速确认开了没，开了才做服务
 # 探测——open 且属 web 端口面才值得 http 探；每批 ≤100 目标（scan 块
 # 粒度判例）

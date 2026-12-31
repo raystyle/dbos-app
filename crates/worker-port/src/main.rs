@@ -19,10 +19,10 @@ use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::publish::produce_json;
 
 const APP_NAME: &str = "worker-port";
-const INPUT_TOPIC: &str = "portscan";
+const INPUT_TOPIC: &str = "port";
 const OUTPUT_TOPIC: &str = "port-done";
 const DATA_TOPIC: &str = "port-results";
-const ID_PREFIX: &str = "port";
+const ID_PREFIX: &str = "scan";
 
 /// 缺省端口集：快速确认服务开了没（owner 裁定 2026-12-31——web 中心：
 /// 80/443 核心 + webapp 常见 + fleet 实测 8787=ARTEX 族；job.ports 任意扩）

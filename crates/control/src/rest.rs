@@ -298,18 +298,18 @@ async fn submit_scan(
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(
         &state.kafka_broker,
-        "scan",
+        "http",
         0,
         vec![(Some(key), serde_json::Value::Object(m))],
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     // poller 单记录批的 workflow_id 可精确预判；并批时为 hint（px jobs 校正）
-    let hint = offset.map(|o| format!("scan:scan:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("scan:http:0:{o}-{o}"));
     Ok(Json(json!({
         "submitted": true,
         "targets": req.targets.len(),
-        "topic": "scan",
+        "topic": "http",
         "offset": offset,
         "workflow_id_hint": hint,
         "hint": "px jobs 查实际 workflow_id / px watch 等终态"
@@ -590,7 +590,7 @@ async fn scan_receipt(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ScanReceiptQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let recs = worker_core::consume::fetch_records(&state.kafka_broker, "scan-done", 0, 0, 500)
+    let recs = worker_core::consume::fetch_records(&state.kafka_broker, "http-done", 0, 0, 500)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     for r in recs.iter().rev() {
