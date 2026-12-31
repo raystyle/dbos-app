@@ -644,8 +644,18 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
             let (q2, j2, w2, rl2) =
                 (job.query.clone(), job_id.clone(), wf_id.clone(), rl.clone());
             let client_outer = client.clone();
-            let stat = dbos::step::<PageStat, QuakeError, _, _>(
+            // 瞬态退避判例（worker-core::retry）：q3005/deadline 类 5 次
+            // 倍增自动重试——步级与 quake 内 AIMD 限流器互补（限流器管
+            // 节奏，退避管已穿透失败的复活），人肉 rerun 退役
+            let stat = dbos::step_with::<PageStat, QuakeError, _, _>(
                 &format!("quake_page_{ji}_{pi}"),
+                worker_core::retry::transient().should_retry(|e| match e {
+                    dbos::Error::Application(QuakeError::Quake(m))
+                    | dbos::Error::Application(QuakeError::Kafka(m)) => {
+                        worker_core::retry::is_transient_msg(m)
+                    }
+                    _ => false,
+                }),
                 move || {
                     let (c, q, j, w, rl) =
                         (client_outer.clone(), q2.clone(), j2.clone(), w2.clone(), rl2.clone());
