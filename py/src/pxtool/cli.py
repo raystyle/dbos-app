@@ -237,21 +237,19 @@ def main(argv=None):
     c.set_defaults(fn=cmd_csv)
 
     import argparse as _ap
-    t = sub.add_parser("table", help="Basin Iceberg 冷层读（list/show/expire）")
+    t = sub.add_parser("table", help="Basin 冷层读（Basin SQL 本机直连）")
     tp = t.add_subparsers(dest="table_cmd", required=True)
     tp.add_parser("list", help="列出表")
-    ts = tp.add_parser("show", help="读表")
+    ts = tp.add_parser("show", help="读表（末 N 行）")
     ts.add_argument("name")
     ts.add_argument("n", nargs="?", type=int, default=10)
-    te = tp.add_parser("expire", help="snapshot 过期（运维：保留末 N 个）")
-    te.add_argument("name")
-    te.add_argument("--keep", type=int, default=10)
 
     def _table_dispatch(a):
+        # expire（snapshot 过期）走 pyiceberg RemoveSnapshotsUpdate——
+        # catalog REST 对 python TLS 指纹拦（本机），须服务器侧执行；
+        # Basin SQL 只读无此操作。见 table.py 模块注释。
         if a.table_cmd == "list":
             table.main(["list"])
-        elif a.table_cmd == "expire":
-            table.main(["expire", a.name, "--keep", str(a.keep)])
         else:
             table.main(["show", a.name, str(a.n)])
     t.set_defaults(fn=_table_dispatch)
