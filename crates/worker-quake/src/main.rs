@@ -814,7 +814,13 @@ async fn produce_byte_bounded(
     avsc: &str,
     records: Vec<(Option<String>, serde_json::Value)>,
 ) -> Result<(), QuakeError> {
-    const BATCH_CAP: usize = 400 * 1024;
+    // 批帽判例链：18MB 未压缩撞 1MiB 帽（code=10）→ 800KB→400KB 治帽
+    // 但治出「提交太多」——每 produce 一次 Iceberg commit（WAN 往返），
+    // 9 并发 × 肥页几十 commit 排队把 120s 死限吃穿（code=7，数据仍
+    // 晚点落表实证 4268 行零湖写错误）。Zstd 已开（JSON 压缩比 ~5-10×），
+    // 线上批远低于 1MiB 帽——帽放大到 2MB 未压缩（≈200-400KB 线上），
+    // 提交数 ÷5
+    const BATCH_CAP: usize = 2 * 1024 * 1024;
     let mut batch: Vec<(Option<String>, serde_json::Value)> = Vec::new();
     let mut batch_bytes = 0usize;
     for (k, v) in records {
