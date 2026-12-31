@@ -26,12 +26,17 @@
 
 ### latest 去重（D3 判例：湖层 append-only 零去重，物化在读层）
 
-**资产台账/最新观测查询一律带去重窗口**：
+**资产台账/最新观测查询一律带去重窗口**（2027-01-01 服务端实证语法）：
 
 ```sql
-SELECT * FROM quake_service
-QUALIFY ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY time DESC) = 1
+SELECT value.doc_id, value.service_name, value.country
+FROM nisshi."quake-service"
+QUALIFY ROW_NUMBER() OVER (PARTITION BY value.doc_id ORDER BY value.time DESC) = 1
 ```
+
+Basin SQL 语法注记：表引用须带命名空间 `nisshi.`；列是 `value.*`
+struct 形（Avro value 记录投影）；`wrangler basin sql query
+<account>_<bucket> "<sql>"`，token 须含 Workers R2 SQL Read 组。
 
 - `latest=true` 拉取（缺省）：仍会有同资产多行（跨批次/重复拉取），必须按上式取最新
 - `latest=false` 拉取（全历史观测）：去重键升为 `(doc_id, time)`
