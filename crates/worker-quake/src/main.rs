@@ -52,6 +52,28 @@ pub enum QuakeError {
     Io(String),
 }
 
+impl QuakeError {
+    /// 结构化瞬态分类（Temporal ApplicationFailure.non_retryable 模型，
+    /// evo R1 裁定：类型层判，消息子串仅遗留兜底）。
+    /// 瞬态=限流族（q3005/429）与 broker deadline（code=7——写可能
+    /// 已完成，at-least-once 重试由读层 doc_id 去重兜）；
+    /// 非瞬态=语法错/凭据缺/topic 缺失/schema 拒——重试同结果
+    pub fn is_transient(&self) -> bool {
+        match self {
+            // 限流族：quake 消息含 q3005/频繁；kafka 拒绝含 code=7
+            QuakeError::Quake(m) | QuakeError::Kafka(m) => {
+                m.contains("q3005")
+                    || m.contains("调用API过于频繁")
+                    || m.contains("code=7")
+                    || m.contains("deadline passed")
+                    || m.contains("网络错误")
+                    || m.contains("timeout")
+            }
+            QuakeError::Io(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QuakeJob {
     /// Quake 检索语法（如 `service:"nginx" AND country:"CN"`）
@@ -649,11 +671,10 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
             // 节奏，退避管已穿透失败的复活），人肉 rerun 退役
             let stat = dbos::step_with::<PageStat, QuakeError, _, _>(
                 &format!("quake_page_{ji}_{pi}"),
-                worker_core::retry::transient().should_retry(|e| match e {
-                    dbos::Error::Application(QuakeError::Quake(m))
-                    | dbos::Error::Application(QuakeError::Kafka(m)) => {
-                        worker_core::retry::is_transient_msg(m)
-                    }
+                worker_core::retry::transient().should_retry(|e: &dbos::Error<QuakeError>| match e {
+                    // 类型层分类（Temporal 模型）——消息子串仅 display()
+                    // 泛型 helper 的过渡面
+                    dbos::Error::Application(app) => app.is_transient(),
                     _ => false,
                 }),
                 move || {
