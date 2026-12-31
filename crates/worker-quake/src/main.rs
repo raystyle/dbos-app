@@ -814,7 +814,7 @@ async fn produce_byte_bounded(
     avsc: &str,
     records: Vec<(Option<String>, serde_json::Value)>,
 ) -> Result<(), QuakeError> {
-    const BATCH_CAP: usize = 800 * 1024;
+    const BATCH_CAP: usize = 400 * 1024;
     let mut batch: Vec<(Option<String>, serde_json::Value)> = Vec::new();
     let mut batch_bytes = 0usize;
     for (k, v) in records {

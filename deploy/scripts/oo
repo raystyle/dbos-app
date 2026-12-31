@@ -1,0 +1,50 @@
+#!/bin/bash
+# oo —— OpenObserve 日志查询（栈内 OO，compose 网内 curl 道）
+#
+# 用法（pi-server 上）:
+#   deploy/scripts/oo 'SELECT count(*) FROM "logs" WHERE service='"'"'dbos-worker-quake'"'"''   # 任意 SQL（近1h窗）
+#   deploy/scripts/oo --hours 6 '...'                                     # 自定时间窗
+#   deploy/scripts/oo --signals                                           # 任务健康速览（预置查询）
+#
+# 凭据：直接读 OO 容器 ZO_ROOT_*（容器真值——sops 与容器漂移判例
+# 2026-12-31：vector 曾静默 401 数日无人知）；org=default stream=logs
+set -e
+EMAIL=$(docker inspect dbos-openobserve --format "{{range .Config.Env}}{{println .}}{{end}}" | grep ZO_ROOT_USER_EMAIL | cut -d= -f2)
+PW=$(docker inspect dbos-openobserve --format "{{range .Config.Env}}{{println .}}{{end}}" | grep ZO_ROOT_USER_PASSWORD | cut -d= -f2)
+
+HOURS=1
+while [ $# -gt 1 ]; do
+  case "$1" in
+    --hours) HOURS="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+NOW=$(date +%s); START=$(( (NOW - HOURS*3600) * 1000000 )); END=$(( NOW * 1000000 ))
+
+q() {  # $1 = SQL
+  python3 -c "
+import json,sys
+print(json.dumps({'query':{'sql':sys.argv[1],'start_time':int(sys.argv[2]),'end_time':int(sys.argv[3])}}))" "$1" "$START" "$END" > /tmp/oo.$$.json
+  docker run --rm --network dbos-app_default -v /tmp/oo.$$.json:/q.json curlimages/curl:latest \
+    -s -m 15 -u "$EMAIL:$PW" -H "Content-Type: application/json" -d @/q.json \
+    "http://openobserve:5080/api/default/_search?type=logs"
+  rm -f /tmp/oo.$$.json
+}
+
+# 谓词用 LIKE（OO SQL 无 str_contains——dialect 判例）
+if [ "${1:-}" = "--signals" ]; then
+  echo "== 各服务日志量（近 ${HOURS}h）=="
+  q "SELECT service, count(*) AS c FROM \"logs\" GROUP BY service ORDER BY c DESC LIMIT 12"
+  echo "== quake 限流/闸门 =="
+  q "SELECT count(*) AS gate_waits FROM \"logs\" WHERE message LIKE '%闸门等待%'"
+  q "SELECT count(*) AS q3005 FROM \"logs\" WHERE message LIKE '%q3005%'"
+  echo "== broker 拒绝族 =="
+  q "SELECT count(*) AS deadline FROM \"logs\" WHERE message LIKE '%code=7%'"
+  q "SELECT count(*) AS oversize FROM \"logs\" WHERE message LIKE '%exceeds the maximum%'"
+  echo "== ERROR 级日志 top =="
+  q "SELECT service, count(*) AS c FROM \"logs\" WHERE level='ERROR' OR message LIKE '%ERROR%' GROUP BY service ORDER BY c DESC LIMIT 6"
+elif [ -n "${1:-}" ]; then
+  q "$1"
+else
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+fi

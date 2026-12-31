@@ -213,7 +213,7 @@ pub async fn produce_avro(
     let resp: ProduceResponse = origin
         .call(
             ProduceRequest::default()
-                .timeout_ms(30_000)
+                .timeout_ms(120_000)
                 .acks(Ack::Leader.into())
                 .topic_data(Some(
                     [TopicProduceData::default()
