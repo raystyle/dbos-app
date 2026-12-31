@@ -27,7 +27,7 @@ from pathlib import Path
 
 import polars as pl
 
-from . import remote, stream
+from . import remote, stream, table
 
 
 def _wf_of(job: str) -> str:
@@ -173,6 +173,12 @@ def cmd_csv(a):
     print(f"==> {df.height} 行 → {a.out}")
 
 
+def cmd_share(a):
+    r = remote.share(a.file, ttl_secs=a.ttl, private=a.private)
+    print(f"==> {r['bytes']} bytes → {r['key']}")
+    print(r["url"])
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="px", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -229,6 +235,33 @@ def main(argv=None):
     c.add_argument("--offset", type=int, default=0)
     c.add_argument("--job", help="job_id 或 workflow_id 过滤")
     c.set_defaults(fn=cmd_csv)
+
+    import argparse as _ap
+    t = sub.add_parser("table", help="Basin Iceberg 冷层读（list/show/expire）")
+    tp = t.add_subparsers(dest="table_cmd", required=True)
+    tp.add_parser("list", help="列出表")
+    ts = tp.add_parser("show", help="读表")
+    ts.add_argument("name")
+    ts.add_argument("n", nargs="?", type=int, default=10)
+    te = tp.add_parser("expire", help="snapshot 过期（运维：保留末 N 个）")
+    te.add_argument("name")
+    te.add_argument("--keep", type=int, default=10)
+
+    def _table_dispatch(a):
+        if a.table_cmd == "list":
+            table.main(["list"])
+        elif a.table_cmd == "expire":
+            table.main(["expire", a.name, "--keep", str(a.keep)])
+        else:
+            table.main(["show", a.name, str(a.n)])
+    t.set_defaults(fn=_table_dispatch)
+
+    sh = sub.add_parser("share", help="文件→R2→共享URL（公共桶直链/私有presign）")
+    sh.add_argument("file")
+    sh.add_argument("--ttl", type=int, default=604800,
+                    help="秒（仅 --private 时生效，默认 7 天）")
+    sh.add_argument("--private", action="store_true", help="主桶 presign 限时链接")
+    sh.set_defaults(fn=cmd_share)
 
     a = p.parse_args(argv)
     a.fn(a)

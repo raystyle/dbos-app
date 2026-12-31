@@ -5,7 +5,12 @@ description = "dbos-app 本机数据面 CLI：扫描任务投递/R2 取数/Polar
 requires-python = ">=3.9"
 dependencies = [
     "boto3>=1.34",
+    "curl-cffi>=0.13.0",
+    "httpx[http2]>=0.28.1",
     "polars>=1.0",
+    "pyarrow>=21.0.0",
+    "pyiceberg[s3fs]>=0.10.0",
+    "pysocks>=1.7.1",
 ]
 license = "MIT"
 

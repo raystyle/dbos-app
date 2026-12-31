@@ -268,6 +268,8 @@ services:
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       CONTROL_HTTP_PORT: "8800"
       CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
+      # 公共桶 r2.dev 基址（share 端点公共直链用）
+      R2_PUBLIC_BASE: ${R2_PUBLIC_BASE:-}
       CONTROL_MCP_ALLOWED_HOSTS: ${CONTROL_MCP_ALLOWED_HOSTS:-}
       CONTROL_ALLOWED_IPS: ${CONTROL_ALLOWED_IPS:-}
       # 遥测分析：CF GraphQL 计费水位查询

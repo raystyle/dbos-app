@@ -62,6 +62,7 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/scan/results", get(scan_results))
         .route("/api/v1/scan/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
+        .route("/api/v1/artifacts/share", post(share))
         .route("/api/v1/admin/recover", post(recover))
         // SSE
         .route("/api/v1/events", get(events))
@@ -461,7 +462,83 @@ async fn recover(
     Ok(Json(json!({ "worker": req.app, "status": status.as_u16(), "result": body })))
 }
 
+/// 上传文件字节 → R2 → 回共享 URL。
+///
+/// 内置分享道（owner 裁定 2026-12-31：R2 文件分享要内置）：
+/// - 默认公共桶 dbos-app-public（r2.dev 稳定直链，R2_PUBLIC_BASE 配基址）
+/// - `?private=1` 改走主桶 presign（限时签名链接）
+#[derive(Deserialize)]
+struct ShareQuery {
+    name: String,
+    /// 秒；仅 private=1 时生效（presign TTL）
+    #[serde(default = "default_ttl")]
+    ttl_secs: u64,
+    /// 1 = 主桶 presign；缺省 0 = 公共桶直链
+    #[serde(default)]
+    private: u8,
+}
+
+async fn share(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ShareQuery>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "空文件".into()));
+    }
+    // key 清洗：只留安全字符，防路径穿越
+    let safe: String = q
+        .name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "非法文件名".into()));
+    }
+    let key = format!("exports/{safe}");
+
+    let mut cfg = worker_core::config::R2Config::from_env()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let public_base = std::env::var("R2_PUBLIC_BASE").ok().filter(|b| !b.is_empty());
+
+    let url = if q.private == 1 {
+        // 主桶 + presign
+        let store = worker_core::r2::build_store(&cfg)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        use object_store::ObjectStoreExt;
+        store
+            .put(&object_store::path::Path::from(key.as_str()),
+                 object_store::PutPayload::from(body.to_vec()))
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let u = worker_core::r2::presign_get(&store, &key, Duration::from_secs(q.ttl_secs))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        u.to_string()
+    } else {
+        // 公共桶直链（r2.dev）
+        let base = public_base.ok_or((
+            StatusCode::PRECONDITION_FAILED,
+            "R2_PUBLIC_BASE 未配置（公共桶 r2.dev 基址）".into(),
+        ))?;
+        cfg.bucket = "dbos-app-public".to_owned();
+        let store = worker_core::r2::build_store(&cfg)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        use object_store::ObjectStoreExt;
+        store
+            .put(&object_store::path::Path::from(key.as_str()),
+                 object_store::PutPayload::from(body.to_vec()))
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        format!("{}/{}", base.trim_end_matches('/'), key)
+    };
+
+    tracing::info!(%key, bytes = body.len(), private = q.private, "shared file");
+    Ok(Json(json!({ "url": url, "key": key, "bytes": body.len() })))
+}
+
 async fn events(State(state): State<Arc<AppState>>) -> Sse<impl Stream<Item = Result<Event, String>>> {
+
     let stream = sse::workflow_events(state);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

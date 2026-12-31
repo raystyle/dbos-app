@@ -113,6 +113,29 @@ def results(job: str | None = None, offset: int = 0, limit: int | None = None) -
     return _api("GET", f"/api/v1/scan/results{q}", timeout=60)
 
 
+def share(path: str, ttl_secs: int = 604800, private: bool = False) -> dict:
+    """文件 → R2 → 共享 URL（control 内置分享道）。
+
+    缺省公共桶 dbos-app-public（r2.dev 稳定直链，不过期）；
+    private=True 走主桶 presign（ttl 秒限时签名链接）。
+    """
+    p = Path(path)
+    data = p.read_bytes()
+    q = f"?name={p.name}" + (f"&ttl_secs={ttl_secs}&private=1" if private else "")
+    req = urllib.request.Request(CONTROL_URL + f"/api/v1/artifacts/share{q}", method="POST")
+    t = _token()
+    if t:
+        req.add_header("Authorization", f"Bearer {t}")
+    req.add_header("Content-Type", "application/octet-stream")
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=120) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        sys.exit(f"API {e.code} POST share: {e.read().decode(errors='replace')[:300]}")
+    except urllib.error.URLError as e:
+        sys.exit(f"API 不可达 {CONTROL_URL}: {e.reason}")
+
+
 def watch(wf_id: str, poll_s: int = 5, on_tick=None) -> str:
     """轮询到终态；返回 SUCCESS/ERROR（ERROR 时错误已打印）。"""
     while True:
