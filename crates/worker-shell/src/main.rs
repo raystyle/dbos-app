@@ -66,7 +66,8 @@ struct ShellJob {
     output: Option<String>,
 }
 
-/// 三形输入（契约：inline 小数据 / r2_refs 大对象引用）
+/// 四形输入（契约：inline 小数据 / r2_refs 大对象引用 / topic_ref 流式边——
+/// DAG 边定义形：上游 topic 的行集直接进脚本）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum InputSpec {
@@ -74,6 +75,17 @@ enum InputSpec {
     Inline { value: serde_json::Value },
     /// R2 对象引用列表（逐个下载为本地文件给脚本）
     R2Refs { keys: Vec<String> },
+    /// 上游 topic 引用（DAG 边定义）：fetch 该 topic 行集（Avro OCF 解码）
+    /// 为单个 JSON 数组文件给脚本
+    TopicRef {
+        topic: String,
+        /// 起始 offset（缺省 0 = 全量尾部窗口）
+        #[serde(default)]
+        offset: Option<i64>,
+        /// 单批最大记录数（缺省 500）
+        #[serde(default)]
+        limit: Option<i32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,16 +136,14 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
         let script_path = resolve_script(&job.script)?;
 
         // step 1: 输入就位（inline 落盘 / r2 下载）
-        let paths = {
+        let (paths, input_kind) = {
             let job2 = job.clone();
             let jid = job_id.clone();
-            dbos::step::<Vec<PathBuf>, ShellError, _, _>(
+            dbos::step::<(Vec<PathBuf>, String), ShellError, _, _>(
                 &format!("shell_fetch_{ji}"),
                 move || {
                     let (j, id) = (job2.clone(), jid.clone());
-                    async move {
-                        fetch_inputs(j, id).await.map(|(p, _)| p).map_err(dbos::Error::Application)
-                    }
+                    async move { fetch_inputs(j, id).await.map_err(dbos::Error::Application) }
                 },
             )
             .await?
@@ -142,14 +152,15 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
         // step 2: nu 执行——行体直接走 step 输出（DBOS 判例：恢复时只
         // 重跑未完成 step，跨 step 传值必须自包含可序列化）
         let (rows, batch_bytes) = {
-            let (sp, ps, jd, wf) =
-                (script_path.clone(), paths.clone(), job_id.clone(), wf_id.clone());
+            let paths0 = paths.clone();
+            let (sp, jd, wf) = (script_path.clone(), job_id.clone(), wf_id.clone());
             let params = job.params.clone();
             dbos::step::<(Vec<serde_json::Value>, usize), ShellError, _, _>(
                 &format!("shell_exec_{ji}"),
                 move || {
-                    let (sp, ps, jd, wf, pm) =
-                        (sp.clone(), ps.clone(), jd.clone(), wf.clone(), params.clone());
+                    let (sp, ps, jd, wf, pm) = (
+                        sp.clone(), paths0.clone(), jd.clone(), wf.clone(), params.clone(),
+                    );
                     async move {
                         run_nu(sp, ps, jd, wf, pm).await.map_err(dbos::Error::Application)
                     }
@@ -167,16 +178,17 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
                 wf_id.clone(),
             );
             let jid = job_id.clone();
+            let ik = input_kind.clone();
             let dur = started.elapsed().as_secs();
             dbos::step::<ShellReceipt, ShellError, _, _>(
                 &format!("shell_publish_{ji}"),
                 move || {
-                    let (r, bb, sc, sh, ot, wf, jd, d) = (
-                        rows.clone(), batch_bytes, script.clone(), sha.clone(),
+                    let (r, bb, ik, sc, sh, ot, wf, jd, d) = (
+                        rows.clone(), batch_bytes, ik.clone(), script.clone(), sha.clone(),
                         output_topic.clone(), wf.clone(), jid.clone(), dur,
                     );
                     async move {
-                        publish_results(r, bb, sc, sh, ot, wf, jd, d)
+                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -258,6 +270,37 @@ async fn fetch_inputs(job: ShellJob, job_id: String) -> Result<(Vec<PathBuf>, St
                 paths.push(p);
             }
             Ok((paths, "r2_refs".into()))
+        }
+        InputSpec::TopicRef { topic, offset, limit } => {
+            // DAG 边定义形：上游 topic 行集 → 单 JSON 数组文件
+            let broker = std::env::var("KAFKA_BROKER_URL")
+                .unwrap_or_else(|_| "tcp://nisshi:9092".into());
+            let recs = worker_core::consume::fetch_records(
+                &broker,
+                &topic,
+                0,
+                offset.unwrap_or(0),
+                2_000, // 网络等待 ms（非批量上限——批量由 limit 定）
+            )
+            .await
+            .map_err(|e| ShellError::Io(format!("fetch {topic}: {e}")))?;
+            let cap = limit.unwrap_or(500) as usize;
+            let mut rows: Vec<serde_json::Value> = Vec::with_capacity(cap.min(recs.len()));
+            for r in recs.iter().take(cap) {
+                if let Some(v) = &r.value {
+                    rows.extend(
+                        worker_core::avro::ocf_decode(v)
+                            .map_err(|e| ShellError::Io(format!("decode {topic} avro: {e}")))?,
+                    );
+                }
+            }
+            let p = tmp.join("input-0000.json");
+            let s = serde_json::to_vec(&rows)
+                .map_err(|e| ShellError::Io(format!("serialize rows: {e}")))?;
+            tokio::fs::write(&p, s)
+                .await
+                .map_err(|e| ShellError::Io(e.to_string()))?;
+            Ok((vec![p], format!("topic_ref:{topic}")))
         }
     }
 }
@@ -361,6 +404,7 @@ fn parse_rows(stdout: &str) -> Result<(Vec<serde_json::Value>, usize), ShellErro
 async fn publish_results(
     rows: Vec<serde_json::Value>,
     batch_bytes: usize,
+    input_kind: String,
     script: String,
     script_sha: String,
     output_topic: Option<String>,
@@ -431,7 +475,7 @@ async fn publish_results(
         script,
         script_sha256: script_sha,
         rows: n_rows,
-        input_kind: "inline_or_r2refs".into(),
+        input_kind,
         r2_ref,
         output_topic,
         workflow_id: wf_id,
