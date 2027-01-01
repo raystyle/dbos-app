@@ -419,11 +419,13 @@ services:
     command: ["-C", "/etc/gost/gost.yml"]
     # tailnet 专属发布（2027-01-01 ccoe 共享裁定：browser worker 出口+
     # grok worker egress 走 http://pi-server.ts.d3fend.cn:8888；
-    # 绑 100.64.0.10 不落 0.0.0.0——WAN/LAN 面由绑定收窄，尾网 ACL
+    # 绑尾网 IP 不落 0.0.0.0——WAN/LAN 面由绑定收窄，尾网 ACL
     # 之外再加一道；ccee 台越界改动收编入真源）
+    # HOST_IP 变量化（判例：compose ports 不认接口名，只认 IP；写
+    # tailscale0:8888 无效。默认 100.64.0.10，pi-server .env 覆盖）
     ports:
-      - "100.64.0.10:8888:8888"
-      - "100.64.0.10:1080:1080"
+      - "${PROXY_BIND_IP:-100.64.0.10}:8888:8888"
+      - "${PROXY_BIND_IP:-100.64.0.10}:1080:1080"
     volumes:
       - ./deploy/gost.yml:/etc/gost/gost.yml:ro
     depends_on: [gluetun-1, gluetun-2, gluetun-3]
