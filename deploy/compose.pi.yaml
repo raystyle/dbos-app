@@ -100,6 +100,9 @@ services:
       - --remote-debugging-port=9222
       - --no-sandbox
       - --user-data-dir=/data/profile
+      # 全代理裁定(2027-01-02):Chrome 出口统一走 gost 池(HTTP 8888)
+      # ——不直连(worker 浏览面与其他 worker 同纪律)
+      - --proxy-server=http://proxy-pool:8888
       - about:blank
     volumes:
       - chromeprofile:/data/profile
