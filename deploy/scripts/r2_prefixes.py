@@ -32,7 +32,7 @@ def main():
             prefixes[p] = prefixes.get(p, 0) + 1
         if not resp.get("IsTruncated"):
             break
-        token = resp.get("ContinuationToken")
+        token = resp.get("NextContinuationToken")
         if not token:
             break
     for p, n in sorted(prefixes.items(), key=lambda x: -x[1]):
