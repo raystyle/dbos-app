@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyiceberg[pyarrow,pyiceberg-core]==0.12.0", "boto3"]
+# dependencies = ["pyiceberg[pyarrow,pyiceberg-core]==0.12.0", "pyarrow==21.0.0", "boto3"]
 # ///
 #!/usr/bin/env python3
 """bronze-lake —— v2 bronze 直写 Basin 湖写链（dbos-native-v2 裁决第③步）。
@@ -136,6 +136,19 @@ def main():
     frames = []
     for f in files:
         t = pq.read_table(f)
+        # Polars 0.55 产 string_view 列——pyiceberg 0.12 分区 filter 路径
+        # （acero array_filter）无 string_view 内核（linux 轮判例），
+        # 统一 cast 回 string
+        casts = {
+            n: pa.string() for n in t.column_names
+            if pa.types.is_string_view(t.schema.field(n).type)
+            or pa.types.is_large_string(t.schema.field(n).type)
+        }
+        if casts:
+            new_schema = pa.schema(
+                [pa.field(n, casts.get(n, t.schema.field(n).type))
+                 for n in t.column_names])
+            t = t.cast(new_schema)
         n = t.num_rows
         env_cols = {
             "_source": pa.array([args.source] * n, pa.string()),

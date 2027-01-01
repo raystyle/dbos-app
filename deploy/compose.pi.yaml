@@ -304,6 +304,8 @@ services:
       R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+      # v2 bronze 直写湖写链（bronze_lake.py 凭据面）
+      CF_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
     volumes:
       - ./deploy/scripts/nu:/scripts/nu:ro
     depends_on:

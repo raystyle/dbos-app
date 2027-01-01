@@ -82,6 +82,13 @@ struct ShellJob {
     /// 结果产出 topic（缺省不发结果流，只回执）
     #[serde(default)]
     output: Option<String>,
+    /// bronze 直写目标表（v2 第③步：行集信封化入 bronze namespace
+    /// Iceberg 表；与 output topic 互斥优先——bronze 时代替换流边）
+    #[serde(default)]
+    bronze_table: Option<String>,
+    /// bronze 信封 source 列（数据源名，如 http/quake/browse）
+    #[serde(default)]
+    bronze_source: Option<String>,
 }
 
 /// 四形输入（契约：inline 小数据 / r2_refs 大对象引用 / topic_ref 流式边——
@@ -126,6 +133,9 @@ struct ShellReceipt {
     r2_ref: Option<String>,
     /// 产出 topic（None = 无产出面）
     output_topic: Option<String>,
+    /// bronze 直写回执（committed/table/snapshot_id；None = 未走湖链）
+    #[serde(default)]
+    bronze_commit: Option<serde_json::Value>,
     workflow_id: String,
     duration_secs: u64,
 }
@@ -187,7 +197,9 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
             .await?
         };
 
-        // step 3: 结果入流 + 回执（大对象 R2 引用判例）
+        // step 3: 结果入流 + 回执（大对象 R2 引用判例）；bronze_table
+        // 门（v2 第③步）：行集走 bronze 直写湖写链替代 Kafka 流边
+        let use_bronze = job.bronze_table.is_some();
         let receipt = {
             let (script, sha, output_topic, wf) = (
                 job.script.clone(),
@@ -195,8 +207,12 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
                 job.output.clone(),
                 wf_id.clone(),
             );
-            let jid = job_id.clone();
-            let ik = input_kind.clone();
+            let (jid, ik, bt, bs) = (
+                job_id.clone(),
+                input_kind.clone(),
+                job.bronze_table.clone(),
+                job.bronze_source.clone().unwrap_or_else(|| job.script.clone()),
+            );
             let dur = started.elapsed().as_secs();
             dbos::step_with::<ShellReceipt, ShellError, _, _>(
                 &format!("shell_publish_{ji}"),
@@ -206,8 +222,9 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
                         rows.clone(), batch_bytes, ik.clone(), script.clone(), sha.clone(),
                         output_topic.clone(), wf.clone(), jid.clone(), dur,
                     );
+                    let (bt, bs) = (bt.clone(), bs.clone());
                     async move {
-                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d)
+                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -434,7 +451,11 @@ fn parse_rows(stdout: &str) -> Result<(Vec<serde_json::Value>, usize), ShellErro
 // ---------------------------------------------------------------------------
 
 /// 结果入流：批 ≤ 阈值 → 逐行 produce_json；> 阈值 → 整批 R2 + 单条引用行。
-/// 空批不发（毒丸判例）
+/// 空批不发（毒丸判例）。
+/// bronze_table 门（v2 第③步）：行集走 bronze 直写（staging parquet →
+/// bronze_lake.py commit），替代 Kafka 流边——`_batch_id` = job_id
+/// （workflow 内确定性，step 重放预查跳过）。bronze 与 output topic
+/// 可同时设（双轨对账期）；都无则只回执。
 async fn publish_results(
     rows: Vec<serde_json::Value>,
     batch_bytes: usize,
@@ -445,9 +466,32 @@ async fn publish_results(
     wf_id: String,
     job_id: String,
     duration_secs: u64,
+    bronze_table: Option<String>,
+    bronze_source: String,
 ) -> Result<ShellReceipt, ShellError> {
     let broker = std::env::var("KAFKA_BROKER_URL")
         .unwrap_or_else(|_| "tcp://nisshi:9092".into());
+
+    // bronze 直写优先（湖链）：空批跳（bronze_lake empty_batch 语义一致）
+    let mut bronze_commit = None;
+    if let Some(table) = &bronze_table {
+        if !rows.is_empty() {
+            let cfg = R2Config::from_env().map_err(|e| ShellError::Io(e.to_string()))?;
+            let receipt = worker_core::bronze::commit_bronze(
+                &cfg,
+                table,
+                &job_id,
+                &wf_id,
+                &bronze_source,
+                &script, // source_ref = 产线脚本名（血缘锚）
+                &rows,
+                true, // create_if_missing：shell 产线首建制自由生长
+            )
+            .await
+            .map_err(|e| ShellError::Upload(format!("bronze commit: {e}")))?;
+            bronze_commit = Some(receipt);
+        }
+    }
 
     let mut r2_ref = None;
     let n_rows = rows.len();
@@ -512,6 +556,7 @@ async fn publish_results(
         input_kind,
         r2_ref,
         output_topic,
+        bronze_commit,
         workflow_id: wf_id,
         duration_secs,
     };
@@ -661,6 +706,7 @@ mod tests {
             input_kind: "r2_refs".into(),
             r2_ref: None,
             output_topic: Some("pages".into()),
+            bronze_commit: None,
             workflow_id: "w".into(),
             duration_secs: 4,
         };

@@ -389,6 +389,12 @@ struct ShellSubmitReq {
     /// 结果产出 topic
     #[serde(default)]
     output: Option<String>,
+    /// bronze 直写目标表（v2 第③步：行集入 bronze Iceberg，替代流边）
+    #[serde(default)]
+    bronze_table: Option<String>,
+    /// bronze 信封 source 列（缺省=脚本名）
+    #[serde(default)]
+    bronze_source: Option<String>,
 }
 
 async fn submit_shell(
@@ -409,6 +415,14 @@ async fn submit_shell(
     }
     if let Some(t) = req.output.filter(|t| !t.trim().is_empty()) {
         m.insert("output".into(), json!(t));
+    }
+    // v2 bronze 直写门（第③步）：bronze_table → 行集入 bronze Iceberg
+    // （与 output topic 可并存——双轨对账期）
+    if let Some(t) = req.bronze_table.filter(|t| !t.trim().is_empty()) {
+        m.insert("bronze_table".into(), json!(t));
+        if let Some(s) = req.bronze_source.filter(|s| !s.trim().is_empty()) {
+            m.insert("bronze_source".into(), json!(s));
+        }
     }
     // v2 queue 边（dbos-native-v2 裁决）：QUEUE_EDGE_SUBMIT=1 时跳过 Kafka,
     // 经 DBOS Client 直 enqueue worker-shell 的 nu 队列——历史幂等挂
