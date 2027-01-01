@@ -1,0 +1,174 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyiceberg[pyarrow,pyiceberg-core]==0.12.0", "boto3"]
+# ///
+#!/usr/bin/env python3
+"""bronze-lake —— v2 bronze 直写 Basin 湖写链（dbos-native-v2 裁决第③步）。
+
+worker 侧零 Kafka：Rust worker 产 Parquet 文件（数据列原样），本脚本收尾
+信封化 + append commit（PyIceberg 0.12 判例：Bearer token 鉴权 catalog +
+loadTable vended-credentials 数据面；commitTable 原子）。Rust 不做主写
+（iceberg-rust append-only 不足以主写判例，.research/dbos-native-v2）。
+
+用法（uv 单文件脚本，凭据环境变量）:
+  bronze-lake commit <table> <parquet> --batch-id <id> [--workflow-id <id>] \
+      [--source <name>] [--source-ref <ref>] [--schema-version <v>] [--create-if-missing]
+
+  table        bronze 表名（bronze namespace 下，如 scan_results）
+  parquet      数据 Parquet 文件或目录（Rust worker 产的数据列原样文件）
+
+信封列契约（bronze 层契约模板判例：原样 + 信封，不清洗）:
+  源数据列保持不动（string 优先——Databricks bronze 判例），追加:
+    _source / _source_ref / _batch_id / _workflow_id / _fetched_at /
+    _payload_sha256 / _schema_version / ingest_date(分区键)
+
+幂等: 写前按 _batch_id 预查（同批已 commit 则跳过——at-least-once step
+重放安全）；bronze append 语义保留重复供审计（重跑=新 batch_id 才追加）。
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from pyiceberg.catalog import load_catalog
+from pyiceberg.exceptions import NoSuchTableError
+
+NAMESPACE = "bronze"
+
+
+def env(k: str, default: str = "") -> str:
+    return os.environ.get(k, default)
+
+
+def connect():
+    account = env("R2_ACCOUNT_ID")
+    bucket = env("R2_BUCKET", "dbos-app-data")
+    token = env("CF_CATALOG_TOKEN")
+    if not account or not token:
+        sys.exit("缺 R2_ACCOUNT_ID / CF_CATALOG_TOKEN（Basin catalog 凭据）")
+    uri = f"https://catalog.cloudflarestorage.com/{account}/{bucket}"
+    warehouse = f"{account}_{bucket}"
+    # 注意：Basin catalog 用 Bearer token 鉴权（token 属性 → auth
+    # manager 自动加 Authorization header），不开 rest.sigv4-enabled——
+    # PyIceberg 的 SigV4 adapter 会接管签名并丢弃 Bearer
+    # （"scheme must be Bearer" 401 判例）；S3 数据面凭据走 loadTable
+    # vended-credentials（s3.* 静态键兜底）
+    return load_catalog(
+        "basin",
+        **{
+            "type": "rest",
+            "uri": uri,
+            "warehouse": warehouse,
+            "token": token,
+            "s3.endpoint": f"https://{account}.r2.cloudflarestorage.com",
+            "s3.access-key-id": env("R2_ACCESS_KEY_ID"),
+            "s3.secret-access-key": env("R2_SECRET_ACCESS_KEY"),
+            "s3.region": "auto",
+        },
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("commit", help="信封化 + commitTable")
+    c.add_argument("table")
+    c.add_argument("parquet", help="数据 parquet 文件或目录")
+    c.add_argument("--batch-id", required=True)
+    c.add_argument("--workflow-id", default="")
+    c.add_argument("--source", default="")
+    c.add_argument("--source-ref", default="")
+    c.add_argument("--schema-version", default="1")
+    c.add_argument("--create-if-missing", action="store_true",
+                   help="表不存在时按数据文件推断建表（首建制用）")
+    args = ap.parse_args()
+
+    catalog = connect()
+    ident = (NAMESPACE, args.table)
+
+    # 幂等预查：同 batch_id 已 commit 则跳过（step at-least-once 重放安全）
+    try:
+        table = catalog.load_table(ident)
+        scan = table.scan(row_filter=f"_batch_id = '{args.batch_id}'")
+        if scan.count() > 0:
+            print(json.dumps({"committed": False, "reason": "batch_id_exists",
+                              "batch_id": args.batch_id}))
+            return
+    except NoSuchTableError:
+        if not args.create_if_missing:
+            sys.exit(f"表 {ident} 不存在（首建制加 --create-if-missing）")
+        table = None
+
+    import pyarrow.parquet as pq
+    import pyarrow as pa
+
+    p = Path(args.parquet)
+    files = sorted(p.glob("*.parquet")) if p.is_dir() else [p]
+    if not files or not all(f.exists() for f in files):
+        sys.exit(f"{args.parquet} 无 parquet 文件")
+    now = datetime.now(timezone.utc)
+    ingest_date = date.today()
+
+    frames = []
+    for f in files:
+        t = pq.read_table(f)
+        n = t.num_rows
+        env_cols = {
+            "_source": pa.array([args.source] * n, pa.string()),
+            "_source_ref": pa.array([args.source_ref] * n, pa.string()),
+            "_batch_id": pa.array([args.batch_id] * n, pa.string()),
+            "_workflow_id": pa.array([args.workflow_id] * n, pa.string()),
+            "_fetched_at": pa.array([now] * n, pa.timestamp("us")),
+            "_payload_sha256": pa.array(
+                [hashlib.sha256(f.read_bytes()).hexdigest()] * n, pa.string()),
+            "_schema_version": pa.array([args.schema_version] * n, pa.string()),
+            "ingest_date": pa.array([ingest_date] * n, pa.date32()),
+        }
+        # 原样数据列在前，信封列追加（bronze 不清洗判例）
+        frames.append(
+            pa.Table.from_arrays(
+                list(t.columns) + list(env_cols.values()),
+                names=list(t.column_names) + list(env_cols.keys()),
+            ))
+    data = pa.concat_tables(frames) if len(frames) > 1 else frames[0]
+
+    if table is None:
+        from pyiceberg.partitioning import PartitionSpec, PartitionField
+        from pyiceberg.transforms import DayTransform
+        # pyarrow 类型 → Iceberg 类型（pyiceberg 0.12 官方转换器）
+        from pyiceberg.io.pyarrow import _pyarrow_to_schema_without_ids
+        from pyiceberg.schema import assign_fresh_schema_ids
+        schema = assign_fresh_schema_ids(
+            _pyarrow_to_schema_without_ids(data.schema))
+        ingest_id = next(f.field_id for f in schema.fields if f.name == "ingest_date")
+        spec = PartitionSpec(
+            PartitionField(
+                source_id=ingest_id, field_id=1000,
+                transform=DayTransform(), name="ingest_date_day",
+            )
+        )
+        table = catalog.create_table(ident, schema=schema, partition_spec=spec)
+    else:
+        # 已有表：确认分区列存在（缺则报错——bronze 分区契约不可漂）
+        names = {f.name for f in table.schema().fields}
+        missing = [c for c in ["ingest_date"] if c not in names]
+        if missing:
+            sys.exit(f"表缺分区列 {missing}（bronze 契约漂移，人工介入）")
+
+    # commit（PyIceberg append：commitTable 原子；conflict 自动重试）
+    table.append(data)
+    snapshot = table.current_snapshot()
+    print(json.dumps({
+        "committed": True,
+        "table": f"{NAMESPACE}.{args.table}",
+        "batch_id": args.batch_id,
+        "rows": data.num_rows,
+        "snapshot_id": snapshot.snapshot_id if snapshot else None,
+    }))
+
+
+if __name__ == "__main__":
+    main()
