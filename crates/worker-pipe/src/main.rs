@@ -91,6 +91,10 @@ struct PipeJob {
     /// Iceberg 表；与 output topic 互斥优先——bronze 时代替换流边）
     #[serde(default)]
     bronze_table: Option<String>,
+    /// silver 落湖目标表（v2 第④步：质量门后的好行入 silver namespace；
+    /// rejected 行不落层，进回执计数）
+    #[serde(default)]
+    silver_table: Option<String>,
     /// bronze 信封 source 列（数据源名，如 http/quake/browse）
     #[serde(default)]
     bronze_source: Option<String>,
@@ -141,6 +145,9 @@ struct PipeReceipt {
     /// bronze 直写回执（committed/table/snapshot_id；None = 未走湖链）
     #[serde(default)]
     bronze_commit: Option<serde_json::Value>,
+    /// silver 落湖回执（质量门好行；None = 未走 silver 门）
+    #[serde(default)]
+    silver_commit: Option<serde_json::Value>,
     workflow_id: String,
     duration_secs: u64,
 }
@@ -203,8 +210,9 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
         };
 
         // step 3: 结果入流 + 回执（大对象 R2 引用判例）；bronze_table
-        // 门（v2 第③步）：行集走 bronze 直写湖写链替代 Kafka 流边
-        let use_bronze = job.bronze_table.is_some();
+        // 门（v2 第③步）：行集走 bronze 直写湖写链替代 Kafka 流边；
+        // silver_table 门（v2 第④步）：质量门好行入 silver 层，
+        // __rejected 行不落层（回执计数）
         let receipt = {
             let (script, sha, output_topic, wf) = (
                 job.script.clone(),
@@ -212,11 +220,12 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                 job.output.clone(),
                 wf_id.clone(),
             );
-            let (jid, ik, bt, bs) = (
+            let (jid, ik, bt, bs, st) = (
                 job_id.clone(),
                 input_kind.clone(),
                 job.bronze_table.clone(),
                 job.bronze_source.clone().unwrap_or_else(|| job.script.clone()),
+                job.silver_table.clone(),
             );
             let dur = started.elapsed().as_secs();
             dbos::step_with::<PipeReceipt, PipeError, _, _>(
@@ -227,9 +236,9 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                         rows.clone(), batch_bytes, ik.clone(), script.clone(), sha.clone(),
                         output_topic.clone(), wf.clone(), jid.clone(), dur,
                     );
-                    let (bt, bs) = (bt.clone(), bs.clone());
+                    let (bt, bs, st) = (bt.clone(), bs.clone(), st.clone());
                     async move {
-                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs)
+                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs, st)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -461,6 +470,7 @@ fn parse_rows(stdout: &str) -> Result<(Vec<serde_json::Value>, usize), PipeError
 /// bronze_lake.py commit），替代 Kafka 流边——`_batch_id` = job_id
 /// （workflow 内确定性，step 重放预查跳过）。bronze 与 output topic
 /// 可同时设（双轨对账期）；都无则只回执。
+#[allow(clippy::too_many_arguments)]
 async fn publish_results(
     rows: Vec<serde_json::Value>,
     batch_bytes: usize,
@@ -473,6 +483,7 @@ async fn publish_results(
     duration_secs: u64,
     bronze_table: Option<String>,
     bronze_source: String,
+    silver_table: Option<String>,
 ) -> Result<PipeReceipt, PipeError> {
     let broker = std::env::var("KAFKA_BROKER_URL")
         .unwrap_or_else(|_| "tcp://nisshi:9092".into());
@@ -495,6 +506,34 @@ async fn publish_results(
             .await
             .map_err(|e| PipeError::Upload(format!("bronze commit: {e}")))?;
             bronze_commit = Some(receipt);
+        }
+    }
+
+    // silver 落湖门（v2 第④步）：质量门好行入 silver 层（__rejected
+    // 行不落层——毒丸单条处决判例，rejected 计数进回执）
+    let mut silver_commit = None;
+    if let Some(table) = &silver_table {
+        let good: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|r| r.get("__rejected").and_then(|v| v.as_bool()) != Some(true))
+            .collect();
+        if !good.is_empty() {
+            let cfg = R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
+            let good_owned: Vec<serde_json::Value> = good.into_iter().cloned().collect();
+            let receipt = worker_core::bronze::commit_layer(
+                "silver",
+                &cfg,
+                table,
+                &job_id,
+                &wf_id,
+                &bronze_source,
+                &script,
+                &good_owned,
+                true, // create_if_missing：silver 产线首建制自由生长
+            )
+            .await
+            .map_err(|e| PipeError::Upload(format!("silver commit: {e}")))?;
+            silver_commit = Some(receipt);
         }
     }
 
@@ -562,6 +601,7 @@ async fn publish_results(
         r2_ref,
         output_topic,
         bronze_commit,
+        silver_commit,
         workflow_id: wf_id,
         duration_secs,
     };
@@ -712,6 +752,7 @@ mod tests {
             r2_ref: None,
             output_topic: Some("pages".into()),
             bronze_commit: None,
+            silver_commit: None,
             workflow_id: "w".into(),
             duration_secs: 4,
         };

@@ -1,4 +1,4 @@
-# worker-pipe 白名单脚本：silver 质量门——bronze payload 行 → silver 结构化行
+# worker-pipe 白名单脚本：silver 落湖——质量门产出 → silver Iceberg 表
 # 契约：`nu silver-gate.nu <job.json>`
 # 输入（params.rows）：bronze scan 出的行集 [{payload, _batch_id, _workflow_id, ...}]
 #   （payload = 源记录的 JSON 字符串——bronze 原样契约）

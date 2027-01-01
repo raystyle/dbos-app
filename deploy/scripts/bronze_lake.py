@@ -36,6 +36,7 @@ from pathlib import Path
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchTableError
 
+# 层 namespace：缺省 bronze（原契约）；silver/gold 产线经 --namespace 落各自层
 NAMESPACE = "bronze"
 
 
@@ -85,12 +86,15 @@ def main():
     c.add_argument("--source", default="")
     c.add_argument("--source-ref", default="")
     c.add_argument("--schema-version", default="1")
+    c.add_argument("--namespace", default=NAMESPACE,
+                   help="层 namespace（bronze/silver/gold；缺省 bronze）")
     c.add_argument("--create-if-missing", action="store_true",
                    help="表不存在时按数据文件推断建表（首建制用）")
     args = ap.parse_args()
 
     catalog = connect()
-    ident = (NAMESPACE, args.table)
+    namespace = args.namespace
+    ident = (namespace, args.table)
 
     # 幂等预查：同 batch_id 已 commit 则跳过（step at-least-once 重放安全）
     try:
@@ -150,17 +154,21 @@ def main():
                  for n in t.column_names])
             t = t.cast(new_schema)
         n = t.num_rows
-        env_cols = {
-            "_source": pa.array([args.source] * n, pa.string()),
-            "_source_ref": pa.array([args.source_ref] * n, pa.string()),
-            "_batch_id": pa.array([args.batch_id] * n, pa.string()),
-            "_workflow_id": pa.array([args.workflow_id] * n, pa.string()),
-            "_fetched_at": pa.array([now] * n, pa.timestamp("us")),
-            "_payload_sha256": pa.array(
-                [hashlib.sha256(f.read_bytes()).hexdigest()] * n, pa.string()),
-            "_schema_version": pa.array([args.schema_version] * n, pa.string()),
-            "ingest_date": pa.array([ingest_date] * n, pa.date32()),
-        }
+        # 信封列追加：跳过行集已带的同名列（silver 结构化形自带
+        # _batch_id/_workflow_id 血缘——保留行集值，不覆盖）
+        env_cols = {}
+        def _env(name, arr):
+            if name not in t.column_names:
+                env_cols[name] = arr
+        _env("_source", pa.array([args.source] * n, pa.string()))
+        _env("_source_ref", pa.array([args.source_ref] * n, pa.string()))
+        _env("_batch_id", pa.array([args.batch_id] * n, pa.string()))
+        _env("_workflow_id", pa.array([args.workflow_id] * n, pa.string()))
+        _env("_fetched_at", pa.array([now] * n, pa.timestamp("us")))
+        _env("_payload_sha256", pa.array(
+            [hashlib.sha256(f.read_bytes()).hexdigest()] * n, pa.string()))
+        _env("_schema_version", pa.array([args.schema_version] * n, pa.string()))
+        _env("ingest_date", pa.array([ingest_date] * n, pa.date32()))
         # 原样数据列在前，信封列追加（bronze 不清洗判例）
         frames.append(
             pa.Table.from_arrays(
@@ -197,7 +205,7 @@ def main():
     snapshot = table.current_snapshot()
     print(json.dumps({
         "committed": True,
-        "table": f"{NAMESPACE}.{args.table}",
+        "table": f"{namespace}.{args.table}",
         "batch_id": args.batch_id,
         "rows": data.num_rows,
         "snapshot_id": snapshot.snapshot_id if snapshot else None,

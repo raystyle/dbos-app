@@ -1,4 +1,4 @@
-//! bronze 直写湖写链（v2 第③步，dbos-native-v2 裁决）。
+//! 湖写链（v2 第③步起，dbos-native-v2 裁决；bronze/silver/gold 层通用）。
 //!
 //! Rust worker 侧：行集 → Parquet（Polars 判例——fleet 已有 0.55.2
 //! workspace 依赖）→ R2 staging 键 → bronze_lake.py（PyIceberg 0.12）
@@ -27,19 +27,65 @@ use crate::r2::{build_store, put_bytes};
 /// 原样语义：所有列按 JSON 值类型落（字符串优先——Databricks bronze 判例：
 /// 未验证数据列存 string 保护 schema 漂移；数值/嵌套由 silver 层定型）。
 pub fn rows_to_parquet(rows: &[serde_json::Value]) -> Result<Option<Vec<u8>>, String> {
+    rows_to_parquet_mode(rows, false)
+}
+
+/// 结构化形（silver 层语义：行对象的字段直接成列，非 payload 字符串）。
+/// 首行定列序；缺字段补 null；值序列化为规范 JSON 字符串（列类型统一
+/// string——schema 演进唯一地归表 update_schema，写入侧不做类型裁定）。
+pub fn rows_to_parquet_structured(
+    rows: &[serde_json::Value],
+) -> Result<Option<Vec<u8>>, String> {
+    rows_to_parquet_mode(rows, true)
+}
+
+fn rows_to_parquet_mode(
+    rows: &[serde_json::Value],
+    structured: bool,
+) -> Result<Option<Vec<u8>>, String> {
     if rows.is_empty() {
         return Ok(None);
     }
-    // 统一 string 化（bronze 契约：原样 + 不清洗；JSON 值→规范 JSON 字符串）
-    let sers: Vec<String> = rows
-        .iter()
-        .map(|r| serde_json::to_string(r).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
-    let df = df!["payload" => sers].map_err(|e| e.to_string())?;
+    if !structured {
+        // bronze 契约：整行 JSON → payload 列（原样 + 不清洗）
+        let sers: Vec<String> = rows
+            .iter()
+            .map(|r| serde_json::to_string(r).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let df = df!["payload" => sers].map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        let mut writer = ParquetWriter::new(&mut buf);
+        writer
+            .finish(&mut df.clone())
+            .map_err(|e| format!("parquet: {e}"))?;
+        return Ok(Some(buf));
+    }
+    // 结构化形：首行字段定列序
+    let cols: Vec<String> = rows[0]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut columns: Vec<polars::prelude::Column> = Vec::with_capacity(cols.len());
+    for c in &cols {
+        let vals: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                r.get(c)
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let s = polars::series::Series::new(c.into(), vals);
+        columns.push(s.into());
+    }
+    let mut df = polars::frame::DataFrame::new(rows.len(), columns).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let mut writer = ParquetWriter::new(&mut buf);
     writer
-        .finish(&mut df.clone())
+        .finish(&mut df)
         .map_err(|e| format!("parquet: {e}"))?;
     Ok(Some(buf))
 }
@@ -58,11 +104,33 @@ pub async fn commit_bronze(
     rows: &[serde_json::Value],
     create_if_missing: bool,
 ) -> Result<serde_json::Value, String> {
-    let Some(parquet) = rows_to_parquet(rows)? else {
+    commit_layer("bronze", cfg, table, batch_id, workflow_id, source, source_ref, rows, create_if_missing).await
+}
+
+/// 层通用湖写（silver/gold 产线共用：staging parquet → bronze_lake.py
+/// --namespace <layer> commit）。staging 键带层前缀防跨层撞键。
+pub async fn commit_layer(
+    layer: &str,
+    cfg: &R2Config,
+    table: &str,
+    batch_id: &str,
+    workflow_id: &str,
+    source: &str,
+    source_ref: &str,
+    rows: &[serde_json::Value],
+    create_if_missing: bool,
+) -> Result<serde_json::Value, String> {
+    let parquet = if layer == "bronze" {
+        rows_to_parquet(rows)?
+    } else {
+        // silver/gold：质量门后行集——字段直接成列（结构化形）
+        rows_to_parquet_structured(rows)?
+    };
+    let Some(parquet) = parquet else {
         return Ok(serde_json::json!({"committed": false, "reason": "empty_batch"}));
     };
     // 确定性 staging 键：同批重写同键（崩溃孤儿自愈）
-    let staging_key = format!("bronze-staging/{table}/{batch_id}.parquet");
+    let staging_key = format!("{layer}-staging/{table}/{batch_id}.parquet");
     put_bytes(cfg, &staging_key, parquet)
         .await
         .map_err(|e| format!("staging upload: {e}"))?;
@@ -76,6 +144,7 @@ pub async fn commit_bronze(
         .arg(script)
         .arg("commit")
         .arg(table)
+        .arg("--namespace").arg(layer)
         .arg(&staging_key)
         .arg("--r2-staging")
         .arg("--batch-id").arg(batch_id)
@@ -160,6 +229,31 @@ mod tests {
         let col = df.column("payload").unwrap();
         let first = col.str().unwrap().get(0).unwrap();
         assert!(first.contains("a.example"));
+    }
+
+    #[test]
+    fn structured_rows_columns_not_payload() {
+        // silver 语义：字段直接成列（非 payload 字符串行）
+        let rows = vec![
+            serde_json::json!({"url": "https://a.example", "status": 200, "_batch_id": "b"}),
+            serde_json::json!({"url": "https://b.example", "status": 404, "_batch_id": "b"}),
+        ];
+        let bytes = rows_to_parquet_structured(&rows).unwrap().unwrap();
+        let cursor = std::io::Cursor::new(&bytes);
+        let df = polars::prelude::ParquetReader::new(cursor)
+            .finish()
+            .unwrap();
+        assert_eq!(df.height(), 2);
+        // 列是 url/status/_batch_id（结构化形）而非 payload
+        let names: Vec<String> = df.get_column_names().iter().map(|s| s.to_string()).collect();
+        assert!(names.iter().any(|n| n == "url"), "cols: {names:?}");
+        assert!(names.iter().any(|n| n == "status"), "cols: {names:?}");
+        assert!(!names.iter().any(|n| n == "payload"), "结构化形不应有 payload 列");
+        let urls = df.column("url").unwrap().str().unwrap();
+        assert_eq!(urls.get(0).unwrap(), "https://a.example");
+        // 数值序列化为字符串(写入侧不裁定类型,schema 演进唯一地)
+        let st = df.column("status").unwrap().str().unwrap();
+        assert_eq!(st.get(0).unwrap(), "200");
     }
 
     #[test]
