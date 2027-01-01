@@ -90,6 +90,75 @@ where
     Ok(())
 }
 
+/// run_app 的扩展形：额外挂 worker 自有路由（四接口面——worker-browser
+/// 的 API/CDP/UI 判例）。admin 路由（healthz/recover）+ extra 合并。
+pub async fn run_app_with_router<P, R, E>(
+    app_name: &str,
+    admin_port: u16,
+    dbos: DBOS,
+    workflow: WorkflowRef<P, R, E>,
+    poller_cfg: PollerConfig,
+    id_prefix: String,
+    parse: ParseRecord<P>,
+    extra: axum::Router,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    P: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    R: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    E: serde::Serialize + DeserializeOwned + Clone + Send + Sync + std::error::Error + 'static,
+{
+    dbos.launch().await?;
+    tracing::info!(app = app_name, version = env!("CARGO_PKG_VERSION"), "dbos launched");
+
+    tokio::spawn(poller::run(poller_cfg, workflow, id_prefix, parse));
+
+    let dbos_api = dbos.clone();
+    let app = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/admin/recover-workflows",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<RecoverRequest>| async move {
+                    let ids: Vec<&str> = req.executor_ids.iter().map(|s| s.as_str()).collect();
+                    match dbos_api.recover_workflows(&ids).await {
+                        Ok(recovered) => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "recovered": recovered })),
+                        ),
+                        Err(e) => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e.to_string() })),
+                        ),
+                    }
+                },
+            ),
+        )
+        .merge(extra);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], admin_port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "admin route listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+            #[cfg(unix)]
+            let term = async {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler")
+                    .recv()
+                    .await;
+            };
+            #[cfg(not(unix))]
+            let term = std::future::pending::<()>();
+            tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+        })
+        .await?;
+
+    dbos.shutdown().await;
+    Ok(())
+}
+
 /// admin/health 路由面（queue 边形态 worker 用：无 poller，只留恢复协调
 /// 入口与存活探针）。
 ///

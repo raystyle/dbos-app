@@ -22,6 +22,7 @@ use worker_core::config::R2Config;
 use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::r2::build_store;
 
+mod interfaces;
 mod mcp;
 
 const APP_NAME: &str = "worker-browser";
@@ -456,7 +457,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app:
     let dbos = DBOS::new(config);
     let workflow = dbos.register_workflow("browse_site", browse_site)?;
 
-    run_app(
+    // 四接口面（owner 定形：MCP=agent / API=DBOS 原生 / CDP=直通 / UI=人看）
+    // 挂在 admin 路由旁（extra router）
+    let extra = interfaces::router();
+    worker_core::app::run_app_with_router(
         APP_NAME,
         std::env::var("WORKER_ADMIN_PORT")
             .ok()
@@ -467,6 +471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app:
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
         parse_record,
+        extra,
     )
     .await
 }
