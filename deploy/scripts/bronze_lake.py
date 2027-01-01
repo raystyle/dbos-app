@@ -76,7 +76,10 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("commit", help="信封化 + commitTable")
     c.add_argument("table")
-    c.add_argument("parquet", help="数据 parquet 文件或目录")
+    c.add_argument("parquet", help="数据 parquet 文件或目录（本地路径）")
+    c.add_argument("--r2-staging", action="store_true",
+                   help="parquet 参数是 R2 staging 键（bronze-staging/<table>/<batch>.parquet），"
+                        "先拉到本地 tmp 再 commit（worker-core bronze.rs 调用形）")
     c.add_argument("--batch-id", required=True)
     c.add_argument("--workflow-id", default="")
     c.add_argument("--source", default="")
@@ -106,7 +109,25 @@ def main():
     import pyarrow as pa
 
     p = Path(args.parquet)
-    files = sorted(p.glob("*.parquet")) if p.is_dir() else [p]
+    if args.r2_staging:
+        # R2 staging 形：先拉到本地 tmp（boto3 静态键直连 R2 端点）
+        import boto3
+        from botocore.config import Config
+        account = env("R2_ACCOUNT_ID")
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=env("AWS_ENDPOINT") or f"https://{account}.r2.cloudflarestorage.com",
+            aws_access_key_id=env("R2_ACCESS_KEY_ID"),
+            aws_secret_access_key=env("R2_SECRET_ACCESS_KEY"),
+            region_name="auto",
+            config=Config(signature_version="s3v4"),
+        )
+        dest = Path("/tmp") / f"bronze-staging-{args.batch_id}.parquet"
+        s3.download_file(env("R2_BUCKET", "dbos-app-data"), args.parquet, str(dest))
+        p = dest
+        files = [p]
+    else:
+        files = sorted(p.glob("*.parquet")) if p.is_dir() else [p]
     if not files or not all(f.exists() for f in files):
         sys.exit(f"{args.parquet} 无 parquet 文件")
     now = datetime.now(timezone.utc)
