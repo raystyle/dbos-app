@@ -16,6 +16,7 @@ COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 # 湖写脚本（Delta 路径表，无目录服务：DELTA_LAKE_SCRIPT 缺省 /scripts/delta_lake.py；
 # bronze_lake.py 旧 Iceberg 链留档退役）
 COPY deploy/scripts/delta_lake.py /scripts/delta_lake.py
+COPY deploy/scripts/silver_sync.py /scripts/silver_sync.py
 COPY deploy/scripts/bronze_lake.py /scripts/bronze_lake.py
 COPY bins/ /usr/local/bin/
 # 运行时约定：DBOS__VMID 必设（compose）、RUST_LOG=info

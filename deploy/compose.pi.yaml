@@ -335,6 +335,10 @@ services:
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       # v2 bronze 直写湖写链（bronze_lake.py 凭据面）
       CF_CATALOG_TOKEN: ${CF_CATALOG_TOKEN:-}
+      # 表媒边（v2-gold-quickwit-index）：silver→quickwit 增量同步
+      # （table:uri 对；QUICKWIT_URL 打网关——quickwit API 收归 caddy 判例）
+      SILVER_SYNC: silver-assets:s3://dbos-app-data/silver/assets
+      QUICKWIT_URL: http://gateway:80/search
     volumes:
       - ./deploy/scripts/nu:/scripts/nu:ro
     depends_on:

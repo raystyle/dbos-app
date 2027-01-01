@@ -689,6 +689,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
         tracing::info!(queue = "pipe", "queue edge mode（无 Kafka 消费）");
+        // 表媒边（v2-gold-quickwit-index）：silver Delta 表 → Quickwit
+        // 增量同步循环（水位=Delta 版本；SILVER_SYNC 环境变量门，
+        // "table:uri,index" 形可多对逗号分隔；tick 间隔缺省 300s）
+        if let Ok(pairs) = std::env::var("SILVER_SYNC") {
+            let interval: u64 = std::env::var("SILVER_SYNC_INTERVAL_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
+            tokio::spawn(async move {
+                loop {
+                    for pair in pairs.split(',') {
+                        let mut it = pair.trim().splitn(2, ':');
+                        let (Some(table), Some(uri)) = (it.next(), it.next()) else {
+                            continue;
+                        };
+                        // quickwit 打网关（owner 裁定：quickwit API 收归 caddy）
+                        let out = tokio::process::Command::new("uv")
+                            .args(["run", "/scripts/silver_sync.py", uri, table])
+                            .env("QUICKWIT_URL", std::env::var("QUICKWIT_URL").unwrap_or_else(|_| "http://gateway:80".into()))
+                            .output()
+                            .await;
+                        match out {
+                            Ok(o) if o.status.success() => {
+                                let last = String::from_utf8_lossy(&o.stdout)
+                                    .lines().rev().find(|l| l.starts_with('{'))
+                                    .unwrap_or_default().to_owned();
+                                tracing::info!(table, uri, result = %last, "silver sync tick");
+                            }
+                            _ => tracing::warn!(table, uri, "silver sync tick failed"),
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                }
+            });
+        }
         return worker_core::app::serve_admin(APP_NAME, 3009, dbos).await;
     }
 
