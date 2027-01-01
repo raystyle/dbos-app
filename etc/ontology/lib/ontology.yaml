@@ -1,0 +1,151 @@
+# dbos-app 生产体系本体（D1 首版）
+# ============================================================================
+# 事实源：本文件（git 管，owner 裁定 2027-01-01：先做本体，根据 worker
+# 能力和金银铜数据模型 + DBOS 原生特性做）。
+# 形态：本体=类型层（一个 label 一个 node 类型声明；spec 判例：one
+# label one node type / one endpoint pair one declaration）；具体实例
+# （哪个 worker/脚本/表）是数据面，不是本体。
+# 命名出处：全部命名从实际部署与代码面抄录（命名对齐本体裁定）。
+# 演进：改本文件 + git 评审——committed 模式引擎只读不写。
+# 服务面（owner 裁定 2027-01-01）：本体封装 docker 服务——MCP/HTTP
+# API/CLI 三面（relate serve --mcp/--http；CLI 经 API 或桥）。
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+id: dbos-app-production-ontology
+name: dbos-app 生产体系
+version: "1"
+description: >
+  DBOS 多 worker 数据生产栈的本体：worker 能力（Worker）× 金银铜数据
+  分层（Dataset + LayerContract）× DBOS 原生编排件（DbosPrimitive）。
+  一切原生 DBOS——编排走 DBOS queue/workflow/schedule，数据原子性走
+  Iceberg commit，执行原子性走 system database step 检查点。
+
+nodes:
+
+  # ── 执行面：worker（实例：pipe/http/port/quake/browser/downloader/control）──
+  worker:
+    labels: {identifier: Worker}
+    properties:
+      name: {type: STRING, key: true}
+      role: {type: STRING}
+      admin_port: {type: INTEGER}
+      vmid: {type: STRING}
+      queue: {type: STRING}
+      capabilities: {type: LIST<STRING>}
+
+  # ── 脚本面：pipe 的 nu 白名单与湖写脚本（实例：silver-gate/
+  #    html-to-text/rows-identity/port-open-to-scan/bronze-lake）─────────
+  worker-script:
+    labels: {identifier: WorkerScript}
+    properties:
+      name: {type: STRING, key: true}
+      engine: {type: STRING}
+      contract: {type: STRING}
+
+  # ── 数据面：金银铜层数据集（实例：bronze/silver/gold 表族）────────
+  dataset:
+    labels: {identifier: Dataset}
+    properties:
+      name: {type: STRING, key: true}
+      layer: {type: STRING}
+      format: {type: STRING}
+      namespace: {type: STRING}
+      partition: {type: STRING}
+
+  # ── 契约面：层契约（实例：bronze-envelope/silver-quality-gate/
+  #    gold-pure-function）────────────────────────────────────────────
+  layer-contract:
+    labels: {identifier: LayerContract}
+    properties:
+      name: {type: STRING, key: true}
+      layer: {type: STRING}
+      enforcement: {type: STRING}
+      fields: {type: LIST<STRING>}
+
+  # ── DBOS 原生特性面（owner 裁定：dbos 原生特性和功能也做本体；
+  #    实例：workflow/step/queue/schedule/child-workflow/fork/recovery/
+  #    dead-letter/system-database）───────────────────────────────────
+  dbos-primitive:
+    labels: {identifier: DbosPrimitive}
+    properties:
+      name: {type: STRING, key: true}
+      semantics: {type: STRING}
+      durability: {type: STRING}
+
+relationships:
+
+  # 编排：worker 的 DBOS queue 边定义（队列元数据+并发闸+幂等派生规则）
+  orchestrates:
+    type: ORCHESTRATES
+    from: {node: worker, label: Worker}
+    to: {node: worker, label: Worker}
+    properties:
+      queue: {type: STRING}
+      concurrency: {type: INTEGER}
+      partition_key: {type: STRING}
+      workflow_id_rule: {type: STRING}
+
+  # 生产：worker → 数据集（bronze 信封直写 / 流边）
+  produces:
+    type: PRODUCES
+    from: {node: worker, label: Worker}
+    to: {node: dataset, label: Dataset}
+    properties:
+      via: {type: STRING}
+      envelope: {type: STRING}
+
+  # 脚本归属：脚本 → 执行 worker
+  runs-on:
+    type: RUNS_ON
+    from: {node: worker-script, label: WorkerScript}
+    to: {node: worker, label: Worker}
+
+  # 湖写：脚本 → 数据集（bronze_lake commitTable）
+  writes:
+    type: WRITES
+    from: {node: worker-script, label: WorkerScript}
+    to: {node: dataset, label: Dataset}
+    properties:
+      via: {type: STRING}
+      idempotency: {type: STRING}
+
+  # 质量门：脚本 → silver 数据集（契约断言）
+  gates:
+    type: GATES
+    from: {node: worker-script, label: WorkerScript}
+    to: {node: dataset, label: Dataset}
+    properties:
+      assertions: {type: LIST<STRING>}
+
+  # 层间流：bronze → silver → gold（pipe 工作流）
+  flows-to:
+    type: FLOWS_TO
+    from: {node: dataset, label: Dataset}
+    to: {node: dataset, label: Dataset}
+    properties:
+      via_workflow: {type: STRING}
+      gate: {type: STRING}
+      function: {type: STRING}
+
+  # 契约绑定
+  binds:
+    type: BINDS
+    from: {node: layer-contract, label: LayerContract}
+    to: {node: dataset, label: Dataset}
+
+  # 控制面：control 编排全部 worker（DBOS Client 门面）
+  controls:
+    type: CONTROLS
+    from: {node: worker, label: Worker}
+    to: {node: worker, label: Worker}
+
+  # 读取：worker/control 读数据集（查询/对账/重建）
+  reads:
+    type: READS
+    from: {node: worker, label: Worker}
+    to: {node: dataset, label: Dataset}
+
+  # DBOS 原生件使用：编排能力对齐（一切原生 DBOS）
+  uses:
+    type: USES
+    from: {node: worker, label: Worker}
+    to: {node: dbos-primitive, label: DbosPrimitive}

@@ -1,27 +1,28 @@
 # dbos-app 生产体系本体（D1 首版）
 # ============================================================================
 # 事实源：本文件（git 管，owner 裁定 2027-01-01：先做本体，根据 worker
-# 能力和金银铜数据模型做——本体是现状的规范描述）。
-# 词汇表出处：全部命名（worker 名/脚本名/表名/队列名/动作）从实际部署
-# 与代码面抄录，不自创同义名（命名对齐本体裁定）。
-# 演进：改本文件 + git 评审——committed 模式引擎只读不写
-# （relate ADR-0649/0719 判例）。
-# 消费面：v2-ontology-naming-alignment 的词汇表 = 本文件的
-# nodes/relationships 的 name 字段清单。
+# 能力和金银铜数据模型 + DBOS 原生特性做）。
+# 形态：本体=类型层（一个 label 一个 node 类型声明；spec 判例：one
+# label one node type / one endpoint pair one declaration）；具体实例
+# （哪个 worker/脚本/表）是数据面，不是本体。
+# 命名出处：全部命名从实际部署与代码面抄录（命名对齐本体裁定）。
+# 演进：改本文件 + git 评审——committed 模式引擎只读不写。
+# 服务面（owner 裁定 2027-01-01）：本体封装 docker 服务——MCP/HTTP
+# API/CLI 三面（relate serve --mcp/--http；CLI 经 API 或桥）。
 schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
 id: dbos-app-production-ontology
 name: dbos-app 生产体系
 version: "1"
 description: >
-  DBOS 多 worker 数据生产栈的本体：worker 能力（实体 Worker）×
-  金银铜数据分层（实体 Dataset + LayerContract）× queue 边编排
-  （关系 ORCHESTRATES/PRODUCES/CONSUMES/READS）。一切原生 DBOS——
-  编排走 DBOS queue/workflow，数据原子性走 Iceberg commit。
+  DBOS 多 worker 数据生产栈的本体：worker 能力（Worker）× 金银铜数据
+  分层（Dataset + LayerContract）× DBOS 原生编排件（DbosPrimitive）。
+  一切原生 DBOS——编排走 DBOS queue/workflow/schedule，数据原子性走
+  Iceberg commit，执行原子性走 system database step 检查点。
 
 nodes:
 
-  # ── 执行面：worker 群（现状抄录 compose + 代码）──────────────────
-  worker-pipe:
+  # ── 执行面：worker（实例：pipe/http/port/quake/browser/downloader/control）──
+  worker:
     labels: {identifier: Worker}
     properties:
       name: {type: STRING, key: true}
@@ -30,88 +31,18 @@ nodes:
       vmid: {type: STRING}
       queue: {type: STRING}
       capabilities: {type: LIST<STRING>}
-  worker-http:
-    labels: {identifier: Worker}
-    properties:
-      name: {type: STRING, key: true}
-      role: {type: STRING}
-      admin_port: {type: INTEGER}
-      vmid: {type: STRING}
-      capabilities: {type: LIST<STRING>}
-  worker-port:
-    labels: {identifier: Worker}
-    properties:
-      name: {type: STRING, key: true}
-      role: {type: STRING}
-      admin_port: {type: INTEGER}
-      vmid: {type: STRING}
-      capabilities: {type: LIST<STRING>}
-  worker-quake:
-    labels: {identifier: Worker}
-    properties:
-      name: {type: STRING, key: true}
-      role: {type: STRING}
-      admin_port: {type: INTEGER}
-      vmid: {type: STRING}
-      capabilities: {type: LIST<STRING>}
-  worker-browser:
-    labels: {identifier: Worker}
-    properties:
-      name: {type: STRING, key: true}
-      role: {type: STRING}
-      admin_port: {type: INTEGER}
-      vmid: {type: STRING}
-      capabilities: {type: LIST<STRING>}
-  worker-downloader:
-    labels: {identifier: Worker}
-    properties:
-      name: {type: STRING, key: true}
-      role: {type: STRING}
-      admin_port: {type: INTEGER}
-      vmid: {type: STRING}
-      capabilities: {type: LIST<STRING>}
-  worker-control:
-    labels: {identifier: Worker}
-    properties:
-      name: {type: STRING, key: true}
-      role: {type: STRING}
-      api_port: {type: INTEGER}
-      capabilities: {type: LIST<STRING>}
 
-  # ── 脚本面：worker-pipe 的 nu 白名单 ─────────────────────────────
-  script-silver-gate:
-    labels: {identifier: WorkerScript}
-    properties:
-      name: {type: STRING, key: true}
-      engine: {type: STRING}
-      contract: {type: STRING}
-  script-html-to-text:
-    labels: {identifier: WorkerScript}
-    properties:
-      name: {type: STRING, key: true}
-      engine: {type: STRING}
-      contract: {type: STRING}
-  script-rows-identity:
-    labels: {identifier: WorkerScript}
-    properties:
-      name: {type: STRING, key: true}
-      engine: {type: STRING}
-      contract: {type: STRING}
-  script-port-open-to-scan:
-    labels: {identifier: WorkerScript}
-    properties:
-      name: {type: STRING, key: true}
-      engine: {type: STRING}
-      contract: {type: STRING}
-  script-bronze-lake:
+  # ── 脚本面：pipe 的 nu 白名单与湖写脚本（实例：silver-gate/
+  #    html-to-text/rows-identity/port-open-to-scan/bronze-lake）─────────
+  worker-script:
     labels: {identifier: WorkerScript}
     properties:
       name: {type: STRING, key: true}
       engine: {type: STRING}
       contract: {type: STRING}
 
-  # ── 数据面：金银铜层数据集（现状 + v2 目标）──────────────────────
-  dataset-bronze:
+  # ── 数据面：金银铜层数据集（实例：bronze/silver/gold 表族）────────
+  dataset:
     labels: {identifier: Dataset}
     properties:
       name: {type: STRING, key: true}
@@ -119,275 +50,102 @@ nodes:
       format: {type: STRING}
       namespace: {type: STRING}
       partition: {type: STRING}
-  dataset-silver:
-    labels: {identifier: Dataset}
-    properties:
-      name: {type: STRING, key: true}
-      layer: {type: STRING}
-      format: {type: STRING}
-      namespace: {type: STRING}
-  dataset-gold:
-    labels: {identifier: Dataset}
-    properties:
-      name: {type: STRING, key: true}
-      layer: {type: STRING}
-      format: {type: STRING}
-      namespace: {type: STRING}
 
-  # ── 契约面：层契约（可执行断言的登记处）─────────────────────────
-  contract-bronze-envelope:
+  # ── 契约面：层契约（实例：bronze-envelope/silver-quality-gate/
+  #    gold-pure-function）────────────────────────────────────────────
+  layer-contract:
     labels: {identifier: LayerContract}
     properties:
       name: {type: STRING, key: true}
       layer: {type: STRING}
       enforcement: {type: STRING}
       fields: {type: LIST<STRING>}
-  contract-silver-quality-gate:
-    labels: {identifier: LayerContract}
-    properties:
-      name: {type: STRING, key: true}
-      layer: {type: STRING}
-      enforcement: {type: STRING}
-  contract-gold-pure-function:
-    labels: {identifier: LayerContract}
-    properties:
-      name: {type: STRING, key: true}
-      layer: {type: STRING}
-      enforcement: {type: STRING}
 
-  # ── DBOS 原生特性面（owner 裁定 2027-01-01：dbos 的原生特性和
-  #    功能也做本体——编排面名词从 DBOS 语义抄录，词汇表对齐原生）──
-  dbos-workflow:
+  # ── DBOS 原生特性面（owner 裁定：dbos 原生特性和功能也做本体；
+  #    实例：workflow/step/queue/schedule/child-workflow/fork/recovery/
+  #    dead-letter/system-database）───────────────────────────────────
+  dbos-primitive:
     labels: {identifier: DbosPrimitive}
     properties:
       name: {type: STRING, key: true}
       semantics: {type: STRING}
       durability: {type: STRING}
-  dbos-step:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-      durability: {type: STRING}
-  dbos-queue:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-      concurrency_gates: {type: LIST<STRING>}
-  dbos-schedule:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-      id_rule: {type: STRING}
-  dbos-child-workflow:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-  dbos-fork:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-  dbos-recovery:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-      constraint: {type: STRING}
-  dbos-dead-letter:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-      query_face: {type: STRING}
-  dbos-system-database:
-    labels: {identifier: DbosPrimitive}
-    properties:
-      name: {type: STRING, key: true}
-      semantics: {type: STRING}
-      atomicity: {type: STRING}
 
 relationships:
 
-  # 编排边：worker 产线关系（DBOS queue 边定义）
-  pipe-orchestrates-queue:
+  # 编排：worker 的 DBOS queue 边定义（队列元数据+并发闸+幂等派生规则）
+  orchestrates:
     type: ORCHESTRATES
-    from: {node: worker-pipe, label: Worker}
-    to: {node: worker-pipe, label: Worker}
+    from: {node: worker, label: Worker}
+    to: {node: worker, label: Worker}
     properties:
       queue: {type: STRING}
       concurrency: {type: INTEGER}
       partition_key: {type: STRING}
       workflow_id_rule: {type: STRING}
 
-  # 生产边：worker → 数据集
-  pipe-produces-bronze:
+  # 生产：worker → 数据集（bronze 信封直写 / 流边）
+  produces:
     type: PRODUCES
-    from: {node: worker-pipe, label: Worker}
-    to: {node: dataset-bronze, label: Dataset}
+    from: {node: worker, label: Worker}
+    to: {node: dataset, label: Dataset}
     properties:
       via: {type: STRING}
       envelope: {type: STRING}
-  http-produces-bronze:
-    type: PRODUCES
-    from: {node: worker-http, label: Worker}
-    to: {node: dataset-bronze, label: Dataset}
-    properties:
-      via: {type: STRING}
-      topic: {type: STRING}
-  port-produces-bronze:
-    type: PRODUCES
-    from: {node: worker-port, label: Worker}
-    to: {node: dataset-bronze, label: Dataset}
-    properties:
-      via: {type: STRING}
-      topic: {type: STRING}
-  quake-produces-bronze:
-    type: PRODUCES
-    from: {node: worker-quake, label: Worker}
-    to: {node: dataset-bronze, label: Dataset}
-    properties:
-      via: {type: STRING}
-      topic: {type: STRING}
-  browser-produces-bronze:
-    type: PRODUCES
-    from: {node: worker-browser, label: Worker}
-    to: {node: dataset-bronze, label: Dataset}
-    properties:
-      via: {type: STRING}
-      topic: {type: STRING}
-  downloader-produces-bronze:
-    type: PRODUCES
-    from: {node: worker-downloader, label: Worker}
-    to: {node: dataset-bronze, label: Dataset}
-    properties:
-      via: {type: STRING}
-      topic: {type: STRING}
 
-  # 脚本归属边：脚本 → 执行 worker
-  script-runs-on-pipe:
+  # 脚本归属：脚本 → 执行 worker
+  runs-on:
     type: RUNS_ON
-    from: {node: script-silver-gate, label: WorkerScript}
-    to: {node: worker-pipe, label: Worker}
-  script-runs-on-pipe-2:
-    type: RUNS_ON
-    from: {node: script-html-to-text, label: WorkerScript}
-    to: {node: worker-pipe, label: Worker}
-  script-runs-on-pipe-3:
-    type: RUNS_ON
-    from: {node: script-rows-identity, label: WorkerScript}
-    to: {node: worker-pipe, label: Worker}
-  script-runs-on-pipe-4:
-    type: RUNS_ON
-    from: {node: script-port-open-to-scan, label: WorkerScript}
-    to: {node: worker-pipe, label: Worker}
+    from: {node: worker-script, label: WorkerScript}
+    to: {node: worker, label: Worker}
 
-  # 湖写边：脚本 → 数据集
-  script-writes-bronze:
+  # 湖写：脚本 → 数据集（bronze_lake commitTable）
+  writes:
     type: WRITES
-    from: {node: script-bronze-lake, label: WorkerScript}
-    to: {node: dataset-bronze, label: Dataset}
+    from: {node: worker-script, label: WorkerScript}
+    to: {node: dataset, label: Dataset}
     properties:
       via: {type: STRING}
       idempotency: {type: STRING}
-  script-gates-silver:
+
+  # 质量门：脚本 → silver 数据集（契约断言）
+  gates:
     type: GATES
-    from: {node: script-silver-gate, label: WorkerScript}
-    to: {node: dataset-silver, label: Dataset}
+    from: {node: worker-script, label: WorkerScript}
+    to: {node: dataset, label: Dataset}
     properties:
       assertions: {type: LIST<STRING>}
 
-  # 层间边：bronze → silver → gold（shell 工作流）
-  bronze-to-silver:
+  # 层间流：bronze → silver → gold（pipe 工作流）
+  flows-to:
     type: FLOWS_TO
-    from: {node: dataset-bronze, label: Dataset}
-    to: {node: dataset-silver, label: Dataset}
+    from: {node: dataset, label: Dataset}
+    to: {node: dataset, label: Dataset}
     properties:
       via_workflow: {type: STRING}
       gate: {type: STRING}
-  silver-to-gold:
-    type: FLOWS_TO
-    from: {node: dataset-silver, label: Dataset}
-    to: {node: dataset-gold, label: Dataset}
-    properties:
-      via_workflow: {type: STRING}
       function: {type: STRING}
 
-  # 契约绑定边
-  contract-binds-bronze:
+  # 契约绑定
+  binds:
     type: BINDS
-    from: {node: contract-bronze-envelope, label: LayerContract}
-    to: {node: dataset-bronze, label: Dataset}
-  contract-binds-silver:
-    type: BINDS
-    from: {node: contract-silver-quality-gate, label: LayerContract}
-    to: {node: dataset-silver, label: Dataset}
-  contract-binds-gold:
-    type: BINDS
-    from: {node: contract-gold-pure-function, label: LayerContract}
-    to: {node: dataset-gold, label: Dataset}
+    from: {node: layer-contract, label: LayerContract}
+    to: {node: dataset, label: Dataset}
 
-  # 控制边：control 编排全部 worker（DBOS Client 门面）
-  control-orchestrates-pipe:
+  # 控制面：control 编排全部 worker（DBOS Client 门面）
+  controls:
     type: CONTROLS
-    from: {node: worker-control, label: Worker}
-    to: {node: worker-pipe, label: Worker}
-  control-orchestrates-http:
-    type: CONTROLS
-    from: {node: worker-control, label: Worker}
-    to: {node: worker-http, label: Worker}
-  control-orchestrates-port:
-    type: CONTROLS
-    from: {node: worker-control, label: Worker}
-    to: {node: worker-port, label: Worker}
-  control-orchestrates-quake:
-    type: CONTROLS
-    from: {node: worker-control, label: Worker}
-    to: {node: worker-quake, label: Worker}
-  control-orchestrates-browser:
-    type: CONTROLS
-    from: {node: worker-control, label: Worker}
-    to: {node: worker-browser, label: Worker}
-  control-orchestrates-downloader:
-    type: CONTROLS
-    from: {node: worker-control, label: Worker}
-    to: {node: worker-downloader, label: Worker}
+    from: {node: worker, label: Worker}
+    to: {node: worker, label: Worker}
 
-  # DBOS 原生件使用边（编排能力对齐：一切原生 DBOS）
-  pipe-uses-queue:
+  # 读取：worker/control 读数据集（查询/对账/重建）
+  reads:
+    type: READS
+    from: {node: worker, label: Worker}
+    to: {node: dataset, label: Dataset}
+
+  # DBOS 原生件使用：编排能力对齐（一切原生 DBOS）
+  uses:
     type: USES
-    from: {node: worker-pipe, label: Worker}
-    to: {node: dbos-queue, label: DbosPrimitive}
-  pipe-uses-workflow:
-    type: USES
-    from: {node: worker-pipe, label: Worker}
-    to: {node: dbos-workflow, label: DbosPrimitive}
-  control-uses-queue:
-    type: USES
-    from: {node: worker-control, label: Worker}
-    to: {node: dbos-queue, label: DbosPrimitive}
-  control-uses-fork:
-    type: USES
-    from: {node: worker-control, label: Worker}
-    to: {node: dbos-fork, label: DbosPrimitive}
-  control-uses-recovery:
-    type: USES
-    from: {node: worker-control, label: Worker}
-    to: {node: dbos-recovery, label: DbosPrimitive}
-  control-uses-dead-letter:
-    type: USES
-    from: {node: worker-control, label: Worker}
-    to: {node: dbos-dead-letter, label: DbosPrimitive}
-  all-workers-on-sysdb:
-    type: USES
-    from: {node: worker-control, label: Worker}
-    to: {node: dbos-system-database, label: DbosPrimitive}
-  gold-uses-schedule:
-    type: USES
-    from: {node: dataset-gold, label: Dataset}
-    to: {node: dbos-schedule, label: DbosPrimitive}
-    properties:
-      note: {type: STRING}
+    from: {node: worker, label: Worker}
+    to: {node: dbos-primitive, label: DbosPrimitive}

@@ -1,0 +1,246 @@
+{
+  "codec": "markdown",
+  "checkpoint_lsn": 0,
+  "commit_ts": 0,
+  "value_encoding": null,
+  "next_node_id": 28,
+  "next_rel_id": 39,
+  "indexes": [],
+  "constraints": [],
+  "read_only": false,
+  "learned": {
+    "keys": {
+      "Dataset": "name",
+      "DbosPrimitive": "name",
+      "LayerContract": "name",
+      "Worker": "name",
+      "WorkerScript": "name"
+    },
+    "rel_types": [
+      "BINDS",
+      "CONTROLS",
+      "FLOWS_TO",
+      "GATES",
+      "ORCHESTRATES",
+      "PRODUCES",
+      "READS",
+      "RUNS_ON",
+      "USES",
+      "WRITES"
+    ],
+    "folded_keys": []
+  },
+  "embeddings": {},
+  "guards_store_files": true,
+  "files": {
+    "Dataset/bronze.md": {
+      "len": 346,
+      "crc": 1440136778,
+      "mtime": 1798782741564345578
+    },
+    "Dataset/gold.md": {
+      "len": 237,
+      "crc": 2609306101,
+      "mtime": 1798782741567332196
+    },
+    "Dataset/silver.md": {
+      "len": 267,
+      "crc": 3422970774,
+      "mtime": 1798782741565872679
+    },
+    "DbosPrimitive/dbos-child-workflow.md": {
+      "len": 89,
+      "crc": 2171284234,
+      "mtime": 1798782741578746497
+    },
+    "DbosPrimitive/dbos-dead-letter.md": {
+      "len": 86,
+      "crc": 590288753,
+      "mtime": 1798782741582863462
+    },
+    "DbosPrimitive/dbos-fork.md": {
+      "len": 79,
+      "crc": 4054249867,
+      "mtime": 1798782741580184139
+    },
+    "DbosPrimitive/dbos-queue.md": {
+      "len": 80,
+      "crc": 3524548252,
+      "mtime": 1798782741575955047
+    },
+    "DbosPrimitive/dbos-recovery.md": {
+      "len": 83,
+      "crc": 1361433553,
+      "mtime": 1798782741581509946
+    },
+    "DbosPrimitive/dbos-schedule.md": {
+      "len": 83,
+      "crc": 2987024127,
+      "mtime": 1798782741577387939
+    },
+    "DbosPrimitive/dbos-step.md": {
+      "len": 79,
+      "crc": 3701969010,
+      "mtime": 1798782741574375696
+    },
+    "DbosPrimitive/dbos-system-database.md": {
+      "len": 90,
+      "crc": 2189078796,
+      "mtime": 1798782741584250061
+    },
+    "DbosPrimitive/dbos-workflow.md": {
+      "len": 83,
+      "crc": 127971087,
+      "mtime": 1798782741573029846
+    },
+    "LayerContract/bronze-envelope.md": {
+      "len": 268,
+      "crc": 464119108,
+      "mtime": 1798782741568760880
+    },
+    "LayerContract/gold-pure-function.md": {
+      "len": 196,
+      "crc": 597713843,
+      "mtime": 1798782741571648997
+    },
+    "LayerContract/silver-quality-gate.md": {
+      "len": 229,
+      "crc": 1188002532,
+      "mtime": 1798782741570268481
+    },
+    "Worker/worker-browser.md": {
+      "len": 211,
+      "crc": 2210278032,
+      "mtime": 1798782757271607319
+    },
+    "Worker/worker-control.md": {
+      "len": 572,
+      "crc": 1147923471,
+      "mtime": 1798782757271762112
+    },
+    "Worker/worker-downloader.md": {
+      "len": 212,
+      "crc": 271831350,
+      "mtime": 1798782757271686653
+    },
+    "Worker/worker-http.md": {
+      "len": 297,
+      "crc": 446218478,
+      "mtime": 1798782757271354191
+    },
+    "Worker/worker-pipe.md": {
+      "len": 656,
+      "crc": 3377149924,
+      "mtime": 1798782757271236523
+    },
+    "Worker/worker-port.md": {
+      "len": 191,
+      "crc": 1140979094,
+      "mtime": 1798782757271440400
+    },
+    "Worker/worker-quake.md": {
+      "len": 205,
+      "crc": 4058583726,
+      "mtime": 1798782757271528026
+    },
+    "WorkerScript/bronze-lake.md": {
+      "len": 304,
+      "crc": 3894330732,
+      "mtime": 1798782741562722017
+    },
+    "WorkerScript/html-to-text.md": {
+      "len": 147,
+      "crc": 3926319389,
+      "mtime": 1798782741557842710
+    },
+    "WorkerScript/port-open-to-scan.md": {
+      "len": 168,
+      "crc": 855097421,
+      "mtime": 1798782741560919246
+    },
+    "WorkerScript/rows-identity.md": {
+      "len": 141,
+      "crc": 2355502428,
+      "mtime": 1798782741559348894
+    },
+    "WorkerScript/silver-gate.md": {
+      "len": 345,
+      "crc": 2745695072,
+      "mtime": 1798782741556176107
+    },
+    "ontology.yaml": {
+      "len": 5560,
+      "crc": 1554107489,
+      "mtime": 1798782747346523771
+    }
+  },
+  "node_ids": {
+    "Dataset/bronze": 1,
+    "Dataset/gold": 2,
+    "Dataset/silver": 3,
+    "DbosPrimitive/dbos-child-workflow": 4,
+    "DbosPrimitive/dbos-dead-letter": 5,
+    "DbosPrimitive/dbos-fork": 6,
+    "DbosPrimitive/dbos-queue": 7,
+    "DbosPrimitive/dbos-recovery": 8,
+    "DbosPrimitive/dbos-schedule": 9,
+    "DbosPrimitive/dbos-step": 10,
+    "DbosPrimitive/dbos-system-database": 11,
+    "DbosPrimitive/dbos-workflow": 12,
+    "LayerContract/bronze-envelope": 13,
+    "LayerContract/gold-pure-function": 14,
+    "LayerContract/silver-quality-gate": 15,
+    "Worker/worker-browser": 16,
+    "Worker/worker-control": 17,
+    "Worker/worker-downloader": 18,
+    "Worker/worker-http": 19,
+    "Worker/worker-pipe": 20,
+    "Worker/worker-port": 21,
+    "Worker/worker-quake": 22,
+    "WorkerScript/bronze-lake": 23,
+    "WorkerScript/html-to-text": 24,
+    "WorkerScript/port-open-to-scan": 25,
+    "WorkerScript/rows-identity": 26,
+    "WorkerScript/silver-gate": 27
+  },
+  "rel_ids": {
+    "[\"Dataset/bronze\",\"BINDS\",\"LayerContract/bronze-envelope\",0]": 1,
+    "[\"Dataset/bronze\",\"FLOWS_TO\",\"Dataset/silver\",0]": 2,
+    "[\"Dataset/gold\",\"BINDS\",\"LayerContract/gold-pure-function\",0]": 3,
+    "[\"Dataset/silver\",\"BINDS\",\"LayerContract/silver-quality-gate\",0]": 4,
+    "[\"Dataset/silver\",\"FLOWS_TO\",\"Dataset/gold\",0]": 5,
+    "[\"LayerContract/bronze-envelope\",\"BINDS\",\"Dataset/bronze\",0]": 6,
+    "[\"LayerContract/gold-pure-function\",\"BINDS\",\"Dataset/gold\",0]": 7,
+    "[\"LayerContract/silver-quality-gate\",\"BINDS\",\"Dataset/silver\",0]": 8,
+    "[\"Worker/worker-browser\",\"PRODUCES\",\"Dataset/bronze\",0]": 16,
+    "[\"Worker/worker-control\",\"CONTROLS\",\"Worker/worker-browser\",0]": 17,
+    "[\"Worker/worker-control\",\"CONTROLS\",\"Worker/worker-downloader\",0]": 18,
+    "[\"Worker/worker-control\",\"CONTROLS\",\"Worker/worker-http\",0]": 19,
+    "[\"Worker/worker-control\",\"CONTROLS\",\"Worker/worker-pipe\",0]": 20,
+    "[\"Worker/worker-control\",\"CONTROLS\",\"Worker/worker-port\",0]": 21,
+    "[\"Worker/worker-control\",\"CONTROLS\",\"Worker/worker-quake\",0]": 22,
+    "[\"Worker/worker-control\",\"USES\",\"DbosPrimitive/dbos-dead-letter\",0]": 23,
+    "[\"Worker/worker-control\",\"USES\",\"DbosPrimitive/dbos-fork\",0]": 24,
+    "[\"Worker/worker-control\",\"USES\",\"DbosPrimitive/dbos-recovery\",0]": 25,
+    "[\"Worker/worker-control\",\"USES\",\"DbosPrimitive/dbos-system-database\",0]": 26,
+    "[\"Worker/worker-downloader\",\"PRODUCES\",\"Dataset/bronze\",0]": 27,
+    "[\"Worker/worker-http\",\"PRODUCES\",\"Dataset/bronze\",0]": 28,
+    "[\"Worker/worker-pipe\",\"CONTROLS\",\"Worker/worker-pipe\",0]": 29,
+    "[\"Worker/worker-pipe\",\"PRODUCES\",\"Dataset/bronze\",0]": 30,
+    "[\"Worker/worker-pipe\",\"READS\",\"Dataset/bronze\",0]": 31,
+    "[\"Worker/worker-pipe\",\"READS\",\"Dataset/gold\",0]": 32,
+    "[\"Worker/worker-pipe\",\"READS\",\"Dataset/silver\",0]": 33,
+    "[\"Worker/worker-pipe\",\"USES\",\"DbosPrimitive/dbos-queue\",0]": 34,
+    "[\"Worker/worker-pipe\",\"USES\",\"DbosPrimitive/dbos-step\",0]": 35,
+    "[\"Worker/worker-pipe\",\"USES\",\"DbosPrimitive/dbos-workflow\",0]": 36,
+    "[\"Worker/worker-port\",\"PRODUCES\",\"Dataset/bronze\",0]": 37,
+    "[\"Worker/worker-quake\",\"PRODUCES\",\"Dataset/bronze\",0]": 38,
+    "[\"WorkerScript/bronze-lake\",\"RUNS_ON\",\"Worker/worker-pipe\",0]": 9,
+    "[\"WorkerScript/bronze-lake\",\"WRITES\",\"Dataset/bronze\",0]": 10,
+    "[\"WorkerScript/html-to-text\",\"RUNS_ON\",\"Worker/worker-pipe\",0]": 11,
+    "[\"WorkerScript/port-open-to-scan\",\"RUNS_ON\",\"Worker/worker-pipe\",0]": 12,
+    "[\"WorkerScript/rows-identity\",\"RUNS_ON\",\"Worker/worker-pipe\",0]": 13,
+    "[\"WorkerScript/silver-gate\",\"GATES\",\"Dataset/silver\",0]": 14,
+    "[\"WorkerScript/silver-gate\",\"RUNS_ON\",\"Worker/worker-pipe\",0]": 15
+  }
+}
