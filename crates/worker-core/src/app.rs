@@ -225,10 +225,10 @@ pub async fn serve_admin(
 /// main 的公共前置：dotenvy + tracing（RUST_LOG，默认 info）。
 /// 注意 tracing 默认写 stdout；容器部署若要 stderr 需自行调整。
 pub fn init_logging() {
-    dotenvy::dotenv().ok();
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
-        .init();
+    // v2 OTel：OTLP endpoint 配置时直推 OpenObserve（stdout 双写）；
+    // 否则纯 stdout（dev 形）——见 telemetry.rs（v2-otel-observability）
+    let _guard = crate::telemetry::init("worker");
+    // guard 进程生命周期持有（main 里应改为持 telemetry::init 的返回值）
 }
 
 /// worker 的 DBOS Config（共用 main 必须用这个构造）。

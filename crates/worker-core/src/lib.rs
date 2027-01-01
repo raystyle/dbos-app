@@ -26,6 +26,7 @@ pub mod poller;
 pub mod probe;
 pub mod publish;
 pub mod retry;
+pub mod telemetry;
 pub mod r2;
 pub mod refs;
 pub mod scan;

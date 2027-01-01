@@ -170,7 +170,12 @@ struct ExecStat {
 // 工作流
 // ---------------------------------------------------------------------------
 
+#[tracing::instrument(skip(input), fields(workflow_id = tracing::field::Empty))]
 async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError> {
+    // OTel 对齐：workflow_id 进 span 字段（sysdb 行 ↔ 遥测面互查键）
+    if let Some(id) = dbos::workflow_id() {
+        tracing::Span::current().record("workflow_id", id);
+    }
     let wf_id = dbos::workflow_id().unwrap_or_default();
     let mut all = Vec::new();
 

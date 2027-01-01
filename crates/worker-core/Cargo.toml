@@ -30,3 +30,7 @@ nisshi-client = { git = "https://github.com/nisshi-io/solace-nisshi", rev = "da5
 nisshi-sans-io = { git = "https://github.com/nisshi-io/solace-nisshi", rev = "da59d3b5a4c202e6d578bc17aa905cfa41c6b051" }
 axum = "0.8"
 bytes = "1"
+opentelemetry-otlp = { version = "0.33.1", features = ["trace", "grpc-tonic"] }
+opentelemetry = "0.33.1"
+tracing-opentelemetry = "0.34.0"
+opentelemetry_sdk = "0.33.1"

@@ -1,6 +1,10 @@
 # 共享环境块（YAML merge）：TZ 统一中国时间等
 x-shared-env: &shared-env
   TZ: Asia/Shanghai
+  # v2 OTel（全 worker OTLP 直推 OpenObserve——推优先判例）：
+  # 凭据 OO root basic auth（sops 注入）
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OO_OTLP_ENDPOINT:-http://openobserve:5080/api/default}
+  OTEL_EXPORTER_OTLP_HEADERS: ${OO_OTLP_AUTH:-}
 
 # pi-server 生产栈（x86_64 / 4C / 15Gi）
 # 用法（pi-server 上）：
@@ -344,8 +348,8 @@ services:
     restart: unless-stopped
     entrypoint: ["control"]
     command: ["serve"]
-    ports:
-      - "8800:8800"   # 唯一对外端口（REST/MCP/SSE）
+    # owner 裁定（caddy 全面管控）：零宿主端口——全经网关 /api/v1/*；
+    # 内网维护走 docker exec 或 ssh 隧道（ssh -L 8800:localhost:8800）
     environment:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
@@ -455,8 +459,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       AWS_REGION: auto
       AWS_EC2_METADATA_DISABLED: "true"
-    ports:
-      - "7280:7280"
+    # owner 裁定（caddy 全面管控）：零宿主端口——全经网关 /search/*
     volumes:
       - qwdata:/data
       # 索引/源配置挂载，容器内 quickwit CLI 直接用
