@@ -71,6 +71,28 @@ nodes:
       semantics: {type: STRING}
       durability: {type: STRING}
 
+  # ── 统一 API 面（owner 裁定 2027-01-02：所有入口接口经 caddy 统一
+  #    管控与带宽控制——本体必须有 API 面；实例：api-v1/mcp-control/
+  #    mcp-ontology/search/observe/ui-browser）────────────────────────
+  api-surface:
+    labels: {identifier: ApiSurface}
+    properties:
+      name: {type: STRING, key: true}
+      path: {type: STRING}
+      consumer: {type: STRING}
+      protocol: {type: STRING}
+
+  # ── 观测面（owner 裁定 2027-01-02：遥测查询也统一代理入口，本体
+  #    必须有观测面；实例：otel-otlp/oo-logs-traces/quickwit-search/
+  #    r3-alerts/sysdb-receipts）──────────────────────────────────────
+  observability-plane:
+    labels: {identifier: ObservabilityPlane}
+    properties:
+      name: {type: STRING, key: true}
+      kind: {type: STRING}
+      signal: {type: STRING}
+      retention: {type: STRING}
+
 relationships:
 
   # 编排：worker 的 DBOS queue 边定义（队列元数据+并发闸+幂等派生规则）
@@ -149,3 +171,27 @@ relationships:
     type: USES
     from: {node: worker, label: Worker}
     to: {node: dbos-primitive, label: DbosPrimitive}
+
+  # 统一 API：入口路由 → 后端 worker/服务（owner 裁定：所有接口
+  # 统一 caddy 网关——单入口管控+带宽控制）
+  exposes:
+    type: EXPOSES
+    from: {node: api-surface, label: ApiSurface}
+    to: {node: worker, label: Worker}
+    properties:
+      gateway: {type: STRING}
+      auth: {type: STRING}
+
+  # 观测上报：worker → 观测面（OTLP 直推/回执落 sysdb/行级检索）
+  emits-to:
+    type: EMITS_TO
+    from: {node: worker, label: Worker}
+    to: {node: observability-plane, label: ObservabilityPlane}
+    properties:
+      via: {type: STRING}
+
+  # 观测查询：观测面经统一 API 暴露（遥测查询也走 caddy 统一入口）
+  observed-through:
+    type: OBSERVED_THROUGH
+    from: {node: observability-plane, label: ObservabilityPlane}
+    to: {node: api-surface, label: ApiSurface}

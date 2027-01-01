@@ -10,6 +10,7 @@ PRODUCES: ["[[Dataset/bronze]]"]
 READS: ["[[Dataset/bronze]]", "[[Dataset/silver]]", "[[Dataset/gold]]"]
 ORCHESTRATES: ["[[Worker/worker-quake]]"]
 CONTROLS: ["[[Worker/worker-pipe]]"]
+EMITS_TO: ["[[ObservabilityPlane/otel-otlp]]", "[[ObservabilityPlane/sysdb-receipts]]"]
 USES: ["[[DbosPrimitive/dbos-queue]]", "[[DbosPrimitive/dbos-workflow]]", "[[DbosPrimitive/dbos-step]]", "[[DbosPrimitive/dbos-client-enqueue]]"]
 ---
 编排边:DBOS queue "pipe"(worker_concurrency=2,partition_key=script);api 前缀 /api/v1/pipe/*;
