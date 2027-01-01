@@ -54,14 +54,55 @@ def main():
     from deltalake import DeltaTable
     dt = DeltaTable(args.table_uri, storage_options=opts)
     latest = dt.version()
-    start = args.version if args.version is not None else latest
-    if start > latest:
+    # 水位真增量(owner 收账 2027-01-02「全表重灌重复文档堆积」判例):
+    # 水位持久化到本地 json(每 tick 读上次同步版本,只拉新版本数据)。
+    # --version 0 = 全量重建(重置水位)。
+    state_file = os.environ.get(
+        "SILVER_SYNC_STATE_DIR", "/tmp/silver-sync")
+    os.makedirs(state_file, exist_ok=True)
+    state_path = os.path.join(
+        state_file, args.table_uri.replace("/", "_") + ".version")
+    try:
+        last_synced = int(open(state_path).read().strip())
+    except Exception:
+        last_synced = None
+
+    if args.version is not None:
+        # 显式指定:全量到该版本(通常 0=重建)
+        start, end = args.version, latest
+    elif last_synced is None:
+        # 首次:全量
+        start, end = 0, latest
+    elif last_synced >= latest:
         print(json.dumps({"synced": 0, "reason": "already_latest",
                           "version": latest}))
         return
+    else:
+        # 真增量:上次同步版本之后的新增文件
+        start, end = last_synced + 1, latest
 
-    docs = pl.read_delta(args.table_uri, version=latest,
-                         storage_options=opts).to_dicts()
+    # 版本区间读:用 get_add_actions 过滤 commit_version,直读新 parquet
+    # (判例研究 evo-2027-01-02-multi-index-sync:水位=版本区间)
+    if start <= 0 or last_synced is None:
+        docs = pl.read_delta(args.table_uri, version=end,
+                             storage_options=opts).to_dicts()
+    else:
+        adds = dt.get_add_actions(flatten=True).to_pylist()
+        import polars as _pl
+        new_files = [f["path"] for f in adds
+                     if int(f.get("commit_version", 0)) >= start]
+        if not new_files:
+            open(state_path, "w").write(str(latest))
+            print(json.dumps({"synced": 0, "reason": "no_new_files",
+                              "version": latest}))
+            return
+        key = {"AWS_ACCESS_KEY_ID": opts["AWS_ACCESS_KEY_ID"],
+               "AWS_SECRET_ACCESS_KEY": opts["AWS_SECRET_ACCESS_KEY"],
+               "AWS_ENDPOINT_URL": opts["AWS_ENDPOINT_URL"],
+               "AWS_REGION": "auto"}
+        docs = _pl.read_parquet(
+            [f"{args.table_uri.split('//')[0]}//{args.table_uri.split('//')[1].split('/')[0]}/"
+             + p for p in new_files], storage_options=key).to_dicts()
     # datetime→RFC3339 字符串（quickwit 0.9 datetime 形判例；行内全部
     # datetime 列都转——_fetched_at 等非 timestamp_field 的列也会撞
     # JSON 序列化）
@@ -83,7 +124,8 @@ def main():
                 d["ingest_date"] = int(_dtp.fromisoformat(ts).timestamp())
             except ValueError:
                 pass
-    n = qw_ingest(args.index_id, docs) if docs else 0
+    n = qw_ingest(args.index_id, docs)
+    open(state_path, "w").write(str(end)) if docs else 0
     print(json.dumps({"synced": n, "version": latest,
                       "rows": len(docs)}))
 
