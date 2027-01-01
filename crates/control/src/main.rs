@@ -32,7 +32,7 @@ enum Mode {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    worker_core::app::init_logging();
+    worker_core::app::init_logging("control");
     let args = Args::parse();
 
     let app = std::sync::Arc::new(state::AppState::connect().await?);

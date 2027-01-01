@@ -736,7 +736,7 @@ async fn clean_pages(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    worker_core::app::init_logging();
+    worker_core::app::init_logging("worker-downloader");
 
     let config = worker_core::app::worker_config(APP_NAME);
     let dbos = DBOS::new(config);

@@ -35,3 +35,4 @@ __pycache__/
 etc/ontology/lib/.relate*
 etc/ontology/lib/..auth-token
 mcps/browser-control-mcp/target/
+__pycache__/

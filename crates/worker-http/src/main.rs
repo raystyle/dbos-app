@@ -393,7 +393,7 @@ async fn publish_receipt(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    worker_core::app::init_logging();
+    worker_core::app::init_logging("worker-http");
 
     let config = worker_core::app::worker_config(APP_NAME);
     let dbos = DBOS::new(config);

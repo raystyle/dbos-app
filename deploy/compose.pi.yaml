@@ -1,17 +1,20 @@
 # 共享环境块（YAML merge）：TZ 统一中国时间等
+# v2 OTel（全 worker OTLP 直推 OpenObserve——推优先判例）：
+# 凭据 OpenObserve root basic auth（sops 注入）。
+# org 分流（owner 裁定 2027-01-02「能不能分好日志 org」）：worker 遥测
+# 独立 org=workers（traces+logs 双导出——bug 分析主力是事件日志），
+# default org 留给探活/杂项
 x-shared-env: &shared-env
   TZ: Asia/Shanghai
-  # v2 OTel（全 worker OTLP 直推 OpenObserve——推优先判例）：
-  # 凭据 OO root basic auth（sops 注入）
-  OTEL_EXPORTER_OTLP_ENDPOINT: ${OO_OTLP_ENDPOINT:-http://openobserve:5080/api/default}
-  OTEL_EXPORTER_OTLP_HEADERS: ${OO_OTLP_AUTH:-}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OPENOBSERVE_OTLP_ENDPOINT:-http://openobserve:5080/api/workers}
+  OTEL_EXPORTER_OTLP_HEADERS: ${OPENOBSERVE_OTLP_AUTH:-}
 
 # pi-server 生产栈（x86_64 / 4C / 15Gi）
 # 用法（pi-server 上）：
 #   docker compose -f deploy/compose.pi.yaml up -d --wait
 # 镜像：dbos-app-workers 本机构建（build 见 deploy/Dockerfile.workers）
 # 凭据：~/dbos-app/.env（compose 自动加载；R2_*/NORDVPN_*/POSTGRES_*）
-# 内存预算：postgres 2g / worker 各 512m / gluetun×3 各 128m / OO 2g（nisshi 已退役——v2 收网）
+# 内存预算：postgres 2g / worker 各 512m / gluetun×3 各 128m / OpenObserve 2g（nisshi 已退役——v2 收网）
 name: dbos-app
 
 services:
@@ -69,7 +72,7 @@ services:
     deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
 
   # worker-cleaner/metrics/indexer 已退役（owner 收网裁定 2027-01-01）：
-  # cleaner→worker-pipe（nu 白名单）；metrics→OTel（OTLP 直推 OO）；
+  # cleaner→worker-pipe（nu 白名单）；metrics→OTel（OTLP 直推 OpenObserve）；
   # indexer→silver_sync 表同步（quickwit 索引对齐银层）。crate 已删。
 
   # quickwit 就绪探针（docker-compose-modern-practices 裁定②）：
@@ -305,7 +308,7 @@ services:
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
   # ── 自成体系观测面：栈内 OpenObserve + Vector 采集 ──────────
-  # 判例（用户裁定）：遥测进本项目自己的 OO，不依赖外部实例。
+  # 判例（用户裁定）：遥测进本项目自己的 OpenObserve，不依赖外部实例。
   # 推优先直连（全 worker OTLP 直连——v2 收网后唯一采集道）。
   openobserve:
     # 钉版判例（docker-compose-modern-practices 裁定③）：tag+digest 双锚，
@@ -315,14 +318,14 @@ services:
     restart: unless-stopped
     environment:
       <<: *shared-env
-      ZO_ROOT_USER_EMAIL: ${OO_ROOT_USER_EMAIL:-root@dbos.local}
-      ZO_ROOT_USER_PASSWORD: ${OO_ROOT_USER_PASSWORD:-dbos-dev-password}
+      ZO_ROOT_USER_EMAIL: ${OPENOBSERVE_ROOT_USER_EMAIL:-root@dbos.local}
+      ZO_ROOT_USER_PASSWORD: ${OPENOBSERVE_ROOT_USER_PASSWORD:-dbos-dev-password}
       ZO_DATA_DIR: /data
     volumes:
       - oodata:/data
     deploy: {resources: {limits: {memory: 2g, cpus: "1.0"}}}
 
-  # OO distroless 无探针工具判例：sidecar 共享其网络名空间做健康检查，
+  # OpenObserve distroless 无探针工具判例：sidecar 共享其网络名空间做健康检查，
   # distroless 无探针工具判例：sidecar 共网络名空间做健康检查
   oo-probe:
     image: busybox:1.37

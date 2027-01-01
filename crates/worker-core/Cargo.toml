@@ -28,7 +28,8 @@ url = "2"
 dbos = "=0.7.0"
 axum = "0.8"
 bytes = "1"
-opentelemetry-otlp = { version = "0.33.1", features = ["trace", "grpc-tonic"] }
+opentelemetry-otlp = { version = "0.33.1", features = ["trace", "logs", "grpc-tonic"] }
 opentelemetry = "0.33.1"
 tracing-opentelemetry = "0.34.0"
-opentelemetry_sdk = "0.33.1"
+opentelemetry_sdk = { version = "0.33.1", features = ["trace", "logs"] }
+opentelemetry-appender-tracing = "0.33"
