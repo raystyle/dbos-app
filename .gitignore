@@ -30,3 +30,4 @@ __pycache__/
 
 # 时间线图库（运行态+episodes 归档，按 skill 规约独立管理）
 .timeline/
+.flow.auth-token
