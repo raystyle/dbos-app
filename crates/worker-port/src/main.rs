@@ -14,9 +14,6 @@
 use dbos::DBOS;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use worker_core::app::run_app;
-use worker_core::poller::{ConsumedRecord, PollerConfig};
-use worker_core::publish::produce_json;
 
 const APP_NAME: &str = "worker-port";
 const INPUT_TOPIC: &str = "port";
@@ -183,19 +180,8 @@ async fn scan_ports(input: BatchInput) -> dbos::Result<Vec<PortReceipt>, PortErr
             workflow_id: wf_id.clone(),
             duration_secs: started.elapsed().as_secs(),
         };
-        let broker =
-            std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-        produce_json(
-            &broker,
-            OUTPUT_TOPIC,
-            0,
-            vec![(
-                Some(job_id),
-                serde_json::to_value(&receipt).unwrap_or_default(),
-            )],
-        )
-        .await
-        .map_err(|e| dbos::Error::Application(PortError::Kafka(e.to_string())))?;
+        // v2 收网：回执经 DBOS workflow output（sysdb 直查）——不再
+        // produce Kafka（bus-retire 第二刀）
         all.push(receipt);
     }
     Ok(all)
@@ -259,35 +245,36 @@ async fn produce_rows(rows: &[PortRow]) -> Result<(), PortError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let broker =
-        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-    let avsc = std::fs::read_to_string(
-        std::env::var("PORT_AVSC").unwrap_or_else(|_| "/schema/port-results.avsc".into()),
-    )
-    .map_err(|e| PortError::Io(format!("read avsc: {e}")))?;
-    let records: Vec<(Option<String>, serde_json::Value)> = rows
+    // v2 收网：Kafka avro → bronze Delta（port_results 表；结构化列）
+    let cfg = worker_core::config::R2Config::from_env()
+        .map_err(|e| PortError::Io(e.to_string()))?;
+    let wf_id = dbos::workflow_id().unwrap_or_default();
+    let bronze_rows: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
-            (
-                Some(format!("{}:{}", r.host, r.port)),
-                serde_json::json!({
-                    "host": r.host, "port": r.port, "state": r.state,
-                    "banner": r.banner, "rt_ms": r.rt_ms,
-                    "job_id": r.job_id, "workflow_id": r.workflow_id,
-                }),
-            )
+            serde_json::json!({
+                "host": r.host, "port": r.port, "state": r.state,
+                "banner": r.banner, "rt_ms": r.rt_ms,
+                "job_id": r.job_id, "workflow_id": r.workflow_id,
+                "_batch_id": r.job_id, "_workflow_id": r.workflow_id,
+                "_source": "port",
+            })
         })
         .collect();
-    worker_core::avro::produce_avro(&broker, DATA_TOPIC, 0, &avsc, records)
-        .await
-        .map_err(|e| PortError::Kafka(e.to_string()))
-}
-
-fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
-    let v = r.value.as_deref().ok_or("record without value")?;
-    let j: PortJob =
-        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-    Ok(BatchInput { jobs: vec![j] })
+    worker_core::lake::commit_layer(
+        "bronze",
+        &cfg,
+        "port_results",
+        &wf_id,
+        &wf_id,
+        "port",
+        "port-scan",
+        &bronze_rows,
+        true,
+    )
+    .await
+    .map_err(|e| PortError::Io(format!("bronze commit: {e}")))?;
+    Ok(())
 }
 
 #[tokio::main]
@@ -317,19 +304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workflow = dbos.register_workflow("scan_ports", scan_ports)?;
 
-    run_app(
-        APP_NAME,
-        std::env::var("WORKER_ADMIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(3007),
-        dbos,
-        workflow,
-        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
-        ID_PREFIX.to_owned(),
-        parse_record,
-    )
-    .await
+    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
 }
 
 #[cfg(test)]

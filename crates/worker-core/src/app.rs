@@ -188,6 +188,85 @@ pub async fn run_queue_edge(
     serve_admin(app_name, admin_port, dbos).await
 }
 
+/// run_queue_edge 的扩展形：额外挂 worker 自有路由（browser 四接口判例）。
+pub async fn run_queue_edge_with_router(
+    app_name: &str,
+    admin_port: u16,
+    dbos: DBOS,
+    queue_name: &str,
+    concurrency: usize,
+    extra: axum::Router,
+) -> Result<(), Box<dyn std::error::Error>> {
+    dbos.launch().await?;
+    dbos.register_queue(
+        queue_name,
+        dbos::QueueOptions {
+            worker_concurrency: Some(concurrency as i32),
+            ..Default::default()
+        },
+        dbos::QueueConflict::UpdateIfLatestVersion,
+    )
+    .await?;
+    tracing::info!(queue = queue_name, "queue edge mode（无 Kafka 消费）");
+    serve_admin_with_router(app_name, admin_port, dbos, extra).await
+}
+
+/// serve_admin 的扩展形（extra router 合并）。
+pub async fn serve_admin_with_router(
+    app_name: &str,
+    admin_port: u16,
+    dbos: DBOS,
+    extra: axum::Router,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tracing::info!(app = app_name, version = env!("CARGO_PKG_VERSION"), "admin face starting");
+
+    let dbos_api = dbos.clone();
+    let app = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/admin/recover-workflows",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<RecoverRequest>| async move {
+                    let ids: Vec<&str> = req.executor_ids.iter().map(|s| s.as_str()).collect();
+                    match dbos_api.recover_workflows(&ids).await {
+                        Ok(recovered) => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "recovered": recovered })),
+                        ),
+                        Err(e) => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e.to_string() })),
+                        ),
+                    }
+                },
+            ),
+        )
+        .merge(extra);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], admin_port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "admin route listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+            #[cfg(unix)]
+            let term = async {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler")
+                    .recv()
+                    .await;
+            };
+            #[cfg(not(unix))]
+            let term = std::future::pending::<()>();
+            tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+        })
+        .await?;
+
+    dbos.shutdown().await;
+    Ok(())
+}
+
 /// admin/health 路由面（queue 边形态 worker 用：无 poller，只留恢复协调
 /// 入口与存活探针）。
 ///

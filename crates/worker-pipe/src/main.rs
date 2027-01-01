@@ -333,36 +333,13 @@ async fn fetch_inputs(job: PipeJob, job_id: String) -> Result<(Vec<PathBuf>, Str
             }
             Ok((paths, "r2_refs".into()))
         }
-        InputSpec::TopicRef { topic, offset, limit } => {
-            // DAG 边定义形：上游 topic 行集 → 单 JSON 数组文件
-            let broker = std::env::var("KAFKA_BROKER_URL")
-                .unwrap_or_else(|_| "tcp://nisshi:9092".into());
-            let recs = worker_core::consume::fetch_records(
-                &broker,
-                &topic,
-                0,
-                offset.unwrap_or(0),
-                2_000, // 网络等待 ms（非批量上限——批量由 limit 定）
-            )
-            .await
-            .map_err(|e| PipeError::Io(format!("fetch {topic}: {e}")))?;
-            let cap = limit.unwrap_or(500) as usize;
-            let mut rows: Vec<serde_json::Value> = Vec::with_capacity(cap.min(recs.len()));
-            for r in recs.iter().take(cap) {
-                if let Some(v) = &r.value {
-                    rows.extend(
-                        worker_core::avro::ocf_decode(v)
-                            .map_err(|e| PipeError::Io(format!("decode {topic} avro: {e}")))?,
-                    );
-                }
-            }
-            let p = tmp.join("input-0000.json");
-            let s = serde_json::to_vec(&rows)
-                .map_err(|e| PipeError::Io(format!("serialize rows: {e}")))?;
-            tokio::fs::write(&p, s)
-                .await
-                .map_err(|e| PipeError::Io(e.to_string()))?;
-            Ok((vec![p], format!("topic_ref:{topic}")))
+        InputSpec::TopicRef { topic, .. } => {
+            // v2 收网：topic_ref 输入退役（Kafka 边已收）——层间数据走
+            // bronze/silver Delta 表（未来 TableRef 输入形，随用随加）
+            let _ = topic;
+            return Err(PipeError::Io(
+                "topic_ref 输入已随 Kafka 收网退役；层间数据用 r2_refs 或 bronze/silver Delta 表".into(),
+            ));
         }
     }
 }
@@ -498,9 +475,6 @@ async fn publish_results(
     silver_table: Option<String>,
     gold_table: Option<String>,
 ) -> Result<PipeReceipt, PipeError> {
-    let broker = std::env::var("KAFKA_BROKER_URL")
-        .unwrap_or_else(|_| "tcp://nisshi:9092".into());
-
     // bronze 直写优先（湖链）：空批跳（bronze_lake empty_batch 语义一致）
     let mut bronze_commit = None;
     if let Some(table) = &bronze_table {
@@ -574,59 +548,11 @@ async fn publish_results(
     }
 
     let mut r2_ref = None;
+    // v2 收网：output_topic 流边退役（Kafka 收网）——产出面=
+    // bronze/silver/gold Delta（bronze_table/silver_table/gold_table 门）；
+    // 大对象仍走 R2 引用（put_bytes 语义不变，未来 TableRef 输入形）。
+    let _ = (batch_bytes, output_topic.clone());
     let n_rows = rows.len();
-    if let Some(topic) = &output_topic {
-        if !rows.is_empty() {
-            if batch_bytes > INLINE_MAX_BYTES {
-                // 大对象引用：整批 R2 + 单条引用行
-                let cfg =
-                    R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
-                let key = format!(
-                    "shell-out/{}/{}/{}.json",
-                    script.trim_end_matches(".nu"),
-                    &job_id[..job_id.len().min(8)],
-                    sha256_hex(&serde_json::to_vec(&rows).unwrap()).chars().take(12).collect::<String>()
-                );
-                let bytes = serde_json::to_vec(&rows).unwrap();
-                put_bytes(&cfg, &key, bytes)
-                    .await
-                    .map_err(|e| PipeError::Upload(e.to_string()))?;
-                produce_json(
-                    &broker,
-                    topic,
-                    0,
-                    vec![(
-                        Some(key.clone()),
-                        serde_json::json!({
-                            "r2_key": key, "rows": rows,
-                            "script": script, "script_sha256": script_sha,
-                            "job_id": job_id, "workflow_id": wf_id,
-                        }),
-                    )],
-                )
-                .await
-                .map_err(|e| PipeError::Kafka(e.to_string()))?;
-                r2_ref = Some(key);
-            } else {
-                // 直入流：逐行 produce（行内 key 字段优先，否则序号）
-                let records: Vec<(Option<String>, serde_json::Value)> = rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| {
-                        let k = row
-                            .get("key")
-                            .and_then(|k| k.as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("{job_id}-row{i}"));
-                        (Some(k), row.clone())
-                    })
-                    .collect();
-                produce_json(&broker, topic, 0, records)
-                    .await
-                    .map_err(|e| PipeError::Kafka(e.to_string()))?;
-            }
-        }
-    }
 
     let receipt = PipeReceipt {
         job_id: job_id.clone(),
@@ -642,28 +568,13 @@ async fn publish_results(
         workflow_id: wf_id,
         duration_secs,
     };
-    // 回执（shell-done；回执本身就是任务结果摘要）
-    produce_json(
-        &broker,
-        OUTPUT_TOPIC,
-        0,
-        vec![(Some(job_id), serde_json::to_value(&receipt).unwrap())],
-    )
-    .await
-    .map_err(|e| PipeError::Kafka(e.to_string()))?;
+    // v2 收网：回执经 DBOS workflow output（sysdb 直查）——不再 produce
     Ok(receipt)
 }
 
 // ---------------------------------------------------------------------------
 // parse + main
 // ---------------------------------------------------------------------------
-
-fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
-    let v = r.value.as_deref().ok_or("record without value")?;
-    let j: PipeJob =
-        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-    Ok(BatchInput { jobs: vec![j] })
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -727,19 +638,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker_core::app::serve_admin(APP_NAME, 3009, dbos).await;
     }
 
-    run_app(
-        APP_NAME,
-        std::env::var("WORKER_ADMIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(3009),
-        dbos,
-        workflow,
-        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
-        ID_PREFIX.to_owned(),
-        parse_record,
-    )
-    .await
+    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
 }
 
 #[cfg(test)]

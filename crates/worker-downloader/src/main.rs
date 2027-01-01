@@ -16,10 +16,8 @@ use std::time::Duration;
 
 use dbos::DBOS;
 use serde::{Deserialize, Serialize};
-use worker_core::app::run_app;
 use worker_core::compute::run_blocking;
 use worker_core::config::R2Config;
-use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::publish::produce_json;
 use worker_core::r2::{build_store, presign_get};
 
@@ -570,9 +568,8 @@ async fn publish_receipts(
         out.push((Some(rec.key.clone()), serde_json::to_value(&rec).unwrap()));
         published.push(rec);
     }
-    produce_json(&broker, OUTPUT_TOPIC, 0, out)
-        .await
-        .map_err(|e| DownloaderError::Kafka(e.to_string()))?;
+    // v2 收网：回执经 DBOS workflow output——不再 produce Kafka
+    let _ = out;
     Ok(published)
 }
 
@@ -706,22 +703,37 @@ async fn clean_pages(
         ));
     }
     let n = docs.len();
-    worker_core::avro::produce_avro(&broker, &topic, 0, &avsc, docs)
+    // v2 收网：pages 流 → bronze Delta（downloads_pages 表）
+    let _ = (broker, topic, avsc);
+    if !docs.is_empty() {
+        let cfg = worker_core::config::R2Config::from_env()
+            .map_err(|e| DownloaderError::Upload(e.to_string()))?;
+        let wf_id = dbos::workflow_id().unwrap_or_default();
+        let rows: Vec<serde_json::Value> = docs
+            .into_iter()
+            .map(|(k, mut d)| {
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("_batch_id".into(), serde_json::json!(wf_id));
+                    o.insert("_workflow_id".into(), serde_json::json!(wf_id));
+                    o.insert("_source".into(), serde_json::json!("download"));
+                    let _ = k;
+                }
+                d
+            })
+            .collect();
+        worker_core::lake::commit_layer(
+            "bronze", &cfg, "downloads_pages", &wf_id, &wf_id, "download",
+            "download-files", &rows, true,
+        )
         .await
-        .map_err(|e| DownloaderError::Kafka(e.to_string()))?;
+        .map_err(|e| DownloaderError::Io(format!("bronze commit: {e}")))?;
+    }
     Ok(n)
 }
 
 // ---------------------------------------------------------------------------
 // parse + main
 // ---------------------------------------------------------------------------
-
-fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
-    let v = r.value.as_deref().ok_or("record without value")?;
-    let j: DownloadJob =
-        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-    Ok(BatchInput { jobs: vec![j] })
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -750,17 +762,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workflow = dbos.register_workflow("download_files", download_files)?;
 
-    run_app(
-        APP_NAME,
-        std::env::var("WORKER_ADMIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(3002),
-        dbos,
-        workflow,
-        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
-        ID_PREFIX.to_owned(),
-        parse_record,
-    )
-    .await
+    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
 }

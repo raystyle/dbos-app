@@ -23,9 +23,7 @@ use dbos::DBOS;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use worker_core::app::run_app;
 use worker_core::avro::produce_avro;
-use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::publish::produce_json;
 
 const APP_NAME: &str = "worker-quake";
@@ -704,16 +702,7 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
             workflow_id: wf_id.clone(),
             duration_secs: started.elapsed().as_secs(),
         };
-        let broker =
-            std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-        produce_json(
-            &broker,
-            OUTPUT_TOPIC,
-            0,
-            vec![(Some(job_id), serde_json::to_value(&receipt).unwrap_or_default())],
-        )
-        .await
-        .map_err(|e| dbos::Error::Application(QuakeError::Kafka(e.to_string())))?;
+        // v2 收网：回执经 DBOS workflow output——不再 produce Kafka
         all.push(receipt);
     }
     Ok(all)
@@ -777,99 +766,61 @@ async fn quake_page_step(
 /// service 行入 quake-service 流（Avro OCF；Nisshi→Basin 湖写；
 /// 空页不发空批——毒丸判例；字节切块防 1MiB 帽）
 async fn produce_services(rows: &[ServiceRow]) -> Result<(), QuakeError> {
-    let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-    let avsc = std::fs::read_to_string(
-        std::env::var("QUAKE_SERVICE_AVSC")
-            .unwrap_or_else(|_| "/schema/quake-service.avsc".into()),
-    )
-    .map_err(|e| QuakeError::Io(format!("read avsc: {e}")))?;
-    let records: Vec<(Option<String>, serde_json::Value)> = rows
-        .iter()
-        .map(|r| {
-            (
-                Some(r.doc_id.clone()),
-                serde_json::json!({
-                    "doc_id": r.doc_id, "ip": r.ip, "port": r.port,
-                    "transport": r.transport, "service_name": r.service_name,
-                    "hostname": r.hostname, "country": r.country, "time": r.time,
-                    "raw_json": r.raw_json, "query": r.query,
-                    "job_id": r.job_id, "workflow_id": r.workflow_id,
-                }),
-            )
-        })
-        .collect();
-    produce_byte_bounded(&broker, SERVICE_TOPIC, &avsc, records).await
+    // v2 收网：Kafka avro → bronze Delta（quake_service 表；结构化列）
+    quake_to_bronze(
+        "quake_service",
+        rows.iter().map(|r| {
+            serde_json::json!({
+                "doc_id": r.doc_id, "ip": r.ip, "port": r.port,
+                "transport": r.transport, "service_name": r.service_name,
+                "hostname": r.hostname, "country": r.country, "time": r.time,
+                "raw_json": r.raw_json, "query": r.query,
+                "job_id": r.job_id, "workflow_id": r.workflow_id,
+                "_batch_id": r.job_id, "_workflow_id": r.workflow_id,
+                "_source": "quake",
+            })
+        }).collect(),
+    ).await
 }
 
 /// host 行入 quake-host 流
 async fn produce_hosts(rows: &[HostRow]) -> Result<(), QuakeError> {
-    let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-    let avsc = std::fs::read_to_string(
-        std::env::var("QUAKE_HOST_AVSC")
-            .unwrap_or_else(|_| "/schema/quake-host.avsc".into()),
+    // v2 收网：Kafka avro → bronze Delta（quake_host 表）
+    quake_to_bronze(
+        "quake_host",
+        rows.iter().map(|r| {
+            serde_json::json!({
+                "doc_id": r.doc_id, "ip": r.ip, "hostname": r.hostname,
+                "org": r.org, "asn": r.asn,
+                "country": r.country, "province": r.province, "city": r.city,
+                "time": r.time, "raw_json": r.raw_json, "query": r.query,
+                "job_id": r.job_id, "workflow_id": r.workflow_id,
+                "_batch_id": r.job_id, "_workflow_id": r.workflow_id,
+                "_source": "quake",
+            })
+        }).collect(),
+    ).await
+}
+
+/// bronze 直写共用（quake 两 dataset 合流；Delta append 原子+幂等——
+/// 1MiB 帽/字节切块判例随 Kafka 退役，Delta 无批帽约束）
+async fn quake_to_bronze(table: &str, rows: Vec<serde_json::Value>) -> Result<(), QuakeError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let cfg = worker_core::config::R2Config::from_env()
+        .map_err(|e| QuakeError::Io(e.to_string()))?;
+    let wf_id = dbos::workflow_id().unwrap_or_default();
+    worker_core::lake::commit_layer(
+        "bronze", &cfg, table, &wf_id, &wf_id, "quake", "fetch_quake", &rows, true,
     )
-    .map_err(|e| QuakeError::Io(format!("read avsc: {e}")))?;
-    let records: Vec<(Option<String>, serde_json::Value)> = rows
-        .iter()
-        .map(|r| {
-            (
-                Some(r.doc_id.clone()),
-                serde_json::json!({
-                    "doc_id": r.doc_id, "ip": r.ip, "hostname": r.hostname,
-                    "org": r.org, "asn": r.asn,
-                    "country": r.country, "province": r.province, "city": r.city,
-                    "time": r.time, "raw_json": r.raw_json, "query": r.query,
-                    "job_id": r.job_id, "workflow_id": r.workflow_id,
-                }),
-            )
-        })
-        .collect();
-    produce_byte_bounded(&broker, HOST_TOPIC, &avsc, records).await
+    .await
+    .map_err(|e| QuakeError::Io(format!("bronze commit: {e}")))?;
+    Ok(())
 }
 
 /// 判例：quake doc raw_json 肥（页均可达 180KB），100 行批 18MB 超
 /// Kafka 1MiB record batch 帽（code=10 实证）——按字节切块逐批入流
-async fn produce_byte_bounded(
-    broker: &str,
-    topic: &str,
-    avsc: &str,
-    records: Vec<(Option<String>, serde_json::Value)>,
-) -> Result<(), QuakeError> {
-    // 批帽判例链：18MB 未压缩撞 1MiB 帽（code=10）→ 800KB→400KB 治帽
-    // 但治出「提交太多」——每 produce 一次 Iceberg commit（WAN 往返），
-    // 9 并发 × 肥页几十 commit 排队把 120s 死限吃穿（code=7，数据仍
-    // 晚点落表实证 4268 行零湖写错误）。Zstd 已开（JSON 压缩比 ~5-10×），
-    // 线上批远低于 1MiB 帽——帽放大到 2MB 未压缩（≈200-400KB 线上），
-    // 提交数 ÷5
-    const BATCH_CAP: usize = 2 * 1024 * 1024;
-    let mut batch: Vec<(Option<String>, serde_json::Value)> = Vec::new();
-    let mut batch_bytes = 0usize;
-    for (k, v) in records {
-        let sz = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(0);
-        if !batch.is_empty() && batch_bytes + sz > BATCH_CAP {
-            let chunk = std::mem::take(&mut batch);
-            produce_avro(broker, topic, 0, avsc, chunk)
-                .await
-                .map_err(|e| QuakeError::Kafka(e.to_string()))?;
-            batch_bytes = 0;
-        }
-        batch_bytes += sz;
-        batch.push((k, v));
-    }
-    if !batch.is_empty() {
-        produce_avro(broker, topic, 0, avsc, batch)
-            .await
-            .map_err(|e| QuakeError::Kafka(e.to_string()))?;
-    }
-    Ok(())
-}
-
-fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
-    let v = r.value.as_deref().ok_or("record without value")?;
-    let j: QuakeJob =
-        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-    Ok(BatchInput { jobs: vec![j] })
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -896,20 +847,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
-    let workflow = dbos.register_workflow("fetch_quake", fetch_quake)?;
-    run_app(
-        APP_NAME,
-        std::env::var("WORKER_ADMIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(3008),
-        dbos,
-        workflow,
-        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
-        ID_PREFIX.to_owned(),
-        parse_record,
-    )
-    .await
+    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
 }
 
 #[cfg(test)]

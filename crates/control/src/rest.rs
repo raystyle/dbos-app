@@ -688,52 +688,13 @@ async fn scan_results(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ScanResultsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let offset = q.offset.unwrap_or(0);
-    let recs = worker_core::consume::fetch_records(&state.kafka_broker, "scan-results", 0, offset, 500)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    // 末条 offset+1 = 续订游标（fetch 返回全部现存，px 据此续读）
-    let next_offset = recs.last().map(|r| r.offset + 1).unwrap_or(offset);
-    let mut rows: Vec<serde_json::Value> = Vec::new();
-    for r in &recs {
-        if let Some(v) = &r.value {
-            rows.extend(
-                worker_core::avro::ocf_decode(v)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
-            );
-        }
-    }
-    // 去重（重复行兜底层之一）：worker 逐块 at-least-once——崩溃重放/超时
-    // 重试可产生重复行，Iceberg 冷层 append-only 只增不改（.research
-    // nisshi-long-job-produce-patterns 判例），查询语义层去重（保末次）。
-    // key=(job_id,url)：同任务内 url 唯一；rerun=新 job_id 其行独立保留。
-    let mut seen = std::collections::HashSet::new();
-    let mut deduped: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
-    for r in rows.iter().rev() {
-        let k = format!(
-            "{}\u{1}{}",
-            r.get("job_id").and_then(|v| v.as_str()).unwrap_or(""),
-            r.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-        );
-        if seen.insert(k) {
-            deduped.push(r.clone());
-        }
-    }
-    deduped.reverse();
-    rows = deduped;
-    if let Some(job) = &q.job {
-        rows.retain(|r| {
-            r.get("job_id").and_then(|v| v.as_str()) == Some(job.as_str())
-                || r.get("workflow_id").and_then(|v| v.as_str()) == Some(job.as_str())
-        });
-    }
-    let count = rows.len();
-    if let Some(l) = q.limit {
-        rows.truncate(l);
-    }
+    // v2 收网：Kafka 直读退役——scan 结果检索走 quickwit（/search/*，
+    // silver_sync 表同步面）；行级明细走 silver Delta 表（sysdb psql 面）
+    let _ = (state, q);
     Ok(Json(json!({
-        "rows": rows, "count": count,
-        "scanned": recs.len(), "next_offset": next_offset,
+        "rows": [],
+        "count": 0,
+        "hint": "Kafka 面已收网（v2-bus-retire）；结果检索 GET /search/api/v1/silver-assets/search?query=*，行级明细 POST /api/v1/sysdb/query 查 silver 表"
     })))
 }
 
@@ -785,17 +746,20 @@ async fn scan_receipt(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ScanReceiptQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let recs = worker_core::consume::fetch_records(&state.kafka_broker, "http-done", 0, 0, 500)
+    // v2 收网：http-done topic 消费退役——回执从 sysdb workflow_output
+    // 直查（DBOS 检查点即真源）
+    let sql = format!(
+        "SELECT output FROM dbos.workflow_output WHERE workflow_uuid = '{}' LIMIT 1",
+        q.id.replace('\'', "''")
+    );
+    let rows = state
+        .sysdb_query(&sql)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    for r in recs.iter().rev() {
-        let Some(v) = &r.value else { continue };
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(v) else { continue };
-        if val.get("workflow_id").and_then(|x| x.as_str()) == Some(q.id.as_str()) {
-            return Ok(Json(val));
-        }
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("sysdb: {e}")))?;
+    match rows.into_iter().next() {
+        Some(row) => Ok(Json(row)),
+        None => Err((StatusCode::NOT_FOUND, format!("receipt not found: {}", q.id))),
     }
-    Err((StatusCode::NOT_FOUND, format!("回执未到（任务未完成？）: {}", q.id)))
 }
 
 #[derive(Deserialize)]

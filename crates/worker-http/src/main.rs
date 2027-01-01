@@ -17,8 +17,6 @@
 
 use dbos::DBOS;
 use serde::{Deserialize, Serialize};
-use worker_core::app::run_app;
-use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::publish::produce_json;
 
 mod parse;
@@ -316,32 +314,23 @@ async fn archive_content(
         .await
         .map_err(|e| ScanError::Upload(e.to_string()))?;
 
-    // 引用行入 scan-content topic（独立 schema；块内第二 produce——
-    // at-least-once 重复由消费端 (job_id,url) 去重）
-    let broker =
-        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-    let avsc = std::fs::read_to_string(
-        std::env::var("CONTENT_AVSC").unwrap_or_else(|_| "/schema/scan-content.avsc".into()),
-    )
-    .map_err(|e| ScanError::Io(format!("read avsc: {e}")))?;
+    // v2 收网：scan-content 流 → bronze Delta（scan_content 表）
+    let cfg = worker_core::config::R2Config::from_env()
+        .map_err(|e| ScanError::Upload(e.to_string()))?;
     let wf = probe_url_to_wf(job_id);
-    worker_core::avro::produce_avro(
-        &broker,
-        "scan-content",
-        0,
-        &avsc,
-        vec![(
-            Some(probe.url.clone()),
-            serde_json::json!({
-                "url": probe.url, "content_key": key,
-                "content_len": probe.body.len() as i64, "sha256": sha,
-                "headers": probe.headers.join("\n"),
-                "job_id": job_id, "workflow_id": wf,
-            }),
-        )],
+    let rows = vec![serde_json::json!({
+        "url": probe.url, "content_key": key,
+        "content_len": probe.body.len() as i64, "sha256": sha,
+        "headers": probe.headers.join("\n"),
+        "job_id": job_id, "workflow_id": wf,
+        "_batch_id": job_id, "_workflow_id": wf,
+        "_source": "http",
+    })];
+    worker_core::lake::commit_layer(
+        "bronze", &cfg, "scan_content", job_id, &wf, "http", "scan-targets", &rows, true,
     )
     .await
-    .map_err(|e| ScanError::Kafka(e.to_string()))?;
+    .map_err(|e| ScanError::Io(format!("bronze commit: {e}")))?;
     Ok(())
 }
 
@@ -351,32 +340,32 @@ fn probe_url_to_wf(job_id: &str) -> String {
     job_id.rsplit_once("-job").map(|(wf, _)| wf.to_string()).unwrap_or_else(|| job_id.to_string())
 }
 
-/// 块结果行立即入 scan-results 流（Avro OCF；Nisshi→Basin 自动湖写）
+/// v2 收网：块结果行 → bronze Delta（scan_results 表；结构化列）
 async fn produce_chunk_rows(rows: &[ScanRow]) -> Result<(), ScanError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let broker = std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-    let avsc = std::fs::read_to_string(
-        std::env::var("SCAN_AVSC").unwrap_or_else(|_| "/schema/scan-results.avsc".into()),
-    )
-    .map_err(|e| ScanError::Io(format!("read avsc: {e}")))?;
-    let records: Vec<(Option<String>, serde_json::Value)> = rows
+    let cfg = worker_core::config::R2Config::from_env()
+        .map_err(|e| ScanError::Upload(e.to_string()))?;
+    let wf_id = dbos::workflow_id().unwrap_or_default();
+    let bronze_rows: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
-            (
-                Some(r.url.clone()),
-                serde_json::json!({
-                    "url": r.url, "status": r.status, "title": r.title,
-                    "rt_ms": r.rt_ms, "techs": r.techs,
-                    "job_id": r.job_id, "workflow_id": r.workflow_id,
-                }),
-            )
+            serde_json::json!({
+                "url": r.url, "status": r.status, "title": r.title,
+                "rt_ms": r.rt_ms, "techs": r.techs,
+                "job_id": r.job_id, "workflow_id": r.workflow_id,
+                "_batch_id": r.job_id, "_workflow_id": r.workflow_id,
+                "_source": "http",
+            })
         })
         .collect();
-    worker_core::avro::produce_avro(&broker, DATA_TOPIC, 0, &avsc, records)
-        .await
-        .map_err(|e| ScanError::Kafka(e.to_string()))
+    worker_core::lake::commit_layer(
+        "bronze", &cfg, "scan_results", &wf_id, &wf_id, "http", "scan-targets", &bronze_rows, true,
+    )
+    .await
+    .map_err(|e| ScanError::Io(format!("bronze commit: {e}")))?;
+    Ok(())
 }
 
 /// 末步回执（控制面合并）：聚合各块统计碎片 → scan-done JSON。
@@ -389,12 +378,10 @@ async fn publish_receipt(
     job_id: String,
     duration_secs: u64,
 ) -> Result<ScanReceipt, ScanError> {
-    let broker =
-        std::env::var("KAFKA_BROKER_URL").unwrap_or_else(|_| "tcp://nisshi:9092".into());
-
-    // —— 控制面：回执（scan-done topic JSON）——
+    // v2 收网：回执经 DBOS workflow output——不再 produce Kafka
+    let _ = (job_id.as_str(),);
     let receipt = ScanReceipt {
-        job_id: job_id.clone(),
+        job_id,
         total,
         alive,
         data_topic: DATA_TOPIC.to_owned(),
@@ -402,22 +389,7 @@ async fn publish_receipt(
         workflow_id: wf_id,
         duration_secs,
     };
-    produce_json(
-        &broker,
-        OUTPUT_TOPIC,
-        0,
-        vec![(Some(job_id), serde_json::to_value(&receipt).unwrap())],
-    )
-    .await
-    .map_err(|e| ScanError::Kafka(e.to_string()))?;
     Ok(receipt)
-}
-
-fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
-    let v = r.value.as_deref().ok_or("record without value")?;
-    let j: ScanJob =
-        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-    Ok(BatchInput { jobs: vec![j] })
 }
 
 #[tokio::main]
@@ -447,19 +419,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workflow = dbos.register_workflow("scan_targets", scan_targets)?;
 
-    run_app(
-        APP_NAME,
-        std::env::var("WORKER_ADMIN_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(3006),
-        dbos,
-        workflow,
-        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
-        ID_PREFIX.to_owned(),
-        parse_record,
-    )
-    .await
+    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
 }
 
 #[cfg(test)]

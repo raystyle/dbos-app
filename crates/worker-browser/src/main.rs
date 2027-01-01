@@ -17,9 +17,7 @@
 
 use dbos::DBOS;
 use serde::{Deserialize, Serialize};
-use worker_core::app::run_app;
 use worker_core::config::R2Config;
-use worker_core::poller::{ConsumedRecord, PollerConfig};
 use worker_core::r2::build_store;
 
 mod interfaces;
@@ -395,9 +393,31 @@ async fn publish_pages(
             workflow_id: wf_id.clone(),
         });
     }
-    worker_core::avro::produce_avro(&broker, &topic, 0, &avsc, docs)
+    // v2 收网：pages 流 → bronze Delta（pages 表；结构化列——
+    // 检索走 quickwit silver 同步面/表读走 sysdb）
+    let _ = (broker, topic, avsc);
+    if !docs.is_empty() {
+        let cfg = worker_core::config::R2Config::from_env()
+            .map_err(|e| BrowserError::Upload(e.to_string()))?;
+        let wf_id = dbos::workflow_id().unwrap_or_default();
+        let rows: Vec<serde_json::Value> = docs
+            .into_iter()
+            .map(|(k, mut d)| {
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("_batch_id".into(), serde_json::json!(wf_id));
+                    o.insert("_workflow_id".into(), serde_json::json!(wf_id));
+                    o.insert("_source".into(), serde_json::json!("browse"));
+                    let _ = k;
+                }
+                d
+            })
+            .collect();
+        worker_core::lake::commit_layer(
+            "bronze", &cfg, "pages", &wf_id, &wf_id, "browse", "browse-site", &rows, true,
+        )
         .await
-        .map_err(|e| BrowserError::Kafka(e.to_string()))?;
+        .map_err(|e| BrowserError::Io(format!("bronze commit: {e}")))?;
+    }
     Ok(receipts)
 }
 
@@ -443,13 +463,6 @@ fn hex(bytes: &[u8]) -> String {
 // parse + main
 // ---------------------------------------------------------------------------
 
-fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
-    let v = r.value.as_deref().ok_or("record without value")?;
-    let j: BrowseJob =
-        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-    Ok(BatchInput { jobs: vec![j] })
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app::init_logging();
 
@@ -457,39 +470,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app:
     let dbos = DBOS::new(config);
     let _workflow = dbos.register_workflow("browse_site", browse_site)?;
 
-        // v2 收网（架构 review 切序）：QUEUE_EDGE=1 切 DBOS 原生 queue
-        //（无 Kafka 消费）；缺省走 topic poller（对账期双轨）
-        if std::env::var("QUEUE_EDGE").unwrap_or_default() == "1" {
-            return worker_core::app::run_queue_edge(
-                APP_NAME,
-                std::env::var("WORKER_ADMIN_PORT")
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(3005),
-                dbos,
-                "browser",
-                2,
-                None,
-            )
-            .await;
-        }
-
-    let workflow = dbos.register_workflow("browse_site", browse_site)?;
-
-    // 四接口面（owner 定形：MCP=agent / API=DBOS 原生 / CDP=直通 / UI=人看）
+    // v2 收网（bus-retire 第二刀）：queue 边唯一形态。
+    // 四接口面（owner 定形：MCP=agent / CLI=node js CDP / API=control / UI=人看）
     // 挂在 admin 路由旁（extra router）
     let extra = interfaces::router();
-    worker_core::app::run_app_with_router(
+    worker_core::app::run_queue_edge_with_router(
         APP_NAME,
         std::env::var("WORKER_ADMIN_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(3005),
         dbos,
-        workflow,
-        PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
-        ID_PREFIX.to_owned(),
-        parse_record,
+        "browser",
+        2,
         extra,
     )
     .await
