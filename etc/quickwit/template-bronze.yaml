@@ -1,0 +1,33 @@
+version: 0.9
+# Quickwit Index Template(evo-2027-01-02-multi-index-sync 吸收判例):
+# ingest v2 对不存在索引自动建(模板路由)——bronze-* 新表零手工建索引
+template_id: bronze-tables
+description: bronze 表族检索模板(payload 全文+信封血缘)
+index_id_patterns:
+  - bronze-*
+index_root_uri: s3://dbos-app-data/quickwit
+priority: 100
+doc_mapping:
+  mode: dynamic
+  field_mappings:
+    - name: payload
+      type: text
+      tokenizer: default
+    - name: ip
+      type: text
+      tokenizer: raw
+      fast: true
+    - name: port
+      type: u64
+    - name: service_name
+      type: text
+      tokenizer: raw
+      fast: true
+    - name: _batch_id
+      type: text
+      tokenizer: raw
+    - name: _workflow_id
+      type: text
+      tokenizer: raw
+search_settings:
+  default_search_fields: [payload, service_name]
