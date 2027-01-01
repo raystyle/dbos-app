@@ -41,7 +41,7 @@ pub async fn presign_get(
 
 /// 直写对象（content 抓取归档用：探测核抓的页面原文落 R2）。
 pub async fn put_bytes(cfg: &R2Config, key: &str, bytes: Vec<u8>) -> Result<(), anyhow::Error> {
-    use object_store::{ObjectStore, ObjectStoreExt};
+    use object_store::ObjectStoreExt;
     let store = build_store(cfg)?;
     store
         .put(

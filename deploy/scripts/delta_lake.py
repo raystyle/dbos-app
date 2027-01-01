@@ -73,7 +73,17 @@ def main():
     c.add_argument("--source", default="")
     c.add_argument("--source-ref", default="")
     c.add_argument("--schema-version", default="1")
+    r = sub.add_parser("read", help="Delta 表读 → NDJSON 行集（表媒边消费面）")
+    r.add_argument("layer_table", help="层/表名（bronze/scan_results）")
+    r.add_argument("--since-version", type=int, default=None,
+                   help="只读该 Delta 版本之后的提交（水位增量；缺省全量）")
+    r.add_argument("--limit", type=int, default=None,
+                   help="行数帽（缺省不限）")
     args = ap.parse_args()
+
+    if args.cmd == "read":
+        do_read(args)
+        return
 
     layer, _, table = args.layer_table.partition("/")
     if not layer or not table:
@@ -156,6 +166,51 @@ def main():
         "rows": df.height,
         "delta_version": int(out.get_column("_batch_id").len() and 0) or None,
     }))
+
+
+def do_read(args):
+    """Delta 表读 → stdout NDJSON（一列 payload 原样 bronze 形或结构化行）。
+
+    表媒边消费面（v2 dag-edge-scan-quake 判例）：worker-pipe 的 TableRef
+    输入形经此命令拉 Delta 行集，行集 JSON 数组文件给 nu 脚本。
+    --since-version 走 DeltaTable 增量面（水位=已同步版本）。
+    """
+    layer, _, table = args.layer_table.partition("/")
+    if not layer or not table:
+        sys.exit(f"layer_table 形须 layer/table：{args.layer_table}")
+    if layer not in ("bronze", "silver", "gold"):
+        sys.exit(f"未知层 {layer}（bronze/silver/gold）")
+
+    from deltalake import DeltaTable
+
+    opts = storage_options()
+    uri = table_uri(layer, table)
+    dt = DeltaTable(uri, storage_options=opts)
+
+    import polars as pl
+
+    if args.since_version is not None:
+        # 增量：版本之后的新增 parquet 文件并读（不改主路径 schema 仲裁）
+        add_files = [
+            f["path"] for f in dt.get_add_actions(flatten=True).to_pylist()
+            if int(f.get("commit_version", 0)) > args.since_version
+        ]
+        if not add_files:
+            return
+        key = {"AWS_ACCESS_KEY_ID": opts["AWS_ACCESS_KEY_ID"],
+               "AWS_SECRET_ACCESS_KEY": opts["AWS_SECRET_ACCESS_KEY"],
+               "AWS_ENDPOINT_URL": opts["AWS_ENDPOINT_URL"],
+               "AWS_REGION": "auto"}
+        df = pl.read_parquet(
+            [f"s3://{env('R2_BUCKET', 'dbos-app-data')}/{p}" for p in add_files],
+            storage_options=key)
+    else:
+        df = pl.read_delta(uri, storage_options=opts)
+    if args.limit is not None:
+        df = df.head(args.limit)
+    # NDJSON stdout（payload 列 bronze 形保留字符串；结构化行列序列化）
+    for row in df.iter_rows(named=True):
+        print(json.dumps(row, default=str, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -118,8 +118,9 @@ pub async fn commit_layer(
     source: &str,
     source_ref: &str,
     rows: &[serde_json::Value],
-    create_if_missing: bool,
+    create_if_missing: bool, // 留接口兼容：Delta write_delta append 自建表，无需建表门
 ) -> Result<serde_json::Value, String> {
+    let _ = create_if_missing;
     let parquet = if layer == "bronze" {
         rows_to_parquet(rows)?
     } else {

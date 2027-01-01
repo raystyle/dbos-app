@@ -20,21 +20,20 @@
 //!   落盘传入；stdout 须是 JSON：{rows: [...]}（rows 缺省可裸数组/对象）
 
 use dbos::DBOS;
+use std::sync::OnceLock;
+
+/// 下游 enqueue 的 DBOS Client（nameless——进程内直投目标 app 的 queue）。
+/// OnceLock 惰性建：首个 enqueue 门任务触发连接。
+static PIPE_ENQUEUE: OnceLock<dbos::Client> = OnceLock::new();
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 mod nu_embed;
 
 use worker_core::config::R2Config;
-use worker_core::r2::{build_store, put_bytes, sha256_hex};
+use worker_core::r2::{build_store, sha256_hex};
 
 const APP_NAME: &str = "worker-pipe";
-const OUTPUT_TOPIC: &str = "nu-done";
-/// workflow id 前缀（KAFKA_GROUP_ID 消费位锚定旧名 worker-shell 不动——
-/// 改前缀=新 id 序列=历史任务对不上；queue 边侧 id 由 control 派生）
-const ID_PREFIX: &str = "pipe";
-/// 结果批入流阈值：超过即整批走 R2 引用（Kafka 1MiB 帽 - 批头/键余量）
-const INLINE_MAX_BYTES: usize = 900 * 1024;
 /// nu 子进程超时秒
 const NU_TIMEOUT_SECS: u64 = 300;
 
@@ -70,7 +69,7 @@ impl worker_core::retry::TransientError for PipeError {
 // envelope
 // ---------------------------------------------------------------------------
 
-/// 任务信封（topic `shell` 的记录）
+/// 任务信封（queue `pipe` 的记录）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PipeJob {
     /// 白名单脚本文件名（NU_SCRIPT_DIR 下；拒路径分隔符 = 拒穿越）
@@ -97,6 +96,25 @@ struct PipeJob {
     /// bronze 信封 source 列（数据源名，如 http/quake/browse）
     #[serde(default)]
     bronze_source: Option<String>,
+    /// 下游 queue 边（dag-edge-scan-quake 判例 2027-01-01）：脚本产出行 =
+    /// 下游任务行，逐行 enqueue 到目标 DBOS queue（pipe→quake 第二边；
+    /// 行形由脚本契约对下游 BatchInput.jobs 元素负责）
+    #[serde(default)]
+    enqueue: Option<EnqueueSpec>,
+}
+
+/// 下游 enqueue 目标（跨 app queue 边）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EnqueueSpec {
+    /// 目标 queue 名（如 quake）
+    queue: String,
+    /// 目标 app 名（如 worker-quake）
+    app: String,
+    /// 目标 workflow 名（如 fetch_quake）
+    workflow: String,
+    /// 分区键（缺省 = queue 名）
+    #[serde(default)]
+    partition_key: Option<String>,
 }
 
 /// 四形输入（契约：inline 小数据 / r2_refs 大对象引用 / topic_ref 流式边——
@@ -119,6 +137,18 @@ enum InputSpec {
         #[serde(default)]
         limit: Option<i32>,
     },
+    /// Delta 湖表引用（v2 表媒边——dag-edge-scan-quake 判例）：读
+    /// layer/table 行集为单个 JSON 数组文件给脚本
+    TableRef {
+        /// 层/表（如 bronze/scan_results）
+        table: String,
+        /// 只读该 Delta 版本之后的提交（水位增量；缺省全量）
+        #[serde(default)]
+        since_version: Option<i64>,
+        /// 行数帽
+        #[serde(default)]
+        limit: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +156,7 @@ struct BatchInput {
     jobs: Vec<PipeJob>,
 }
 
-/// 回执（shell-done topic JSON）
+/// 回执（queue pipe workflow output JSON）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PipeReceipt {
     job_id: String,
@@ -135,7 +165,7 @@ struct PipeReceipt {
     script_sha256: String,
     /// 结果行数（inline 直入流的行数）
     rows: usize,
-    /// 输入形：inline | r2_refs
+    /// 输入形：inline | r2_refs | table_ref
     input_kind: String,
     /// 结果走 R2 引用时的对象键（None = 行直接入流）
     r2_ref: Option<String>,
@@ -150,16 +180,11 @@ struct PipeReceipt {
     /// gold 落湖回执（聚合行；None = 未走 gold 门）
     #[serde(default)]
     gold_commit: Option<serde_json::Value>,
+    /// 下游 enqueue 回执（queue 边；None = 无下游门）
+    #[serde(default)]
+    enqueued: Option<serde_json::Value>,
     workflow_id: String,
     duration_secs: u64,
-}
-
-/// 一步的小统计（step 输出不背原始行判例）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ExecStat {
-    rows: usize,
-    /// 结果批字节量（决定直入流还是 R2 引用）
-    batch_bytes: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -198,7 +223,7 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
 
         // step 2: nu 执行——行体直接走 step 输出（DBOS 判例：恢复时只
         // 重跑未完成 step，跨 step 传值必须自包含可序列化）
-        let (rows, batch_bytes) = {
+        let rows_for_downstream = {
             let paths0 = paths.clone();
             let (sp, jd, wf) = (script_path.clone(), job_id.clone(), wf_id.clone());
             let params = job.params.clone();
@@ -215,6 +240,8 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                 )
             .await?
         };
+        let (rows, batch_bytes) = rows_for_downstream;
+        let rows_for_downstream = rows.clone();
 
         // step 3: 结果入流 + 回执（大对象 R2 引用判例）；bronze_table
         // 门（v2 第③步）：行集走 bronze 直写湖写链替代 Kafka 流边；
@@ -235,6 +262,7 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                 job.silver_table.clone(),
                 job.gold_table.clone(),
             );
+            let enq = job.enqueue.clone();
             let dur = started.elapsed().as_secs();
             dbos::step_with::<PipeReceipt, PipeError, _, _>(
                 &format!("shell_publish_{ji}"),
@@ -245,8 +273,9 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                         output_topic.clone(), wf.clone(), jid.clone(), dur,
                     );
                     let (bt, bs, st, gt) = (bt.clone(), bs.clone(), st.clone(), gt.clone());
+                    let enq = enq.clone();
                     async move {
-                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs, st, gt)
+                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs, st, gt, enq)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -254,6 +283,44 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                 )
             .await?
         };
+
+        // 下游 queue 边（dag-edge-scan-quake 判例）：脚本产出行 = 下游
+        // 任务行，逐行 enqueue 到目标 app 的 queue。在 workflow 体、
+        // step 外做（判例：step 内 start 被 InsideStep 拒绝；enqueue 在
+        // workflow 上下文里是父的检查点——重放拿到同 handle 不重复投）。
+        // 每行一个 step：单行投递是原子检查点，失败行不牵连整批
+        if let Some(spec) = job.enqueue.as_ref() {
+            for (ri, row) in rows_for_downstream.iter().enumerate() {
+                let child_id = format!("{}-e{ri}", receipt.job_id);
+                dbos::step::<(), PipeError, _, _>(
+                    &format!("shell_enqueue_{ji}_{ri}"),
+                    move || {
+                        let (spec, row) = (spec.clone(), row.clone());
+                        let cid = child_id.clone();
+                        async move {
+                            let mut opts = dbos::EnqueueOptions::new(&spec.queue);
+                            opts.workflow_id = Some(cid.as_str());
+                            opts.partition_key = Some(
+                                spec.partition_key.as_deref().unwrap_or(&spec.queue),
+                            );
+                            opts.app_name = Some(&spec.app);
+                            PIPE_ENQUEUE
+                                .get_or_init(|| unreachable!("PIPE_ENQUEUE 在 main 初始化"))
+                                .enqueue_with::<serde_json::Value, serde_json::Value, dbos::sysdb::Error>(
+                                    dbos::sysdb::types::QualifiedWorkflowName::new(&spec.workflow),
+                                    serde_json::json!({"jobs": [row]}),
+                                    opts,
+                                )
+                                .await
+                                .map_err(|e| PipeError::Io(format!("enqueue: {e}")))?;
+                            Ok(())
+                        }
+                    },
+                )
+                .await?;
+            }
+        }
+
         all.push(receipt);
     }
     Ok(all)
@@ -331,11 +398,63 @@ async fn fetch_inputs(job: PipeJob, job_id: String) -> Result<(Vec<PathBuf>, Str
         }
         InputSpec::TopicRef { topic, .. } => {
             // v2 收网：topic_ref 输入退役（Kafka 边已收）——层间数据走
-            // bronze/silver Delta 表（未来 TableRef 输入形，随用随加）
+            // bronze/silver Delta 表（TableRef 输入形）
             let _ = topic;
             return Err(PipeError::Io(
-                "topic_ref 输入已随 Kafka 收网退役；层间数据用 r2_refs 或 bronze/silver Delta 表".into(),
+                "topic_ref 输入已随 Kafka 收网退役；层间数据用 r2_refs 或 TableRef（Delta 表）".into(),
             ));
+        }
+        InputSpec::TableRef { table, since_version, limit } => {
+            // v2 表媒边（dag-edge-scan-quake 判例）：delta_lake.py read
+            // 子命令拉 Delta 行集 → JSON 数组文件（同 inline 契约：
+            // 单文件进 job inputs，脚本 open 该文件）
+            let (endpoint, bucket) = {
+                let cfg = R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
+                (cfg.endpoint(), cfg.bucket)
+            };
+            let script = std::env::var("DELTA_LAKE_SCRIPT")
+                .unwrap_or_else(|_| "/scripts/delta_lake.py".into());
+            let mut args: Vec<String> = vec!["read".into(), table.clone()];
+            if let Some(v) = since_version {
+                args.push("--since-version".into());
+                args.push(v.to_string());
+            }
+            if let Some(l) = limit {
+                args.push("--limit".into());
+                args.push(l.to_string());
+            }
+            let out = tokio::process::Command::new("uv")
+                .arg("run").arg(&script)
+                .args(&args)
+                .env("R2_ACCOUNT_ID", std::env::var("R2_ACCOUNT_ID").unwrap_or_default())
+                .env("R2_BUCKET", &bucket)
+                .env("R2_ACCESS_KEY_ID", std::env::var("R2_ACCESS_KEY_ID").unwrap_or_default())
+                .env("R2_SECRET_ACCESS_KEY", std::env::var("R2_SECRET_ACCESS_KEY").unwrap_or_default())
+                .env("AWS_ENDPOINT", &endpoint)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|e| PipeError::Io(format!("spawn uv read: {e}")))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(PipeError::Io(format!(
+                    "delta read {table}: {}",
+                    stderr.chars().take(500).collect::<String>()
+                )));
+            }
+            // NDJSON → JSON 数组文件（脚本契约：单文件 = 行集数组）
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let rows: Vec<serde_json::Value> = stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .map_err(|e| PipeError::Io(format!("NDJSON 行解析: {e}")))?;
+            let p = tmp.join("input-0000.json");
+            tokio::fs::write(&p, serde_json::to_vec(&rows).unwrap())
+                .await
+                .map_err(|e| PipeError::Io(e.to_string()))?;
+            Ok((vec![p], "table_ref".into()))
         }
     }
 }
@@ -470,6 +589,7 @@ async fn publish_results(
     bronze_source: String,
     silver_table: Option<String>,
     gold_table: Option<String>,
+    enqueue: Option<EnqueueSpec>,
 ) -> Result<PipeReceipt, PipeError> {
     // bronze 直写优先（湖链）：空批跳（bronze_lake empty_batch 语义一致）
     let mut bronze_commit = None;
@@ -543,12 +663,21 @@ async fn publish_results(
         }
     }
 
-    let mut r2_ref = None;
+    let r2_ref = None;
     // v2 收网：output_topic 流边退役（Kafka 收网）——产出面=
-    // bronze/silver/gold Delta（bronze_table/silver_table/gold_table 门）；
-    // 大对象仍走 R2 引用（put_bytes 语义不变，未来 TableRef 输入形）。
+    // bronze/silver/gold Delta（bronze_table/silver_table/gold_table 门）+
+    // 下游 queue 边（enqueue 门）；大对象仍走 R2 引用。
     let _ = (batch_bytes, output_topic.clone());
     let n_rows = rows.len();
+
+    // 下游门回执（实际 enqueue 由 run_pipe 主循环 step 外做——判例见
+    // run_pipe 尾部注释；此处只记意图与目标）
+    let enqueued = enqueue.as_ref().map(|spec| {
+        serde_json::json!({
+            "queue": spec.queue, "app": spec.app, "workflow": spec.workflow,
+            "rows": n_rows,
+        })
+    });
 
     let receipt = PipeReceipt {
         job_id: job_id.clone(),
@@ -561,6 +690,7 @@ async fn publish_results(
         bronze_commit,
         silver_commit,
         gold_commit,
+        enqueued,
         workflow_id: wf_id,
         duration_secs,
     };
@@ -578,7 +708,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = worker_core::app::worker_config(APP_NAME);
     let dbos = DBOS::new(config);
-    let workflow = dbos.register_workflow("run_pipe", run_pipe)?;
+    let _workflow = dbos.register_workflow("run_pipe", run_pipe)?;
+
+    // 下游 enqueue 面（dag-edge-scan-quake）：nameless Client 直投目标
+    // app 的 queue（control enqueue_queue 同形——三界面同 core 判例）
+    {
+        let rt = tokio::runtime::Handle::current();
+        let _ = rt;
+        tokio::task::spawn(async {
+            if let Ok(client) = dbos::Client::connect(dbos::ClientConfig {
+                app_name: None,
+                ..dbos::ClientConfig::from_env()
+            })
+            .await
+            {
+                let _ = PIPE_ENQUEUE.set(client);
+                tracing::info!("pipe enqueue client 就绪");
+            } else {
+                tracing::warn!("pipe enqueue client 连接失败（下游 enqueue 门任务将失败）");
+            }
+        });
+    }
 
     // v2 queue 边试点（dbos-native-v2 裁决，2027-01-01）：nu 任务双轨——
     // QUEUE_EDGE=1 时走 DBOS 原生 queue（无 Kafka 依赖），control 的
@@ -721,6 +871,7 @@ mod tests {
             bronze_commit: None,
             silver_commit: None,
             gold_commit: None,
+            enqueued: None,
             workflow_id: "w".into(),
             duration_secs: 4,
         };

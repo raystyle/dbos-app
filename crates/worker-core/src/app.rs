@@ -6,10 +6,8 @@
 
 use std::net::SocketAddr;
 
-use dbos::{DBOS, WorkflowRef};
-use serde::de::DeserializeOwned;
+use dbos::DBOS;
 use serde::Deserialize;
-use serde::Serialize;
 
 
 #[derive(Deserialize)]

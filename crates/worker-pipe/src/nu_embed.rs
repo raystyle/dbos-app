@@ -44,7 +44,7 @@ fn build_engine() -> Result<EngineState, String> {
     use nu_command::{
         All, Each, First, FromJson, Get, Items, Last, Length, MathSum, Parse,
         Reduce, Sort, ToJson, ToText, Uniq, Upsert, Where, Wrap,
-        IntoInt, IntoString,
+        IntoInt, IntoString, Seq, Skip, Take, SplitRow,
         Path as PathCmd, PathBasename, Str as StrCmd, StrJoin, StrLength, StrReplace,
         StrContains, StrStartsWith, StrTrim,
     };
@@ -89,6 +89,13 @@ fn build_engine() -> Result<EngineState, String> {
         ws.add_decl(Box::new(IntoInt));
         ws.add_decl(Box::new(IntoString));
         ws.add_decl(Box::new(ToText));
+        // 批切族（dag-edge-scan-quake 判例 2027-01-01）：seq 序号 +
+        // skip/take 分页——100 IP/批 quake 圈定任务的切片面
+        ws.add_decl(Box::new(Seq));
+        ws.add_decl(Box::new(Skip));
+        ws.add_decl(Box::new(Take));
+        // split row（IP 四段切——0.101 str split 子命令形是 split row）
+        ws.add_decl(Box::new(SplitRow));
         // 自定义 Rust 命令面：job（typed manifest）+ open（白名单读）
         ws.add_decl(Box::new(JobCommand));
         ws.add_decl(Box::new(OpenCommand));
