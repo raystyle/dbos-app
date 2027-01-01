@@ -1,6 +1,6 @@
 [package]
-name = "worker-shell"
-description = "nushell 结构化数据操作 worker：git 白名单脚本（deploy/scripts/nu/）+ envelope 三形输入（inline/R2 refs）+ hash 血缘 + 大对象 R2 引用 + 结果入流（Nisshi→Basin）"
+name = "worker-pipe"
+description = "数据管道 worker（原 worker-shell 更名，owner 裁定 2027-01-01）：nu 白名单脚本清洗/聚合 + envelope 三形输入 + hash 血缘 + 大对象 R2 引用 + bronze 直写湖链 + 结果入流"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,5 +21,9 @@ nu-cmd-lang = { version = "=0.101.0", default-features = false }
 nu-command = { version = "=0.101.0", default-features = false }
 
 [[bin]]
-name = "worker-shell"
+name = "worker-pipe"
 path = "src/main.rs"
+
+[lib]
+name = "worker_pipe_lib"
+path = "src/lib.rs"

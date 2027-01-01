@@ -1,4 +1,4 @@
-# worker-shell 白名单脚本：DAG 首边——port-results(open) → scan 目标聚合
+# worker-pipe 白名单脚本：DAG 首边——port-results(open) → scan 目标聚合
 # 契约：`nu port-open-to-scan.nu <job.json>`
 # 输入（topic_ref 形）：input-0000.json = port-results 行集
 #   [{host, port, state, banner, ...}]

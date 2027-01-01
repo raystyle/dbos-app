@@ -11,7 +11,7 @@ COPY --from=ghcr.io/astral-sh/uv:python3.12-bookworm /usr/local/bin/uv /usr/loca
 COPY --from=ghcr.io/astral-sh/uv:python3.12-bookworm /usr/local/bin/uvx /usr/local/bin/uvx
 # nushell 清洗引擎（windmill 同款 COPY --from 单二进制）
 COPY --from=ghcr.io/nushell/nushell:0.101.0-bookworm /usr/bin/nu /usr/local/bin/nu
-# bronze 湖写脚本（worker-shell 调用面：BRONZE_LAKE_SCRIPT 缺省 /scripts/bronze_lake.py）
+# bronze 湖写脚本（worker-pipe 调用面：BRONZE_LAKE_SCRIPT 缺省 /scripts/bronze_lake.py）
 COPY deploy/scripts/bronze_lake.py /scripts/bronze_lake.py
 COPY bins/ /usr/local/bin/
 # 运行时约定：DBOS__VMID 必设（compose）、RUST_LOG=info

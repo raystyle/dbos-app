@@ -141,7 +141,7 @@ services:
     deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
 
   # worker-cleaner 已退役（owner 裁定 2027-01-01）：结构化清洗职责由
-  # worker-shell（nu 脚本白名单 + html-to-text.nu 判例）承担。
+  # worker-pipe（nu 脚本白名单 + html-to-text.nu 判例）承担。
   # 历史服务块见 git log；crates/worker-cleaner 留档不再部署。
 
   # quickwit 就绪探针（docker-compose-modern-practices 裁定②）：
@@ -283,20 +283,24 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
-  worker-shell:
+  worker-pipe:
     image: dbos-app-workers:latest
-    container_name: dbos-worker-shell
+    container_name: dbos-worker-pipe
     restart: unless-stopped
-    entrypoint: ["worker-shell"]
+    entrypoint: ["worker-pipe"]
     environment:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
-      DBOS__VMID: pi-worker-shell-1
+      DBOS__VMID: pi-worker-pipe-1
+      # 消费组锚定旧名（owner 裁定 2027-01-01 更名 worker-shell→worker-pipe）：
+      # 换组 = earliest 重吃 nu topic 全量历史 = 全部管道任务重执行；
+      # 组不动则消费位与 per-message workflow id 双连续
+      KAFKA_GROUP_ID: worker-shell
       KAFKA_BROKER_URL: tcp://nisshi:9092
       KAFKA_BOOTSTRAP: nisshi:9092
       WORKER_ADMIN_PORT: "3009"
       # v2 queue 边试点灰度门（dbos-native-v2 裁决 2027-01-01）：
-      # =1 时 worker-shell 切 DBOS 原生 queue（register_queue "nu"，
+      # =1 时 worker-pipe 切 DBOS 原生 queue（register_queue "nu"，
       # 无 Kafka 消费）；缺省走 topic poller 双轨保留，对账期后收网
       QUEUE_EDGE: "1"
       # R2 引用道（大对象输入/输出）+ 结果落位
@@ -330,7 +334,7 @@ services:
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       CONTROL_HTTP_PORT: "8800"
       # v2 queue 边试点灰度门：=1 时 submit_shell 直 enqueue DBOS queue
-      # （跳过 Kafka produce）；与 worker-shell 的 QUEUE_EDGE 配对
+      # （跳过 Kafka produce）；与 worker-pipe 的 QUEUE_EDGE 配对
       QUEUE_EDGE_SUBMIT: "1"
       CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
       # 公共桶 r2.dev 基址（share 端点公共直链用）
@@ -348,7 +352,7 @@ services:
          {"app":"worker-http","admin_url":"http://worker-http:3006"},
          {"app":"worker-port","admin_url":"http://worker-port:3007"},
          {"app":"worker-quake","admin_url":"http://worker-quake:3008"},
-         {"app":"worker-shell","admin_url":"http://worker-shell:3009"}]
+         {"app":"worker-pipe","admin_url":"http://worker-pipe:3009"}]
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}

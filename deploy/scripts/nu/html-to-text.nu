@@ -1,4 +1,4 @@
-# worker-shell 白名单脚本：html → {title, text} 行（cleaner 清洗任务迁移形）
+# worker-pipe 白名单脚本：html → {title, text} 行（cleaner 清洗任务迁移形）
 # 契约：`nu html-to-text.nu <job.json>`，job = {job_id, workflow_id, inputs: [path...], params}
 # 产出：{rows: [{source, title, text, chars}...]}——每输入文件一行
 # 判例（cleaner 继承）：nu-lint auto-fix 会剥正则引号成裸词——质量门只跑 check

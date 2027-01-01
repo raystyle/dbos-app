@@ -61,7 +61,7 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/scan/jobs", post(submit_scan))
         .route("/api/v1/quake/jobs", post(submit_quake))
         .route("/api/v1/browse/jobs", post(submit_browse))
-        .route("/api/v1/shell/jobs", post(submit_shell))
+        .route("/api/v1/pipe/jobs", post(submit_pipe))
         .route("/api/v1/scan/results", get(scan_results))
         .route("/api/v1/scan/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
@@ -376,9 +376,9 @@ async fn submit_browse(
     })))
 }
 
-/// 投递 shell 任务（nushell 结构化数据操作；worker-shell 消费）
+/// 投递管道任务（nu 白名单脚本清洗/聚合；worker-pipe 消费，原 shell/jobs 更名 owner 裁定 2027-01-01）
 #[derive(Deserialize)]
-struct ShellSubmitReq {
+struct PipeSubmitReq {
     /// 白名单脚本名（deploy/scripts/nu/ 下）
     script: String,
     /// inline 单文档 或 r2_refs 对象引用
@@ -397,9 +397,9 @@ struct ShellSubmitReq {
     bronze_source: Option<String>,
 }
 
-async fn submit_shell(
+async fn submit_pipe(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ShellSubmitReq>,
+    Json(req): Json<PipeSubmitReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     if req.script.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "script 空".into()));
@@ -425,19 +425,19 @@ async fn submit_shell(
         }
     }
     // v2 queue 边（dbos-native-v2 裁决）：QUEUE_EDGE_SUBMIT=1 时跳过 Kafka,
-    // 经 DBOS Client 直 enqueue worker-shell 的 nu 队列——历史幂等挂
+    // 经 DBOS Client 直 enqueue worker-pipe 的 nu 队列——历史幂等挂
     // workflow_id(确定性,含 SUCCESS/ERROR 终态复用),不挂 deduplication_id
     // (仅活跃态);分区键=script(同脚本串行,异脚本并发)。
     if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-        let wf_id = format!("shell:nu:queue:{}", _now_millis());
-        let mut opts = dbos::EnqueueOptions::new("nu");
+        let wf_id = format!("pipe:nu:queue:{}", _now_millis());
+        let mut opts = dbos::EnqueueOptions::new("pipe");
         opts.workflow_id = Some(wf_id.as_str());
         opts.partition_key = Some(req.script.as_str());
-        opts.app_name = Some("worker-shell");
+        opts.app_name = Some("worker-pipe");
         state
             .client
             .enqueue_with::<serde_json::Value, serde_json::Value, dbos::sysdb::Error>(
-                dbos::sysdb::types::QualifiedWorkflowName::new("run_shell"),
+                dbos::sysdb::types::QualifiedWorkflowName::new("run_pipe"),
                 serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
                 opts,
             )
@@ -460,7 +460,7 @@ async fn submit_shell(
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("shell:nu:0:worker-shell:{o}"));
+    let hint = offset.map(|o| format!("pipe:nu:0:worker-pipe:{o}"));
     Ok(Json(json!({
         "submitted": true,
         "script": req.script,

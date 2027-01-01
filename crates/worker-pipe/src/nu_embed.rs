@@ -42,8 +42,9 @@ fn build_engine() -> Result<EngineState, String> {
     // conversions/path 模块无 os 门——uu_*/uucore 镜像污染与网络栈全数
     // 不进构建；filesystem 的 open 由自研 OpenCommand 替位）
     use nu_command::{
-        Each, First, Get, Length, Parse, ToJson, Wrap,
-        Path as PathCmd, PathBasename, Str as StrCmd, StrLength, StrReplace, StrTrim,
+        Each, First, FromJson, Get, Length, Parse, ToJson, Upsert, Where, Wrap,
+        Path as PathCmd, PathBasename, Str as StrCmd, StrJoin, StrLength, StrReplace,
+        StrStartsWith, StrTrim,
     };
     let delta = {
         let mut ws = StateWorkingSet::new(&engine);
@@ -65,6 +66,13 @@ fn build_engine() -> Result<EngineState, String> {
         ws.add_decl(Box::new(PathBasename));
         // 序列化出口
         ws.add_decl(Box::new(ToJson));
+        // silver 质量门族（worker-pipe 更名判例 2027-01-01）：where 行过滤 +
+        // from json payload 展开 + upsert 血缘信封 + str join/starts-with 断言
+        ws.add_decl(Box::new(Where));
+        ws.add_decl(Box::new(FromJson));
+        ws.add_decl(Box::new(Upsert));
+        ws.add_decl(Box::new(StrJoin));
+        ws.add_decl(Box::new(StrStartsWith));
         // 自定义 Rust 命令面：job（typed manifest）+ open（白名单读）
         ws.add_decl(Box::new(JobCommand));
         ws.add_decl(Box::new(OpenCommand));
@@ -92,10 +100,10 @@ impl nu_protocol::engine::Command for JobCommand {
     }
     fn signature(&self) -> nu_protocol::Signature {
         nu_protocol::Signature::build(self.name())
-            .category(nu_protocol::Category::Custom("worker-shell".into()))
+            .category(nu_protocol::Category::Custom("worker-pipe".into()))
     }
     fn description(&self) -> &str {
-        "worker-shell 注入的 job manifest（job_id/workflow_id/inputs/params）"
+        "worker-pipe 注入的 job manifest（job_id/workflow_id/inputs/params）"
     }
     fn run(
         &self,
@@ -110,7 +118,7 @@ impl nu_protocol::engine::Command for JobCommand {
             .map(|v| PipelineData::Value(v, None))
             .ok_or_else(|| nu_protocol::ShellError::GenericError {
                 error: "job 未注入".into(),
-                msg: "内嵌引擎仅在 worker-shell 任务上下文中注入 $env.JOB".into(),
+                msg: "内嵌引擎仅在 worker-pipe 任务上下文中注入 $env.JOB".into(),
                 span: Some(Span::unknown()),
                 help: Some("旧脚本形继续用 open $job_path".into()),
                 inner: vec![],
@@ -144,7 +152,7 @@ impl nu_protocol::engine::Command for OpenCommand {
             .category(nu_protocol::Category::FileSystem)
     }
     fn description(&self) -> &str {
-        "worker-shell 沙盒 open：JSON 探测回退文本（--raw 直读字符串）"
+        "worker-pipe 沙盒 open：JSON 探测回退文本（--raw 直读字符串）"
     }
     fn run(
         &self,
