@@ -9064,21 +9064,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "worker-quickstats"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dotenvy",
- "futures",
- "object_store 0.14.3",
- "polars",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "worker-core",
-]
-
-[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

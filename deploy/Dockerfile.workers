@@ -4,9 +4,10 @@
 # 导出传输（无 registry）：
 #   docker save dbos-app-workers:0.6.0 | gzip | ssh ubuntu@pi-server 'gunzip | docker load'
 #
-# v2 收网（2027-01-01）：worker-cleaner/metrics/indexer 已退役——
+# v2 收网（2027-01-01）：worker-cleaner/metrics/indexer/quickstats 已退役——
 # cleaner→worker-pipe（nu 白名单）、metrics→OTel（worker-core telemetry
-# OTLP 直推 OpenObserve，全 worker 内建）、indexer→silver_sync 表媒边。
+# OTLP 直推 OpenObserve，全 worker 内建）、indexer→silver_sync 表媒边、
+# quickstats→冒烟工具退役（R2+Polars 路径已由产线 worker 常态验证）。
 # 六 worker = pipe/quake/port/http/browser/downloader。
 FROM rust:1.101-trixie AS builder
 WORKDIR /app
@@ -20,12 +21,11 @@ COPY crates/worker-port/Cargo.toml crates/worker-port/Cargo.toml
 COPY crates/worker-http/Cargo.toml crates/worker-http/Cargo.toml
 COPY crates/worker-browser/Cargo.toml crates/worker-browser/Cargo.toml
 COPY crates/worker-downloader/Cargo.toml crates/worker-downloader/Cargo.toml
-COPY crates/worker-quickstats/Cargo.toml crates/worker-quickstats/Cargo.toml
 COPY crates/control/Cargo.toml crates/control/Cargo.toml
 # 占位 src 让依赖层可独立编译（真实 src 下一步覆盖）
 RUN --mount=type=cache,target=/app/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    mkdir -p crates/worker-core/src crates/worker-pipe/src crates/worker-quake/src crates/worker-port/src crates/worker-http/src crates/worker-browser/src crates/worker-downloader/src crates/worker-quickstats/src crates/control/src \
+    mkdir -p crates/worker-core/src crates/worker-pipe/src crates/worker-quake/src crates/worker-port/src crates/worker-http/src crates/worker-browser/src crates/worker-downloader/src crates/control/src \
  && echo 'pub fn _placeholder() {}' > crates/worker-core/src/lib.rs \
  && echo 'fn main() {}' > crates/worker-pipe/src/main.rs \
  && echo 'fn main() {}' > crates/worker-quake/src/main.rs \
@@ -33,16 +33,15 @@ RUN --mount=type=cache,target=/app/target \
  && echo 'fn main() {}' > crates/worker-http/src/main.rs \
  && echo 'fn main() {}' > crates/worker-browser/src/main.rs \
  && echo 'fn main() {}' > crates/worker-downloader/src/main.rs \
- && echo 'fn main() {}' > crates/worker-quickstats/src/main.rs \
  && echo 'fn main() {}' > crates/control/src/main.rs \
- && cargo build --release -p worker-pipe -p worker-quake -p worker-port -p worker-http -p worker-browser -p worker-downloader -p worker-quickstats -p control 2>/dev/null || true
+ && cargo build --release -p worker-pipe -p worker-quake -p worker-port -p worker-http -p worker-browser -p worker-downloader -p control 2>/dev/null || true
 
 COPY crates ./crates
 RUN --mount=type=cache,target=/app/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    touch crates/worker-core/src/lib.rs crates/worker-pipe/src/main.rs crates/worker-quake/src/main.rs crates/worker-port/src/main.rs crates/worker-http/src/main.rs crates/worker-browser/src/main.rs crates/worker-downloader/src/main.rs crates/worker-quickstats/src/main.rs crates/control/src/main.rs \
- && cargo build --release -p worker-pipe -p worker-quake -p worker-port -p worker-http -p worker-browser -p worker-downloader -p worker-quickstats -p control \
- && mkdir -p /bins && cp target/release/worker-pipe target/release/worker-quake target/release/worker-port target/release/worker-http target/release/worker-browser target/release/worker-downloader target/release/worker-quickstats target/release/control /bins/
+    touch crates/worker-core/src/lib.rs crates/worker-pipe/src/main.rs crates/worker-quake/src/main.rs crates/worker-port/src/main.rs crates/worker-http/src/main.rs crates/worker-browser/src/main.rs crates/worker-downloader/src/main.rs crates/control/src/main.rs \
+ && cargo build --release -p worker-pipe -p worker-quake -p worker-port -p worker-http -p worker-browser -p worker-downloader -p control \
+ && mkdir -p /bins && cp target/release/worker-pipe target/release/worker-quake target/release/worker-port target/release/worker-http target/release/worker-browser target/release/worker-downloader target/release/control /bins/
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -54,7 +53,6 @@ COPY --from=builder /bins/worker-port /usr/local/bin/worker-port
 COPY --from=builder /bins/worker-http /usr/local/bin/worker-http
 COPY --from=builder /bins/worker-browser /usr/local/bin/worker-browser
 COPY --from=builder /bins/worker-downloader /usr/local/bin/worker-downloader
-COPY --from=builder /bins/worker-quickstats /usr/local/bin/worker-quickstats
 COPY --from=builder /bins/control /usr/local/bin/control
 # 运行时约定（.research 裁定）：DBOS__VMID 必设（防 local 撞名）、POLARS_MAX_THREADS=4、
 # mem_limit 由 compose 管、RUST_LOG=info
