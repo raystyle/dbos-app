@@ -395,6 +395,9 @@ struct PipeSubmitReq {
     /// silver 落湖目标表（v2 第④步：质量门好行入 silver 层）
     #[serde(default)]
     silver_table: Option<String>,
+    /// gold 落湖目标表（v2 第④步：聚合行入 gold 层）
+    #[serde(default)]
+    gold_table: Option<String>,
     /// bronze 信封 source 列（缺省=脚本名）
     #[serde(default)]
     bronze_source: Option<String>,
@@ -429,6 +432,9 @@ async fn submit_pipe(
     }
     if let Some(t) = req.silver_table.filter(|t| !t.trim().is_empty()) {
         m.insert("silver_table".into(), json!(t));
+    }
+    if let Some(t) = req.gold_table.filter(|t| !t.trim().is_empty()) {
+        m.insert("gold_table".into(), json!(t));
     }
     // v2 queue 边（dbos-native-v2 裁决）：QUEUE_EDGE_SUBMIT=1 时跳过 Kafka,
     // 经 DBOS Client 直 enqueue worker-pipe 的 nu 队列——历史幂等挂

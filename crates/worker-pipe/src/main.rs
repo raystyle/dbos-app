@@ -95,6 +95,9 @@ struct PipeJob {
     /// rejected 行不落层，进回执计数）
     #[serde(default)]
     silver_table: Option<String>,
+    /// gold 落湖目标表（v2 第④步：聚合行入 gold 层——gold-aggregate 产出）
+    #[serde(default)]
+    gold_table: Option<String>,
     /// bronze 信封 source 列（数据源名，如 http/quake/browse）
     #[serde(default)]
     bronze_source: Option<String>,
@@ -148,6 +151,9 @@ struct PipeReceipt {
     /// silver 落湖回执（质量门好行；None = 未走 silver 门）
     #[serde(default)]
     silver_commit: Option<serde_json::Value>,
+    /// gold 落湖回执（聚合行；None = 未走 gold 门）
+    #[serde(default)]
+    gold_commit: Option<serde_json::Value>,
     workflow_id: String,
     duration_secs: u64,
 }
@@ -220,12 +226,13 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                 job.output.clone(),
                 wf_id.clone(),
             );
-            let (jid, ik, bt, bs, st) = (
+            let (jid, ik, bt, bs, st, gt) = (
                 job_id.clone(),
                 input_kind.clone(),
                 job.bronze_table.clone(),
                 job.bronze_source.clone().unwrap_or_else(|| job.script.clone()),
                 job.silver_table.clone(),
+                job.gold_table.clone(),
             );
             let dur = started.elapsed().as_secs();
             dbos::step_with::<PipeReceipt, PipeError, _, _>(
@@ -236,9 +243,9 @@ async fn run_pipe(input: BatchInput) -> dbos::Result<Vec<PipeReceipt>, PipeError
                         rows.clone(), batch_bytes, ik.clone(), script.clone(), sha.clone(),
                         output_topic.clone(), wf.clone(), jid.clone(), dur,
                     );
-                    let (bt, bs, st) = (bt.clone(), bs.clone(), st.clone());
+                    let (bt, bs, st, gt) = (bt.clone(), bs.clone(), st.clone(), gt.clone());
                     async move {
-                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs, st)
+                        publish_results(r, bb, ik, sc, sh, ot, wf, jd, d, bt, bs, st, gt)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -484,6 +491,7 @@ async fn publish_results(
     bronze_table: Option<String>,
     bronze_source: String,
     silver_table: Option<String>,
+    gold_table: Option<String>,
 ) -> Result<PipeReceipt, PipeError> {
     let broker = std::env::var("KAFKA_BROKER_URL")
         .unwrap_or_else(|_| "tcp://nisshi:9092".into());
@@ -534,6 +542,29 @@ async fn publish_results(
             .await
             .map_err(|e| PipeError::Upload(format!("silver commit: {e}")))?;
             silver_commit = Some(receipt);
+        }
+    }
+
+    // gold 落湖门（v2 第④步）：聚合行入 gold 层（gold-aggregate 产出——
+    // 纯函数 F(输入, params) 的落库面；重建 diff=0 验收基础）
+    let mut gold_commit = None;
+    if let Some(table) = &gold_table {
+        if !rows.is_empty() {
+            let cfg = R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
+            let receipt = worker_core::bronze::commit_layer(
+                "gold",
+                &cfg,
+                table,
+                &job_id,
+                &wf_id,
+                &bronze_source,
+                &script,
+                &rows,
+                true,
+            )
+            .await
+            .map_err(|e| PipeError::Upload(format!("gold commit: {e}")))?;
+            gold_commit = Some(receipt);
         }
     }
 
@@ -602,6 +633,7 @@ async fn publish_results(
         output_topic,
         bronze_commit,
         silver_commit,
+        gold_commit,
         workflow_id: wf_id,
         duration_secs,
     };
@@ -753,6 +785,7 @@ mod tests {
             output_topic: Some("pages".into()),
             bronze_commit: None,
             silver_commit: None,
+            gold_commit: None,
             workflow_id: "w".into(),
             duration_secs: 4,
         };

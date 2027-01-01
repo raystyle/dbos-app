@@ -42,7 +42,9 @@ fn build_engine() -> Result<EngineState, String> {
     // conversions/path 模块无 os 门——uu_*/uucore 镜像污染与网络栈全数
     // 不进构建；filesystem 的 open 由自研 OpenCommand 替位）
     use nu_command::{
-        Each, First, FromJson, Get, Length, Parse, ToJson, Upsert, Where, Wrap,
+        Each, First, FromJson, Get, Items, Last, Length, MathSum, Parse, Reduce, Sort,
+        ToJson, ToText, Uniq, Upsert, Where, Wrap,
+        IntoInt, IntoString,
         Path as PathCmd, PathBasename, Str as StrCmd, StrJoin, StrLength, StrReplace,
         StrStartsWith, StrTrim,
     };
@@ -73,6 +75,18 @@ fn build_engine() -> Result<EngineState, String> {
         ws.add_decl(Box::new(Upsert));
         ws.add_decl(Box::new(StrJoin));
         ws.add_decl(Box::new(StrStartsWith));
+        // gold 聚合族（v2-gold-pipeline 判例 2027-01-01）：reduce 折叠 +
+        // items 聚合声明遍历 + sort/min/max + math sum + uniq + into
+        // int/string + to text（0.101 无 get -o，方言判例见脚本注释）
+        ws.add_decl(Box::new(Reduce));
+        ws.add_decl(Box::new(Last));
+        ws.add_decl(Box::new(Items));
+        ws.add_decl(Box::new(Sort));
+        ws.add_decl(Box::new(MathSum));
+        ws.add_decl(Box::new(Uniq));
+        ws.add_decl(Box::new(IntoInt));
+        ws.add_decl(Box::new(IntoString));
+        ws.add_decl(Box::new(ToText));
         // 自定义 Rust 命令面：job（typed manifest）+ open（白名单读）
         ws.add_decl(Box::new(JobCommand));
         ws.add_decl(Box::new(OpenCommand));
