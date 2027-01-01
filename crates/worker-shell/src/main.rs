@@ -19,6 +19,9 @@
 use dbos::DBOS;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+mod nu_embed;
+
 use worker_core::app::run_app;
 use worker_core::config::R2Config;
 use worker_core::poller::{ConsumedRecord, PollerConfig};
@@ -334,14 +337,12 @@ fn tmp_dir(job_id: &str) -> Result<PathBuf, ShellError> {
 // 执行面
 // ---------------------------------------------------------------------------
 
-/// nu 执行器边界（v1 = 子进程；v2 升级位 = 内嵌引擎）。
+/// nu 执行器边界（v2 = 内嵌引擎默认；NU_ENGINE=subprocess 回退 v1）。
 ///
-/// 内嵌形（nu-protocol + nu-engine + nu-cmd-lang 版本锁组，参考
-/// cablehead/how-to-embed-nu）：typed 数据流免 JSON 往返 + 自定义 Rust
-/// 命令面。v1 不采的原因：nu-command 全量依赖组拖垮全仓构建（0.x 版本
-/// 锁脆弱）；子进程形每任务新鲜进程 = 天然状态隔离 + 可 kill 超时闸，
-/// cleaner 生产实证多日。契约面（job JSON 进 / 行 JSON 出）两形同构，
-/// 切换不动上游。
+/// v2（nu_embed.rs）：沙盒命令集 + typed 数据流 + 自定义 Rust 命令面，
+/// 契约同构（job JSON 进 / 行 JSON 出）平切不动上游。v1 子进程形保留为
+/// 回退闸：真·纯 CPU 死循环内嵌引擎无法安全枪毙（ctrl-c 只断检查点），
+/// 毒丸场景一键切回可 kill 的进程边界。
 async fn run_nu(
     script: PathBuf,
     inputs: Vec<PathBuf>,
@@ -364,7 +365,24 @@ async fn run_nu(
         .await
         .map_err(|e| ShellError::Io(e.to_string()))?;
 
-    // 判例：nu 死循环脚本是毒丸——kill_on_drop + 时间闸双兜底
+    // v2 内嵌（缺省）：进程内 eval，免 spawn
+    if std::env::var("NU_ENGINE").unwrap_or_else(|_| "embed".into()) != "subprocess" {
+        let script_text =
+            tokio::fs::read_to_string(&script)
+                .await
+                .map_err(|e| ShellError::Shell(format!("read script {}: {e}", script.display())))?;
+        let out = nu_embed::run_embedded_timeout(
+            &script_text,
+            &job_path,
+            &job,
+            std::time::Duration::from_secs(NU_TIMEOUT_SECS),
+        )
+        .await
+        .map_err(ShellError::Shell)?;
+        return parse_rows(out.trim());
+    }
+
+    // v1 子进程（回退闸）：nu 死循环脚本是毒丸——kill_on_drop + 时间闸双兜底
     let fut = tokio::process::Command::new("nu")
         .arg(&script)
         .arg(&job_path)
