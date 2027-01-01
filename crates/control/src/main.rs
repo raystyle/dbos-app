@@ -7,6 +7,7 @@
 //! 数据面 = DBOS system database（Client 只读全量 + 点名写），
 //! 恢复协调 = 代理各 worker 的 admin 路由，产物分享 = R2 presign。
 
+mod envelope;
 mod mcp;
 mod mcp_params;
 mod rest;

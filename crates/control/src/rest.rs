@@ -192,6 +192,7 @@ async fn list_workflows(
 async fn get_workflow(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(q): Query<WfDetailQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let filter = WorkflowFilter {
         workflow_ids: vec![id.as_str()],
@@ -203,9 +204,24 @@ async fn get_workflow(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match rows.pop() {
-        Some(row) => Ok(Json(json!(row))),
+        // 回执信封门(evo-2027-01-02-receipt-envelope):?envelope=1 出
+        // ReceiptEnvelope{common+kind+payload}——CloudEvents 字段集+
+        // Temporal/Prefect/Dagster 判例;缺省原 row(渐进采用,px 等
+        // 旧消费方不破)
+        Some(row) => {
+            if q.envelope.unwrap_or(false) {
+                Ok(Json(json!(crate::envelope::ReceiptEnvelope::from_row(&serde_json::to_value(&row).unwrap_or_default()))))
+            } else {
+                Ok(Json(json!(row)))
+            }
+        }
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+#[derive(Deserialize)]
+struct WfDetailQuery {
+    envelope: Option<bool>,
 }
 
 async fn cancel_workflow(
