@@ -99,7 +99,7 @@ cmd_submit() {
   BODY="{\"targets\": [$TARGETS], \"rate\": $RATE"
   [ -n "$EXTRAS" ] && BODY="$BODY, \"extras\": [\"$(echo $EXTRAS | sed 's/ /","/g')\"]"
   BODY="$BODY}"
-  api POST /api/v1/scan "$BODY" | jget "d.get('workflow_id','投递失败')"
+  api POST /api/v1/http/jobs "$BODY" | jget "d.get('workflow_id','投递失败')"
 }
 
 cmd_pipe() {
