@@ -1,126 +1,146 @@
 #!/bin/sh
-# px —— dbos-app 扫描任务本机 CLI（Mac 本机直取 R2 数据面）
+# px —— dbos-app 任务本机 CLI（全走统一网关 API 面——owner 裁定
+# 2026-12-31 CLI 正位：控制全走 API 非 ssh；2027-01-02 收编：
+# nisshi 退役后 submit 改网关 /api/v1/scan，jobs/watch 改 /api/v1/workflows）
 #
 # 用法:
-#   px jobs                          # 列扫描工作流（ID/状态/耗时）
-#   px fetch <workflow-id>           # R2 直取该任务的结果+分析 → ./px-data/
-#   px latest                        # 最近一个任务的结果+分析
-#   px submit <urls.txt> [--rate N] [--tech|--rt|--ip]   # 远程投递（经 pi-server nisshi）
-#   px watch <workflow-id>           # 轮询到终态再取
+#   px jobs [N]                     # 列最近工作流（ID/状态/app）
+#   px status <workflow-id>         # 单工作流状态+回执/错误
+#   px submit <urls.txt> [--rate N] [--tech|--rt|--ip]   # 经网关投递 http 探测
+#   px pipe <script> <input.json> [params.json]          # 经网关投递 nu 管道任务
+#   px quake <query>                # 经网关投递 quake 检索
+#   px watch <workflow-id>          # 轮询到终态
+#   px search <index> <query>       # quickwit 行级检索（经 /search）
 #
-# 数据面：R2 直连（凭据经 sops exec-env secrets.yaml 注入本进程环境，
-# 永不出现在输出/日志；明文 .env 已退役——owner 裁定 2026-12-31）
+# 数据面：控制面全经网关（http://pi-server.ts.d3fend.cn:8443）；
+# token 经 sops 注入（PX_API_TOKEN）；R2 直取仅在需要对象下载时。
 set -e
 cd "$(dirname "$0")/../.."   # 仓根（secrets.yaml 所在）
 
-# sops 包道：未包裹时经 exec-env 重入自身（key 在本机 age keyfile）。
-# exec-env 命令是单串形（判例同 deploy/up.sh），非 argv 透传
+# sops 包道：未包裹时经 exec-env 重入自身（key 在本机 age keyfile）
 if [ -z "${PX_SOPS_WRAPPED:-}" ]; then
   command -v sops >/dev/null 2>&1 || { echo "缺 sops（brew install sops）"; exit 1; }
   [ -f secrets.yaml ] || { echo "仓根缺 secrets.yaml（sops 加密凭据）"; exit 1; }
-  PX_SOPS_WRAPPED=1 exec sops exec-env secrets.yaml "$0 $*"
+  # 参数经环境变量传（判例：sops exec-env 命令须单串 #1469；$* 会重展开
+  # glob——px search '*' 地雷。PX_ARGS 用 \x1f 分隔，子进程还原为位置参数）
+  PX_SOPS_WRAPPED=1 PX_ARGS="$(printf '%s\x1f' "$@")" \
+    exec sops exec-env secrets.yaml "$0"
+fi
+# 还原位置参数（跳过已消费的 argv）
+if [ -n "${PX_ARGS:-}" ]; then
+  # noglob + 逐字段还原（判例：set -- $PX_ARGS 无引号同样 glob 展开 '*'）
+  OLDIFS="$IFS"; IFS=$'\x1f'
+  set -f
+  set -- $PX_ARGS
+  set +f
+  IFS="$OLDIFS"
+  unset PX_ARGS
 fi
 
-PXDATA="./px-data"
-R2_BUCKET="${R2_BUCKET:-dbos-app-data}"
+: "${PX_API_TOKEN:?secrets.yaml 缺 PX_API_TOKEN}"
+GW="${PX_GATEWAY:-http://pi-server.ts.d3fend.cn:8443}"
 
-load_env() {
-  # 断言保留（owner 裁定）：值已由 sops exec-env 注入，缺键=secrets.yaml 缺该键
-  : "${R2_ACCOUNT_ID:?secrets.yaml 缺 R2_ACCOUNT_ID}"
-  : "${R2_ACCESS_KEY_ID:?secrets.yaml 缺 R2_ACCESS_KEY_ID}"
-  : "${R2_SECRET_ACCESS_KEY:?secrets.yaml 缺 R2_SECRET_ACCESS_KEY}"
+api() {  # api METHOD PATH [JSON_BODY]
+  M="$1"; P="$2"; B="${3:-}"
+  if [ -n "$B" ]; then
+    curl -sS --max-time 30 -X "$M" "$GW$P" \
+      -H "Authorization: Bearer $PX_API_TOKEN" \
+      -H "Content-Type: application/json" -d "$B"
+  else
+    curl -sS --max-time 30 -X "$M" "$GW$P" \
+      -H "Authorization: Bearer $PX_API_TOKEN"
+  fi
 }
 
-s3() {  # aws s3 包装（R2 endpoint + 凭据）
-  AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
-  AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
-  AWS_REGION=auto \
-  aws --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" "$@"
-}
-
-wf_status() {
-  ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -F' ' -c \"SELECT workflow_uuid, status FROM workflow_status WHERE workflow_uuid LIKE 'scan:%' ORDER BY created_at DESC LIMIT \${1:-10}\""
-}
+jget() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 
 cmd_jobs() {
-  echo "ID  状态"
-  wf_status "${1:-10}" | sed 's/^scan:scan/scan:/'
+  api GET "/api/v1/workflows?limit=${1:-10}" | python3 -c "
+import json, sys
+rows = json.load(sys.stdin)
+rows = rows.get('workflows', rows) if isinstance(rows, dict) else rows
+print('%-52s %-10s %s' % ('ID', 'STATUS', 'APP'))
+for r in rows:
+    print('%-52s %-10s %s' % (r.get('workflow_id','')[:52], r.get('status',''), r.get('application_name','')))
+"
 }
 
-fetch_one() {
-  WF="$1"
-  mkdir -p "$PXDATA"
-  # wf 前缀匹配（scan:<wf> 的 sanitize 形）；旧 KEYS 预扫行是解析地雷已删
-  load_env
-  PREFIX=$(echo "$WF" | sed 's/^scan://' | tr ':' '_')
-  COUNT=0
-  for KEY in $(s3 s3 ls "s3://$R2_BUCKET/scan/" --recursive 2>/dev/null | awk '{print $4}'); do
-    case "$KEY" in
-      scan/*${PREFIX}*)
-        s3 s3 cp "s3://$R2_BUCKET/$KEY" "$PXDATA/$(basename "$KEY")" >/dev/null
-        COUNT=$((COUNT+1)) ;;
-    esac
-  done
-  [ "$COUNT" -eq 0 ] && { echo "未找到 $WF 的产物（scan/${PREFIX}*)"; exit 1; }
-  echo "==> 取回 $COUNT 个文件 → $PXDATA/"
-  ls -la "$PXDATA/" | tail -n +2
-  for A in "$PXDATA"/*.analysis.json; do
-    [ -f "$A" ] && { echo; echo "=== 分析汇总: $(basename "$A") ==="; cat "$A"; }
-  done
-}
-
-cmd_latest() {
-  LAST=$(ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c \"SELECT workflow_uuid FROM workflow_status WHERE workflow_uuid LIKE 'scan:%' ORDER BY created_at DESC LIMIT 1\"")
-  [ -z "$LAST" ] && { echo "尚无扫描任务"; exit 1; }
-  echo "最近任务: $LAST"
-  fetch_one "$LAST"
+cmd_status() {
+  api GET "/api/v1/workflows/$1" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+print('status:', d.get('status'))
+o = d.get('output')
+if o: print('output:', (o if isinstance(o, str) else json.dumps(o, ensure_ascii=False))[:600])
+e = d.get('error')
+if e: print('error:', json.dumps(e, ensure_ascii=False)[:400])
+"
 }
 
 cmd_submit() {
-  FILE="$1"; shift
-  RATE=5; EXTRAS=""
+  FILE=""; RATE=50; EXTRAS=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --rate) RATE="$2"; shift 2 ;;
       --tech) EXTRAS="$EXTRAS tech"; shift ;;
       --rt)   EXTRAS="$EXTRAS response-time"; shift ;;
       --ip)   EXTRAS="$EXTRAS ip"; shift ;;
-      *) echo "未知参数 $1"; exit 1 ;;
+      *) FILE="$1"; shift ;;
     esac
   done
   [ -f "$FILE" ] || { echo "输入文件不存在: $FILE"; exit 1; }
-  # targets JSON 数组（逐行）
   TARGETS=$(sed 's/"/\\"/g' "$FILE" | awk 'NF{printf "\"%s\",", $0}' | sed 's/,$//')
-  EXJ=$(echo "$EXTRAS" | awk 'NF{for(i=1;i<=NF;i++)printf "\"%s\",",$i}' | sed 's/,$//')
-  PAYLOAD="{\"key\": \"px-$(date +%s)\", \"value\": {\"targets\": [$TARGETS], \"rate\": $RATE, \"extras\": [$EXJ]}}"
-  # stdin 道投递（判例：原 echo+sed 转义嵌套是解析地雷——docker exec -i
-  # 直通管道，零转义）
-  printf '%s' "$PAYLOAD" | ssh ubuntu@pi-server "docker exec -i dbos-nisshi sh -c 'nisshi cat produce scan -'" 2>&1 | tail -1
-  echo "==> 已投递（px jobs 查进度 / px watch 等终态）"
+  BODY="{\"targets\": [$TARGETS], \"rate\": $RATE"
+  [ -n "$EXTRAS" ] && BODY="$BODY, \"extras\": [\"$(echo $EXTRAS | sed 's/ /","/g')\"]"
+  BODY="$BODY}"
+  api POST /api/v1/scan "$BODY" | jget "d.get('workflow_id','投递失败')"
+}
+
+cmd_pipe() {
+  SCRIPT="$1"; INPUT="$(cat "$2")"; PARAMS="${3:+ $(cat "$3")}"
+  BODY="{\"script\": \"$SCRIPT\", \"input\": $INPUT"
+  [ -n "$3" ] && BODY="$BODY, \"params\": $(cat "$3")"
+  BODY="$BODY}"
+  api POST /api/v1/pipe/jobs "$BODY" | jget "d.get('workflow_id','投递失败')"
+}
+
+cmd_quake() {
+  BODY="{\"query\": \"$1\"}"
+  api POST /api/v1/quake/jobs "$BODY" | jget "d.get('workflow_id','投递失败')"
 }
 
 cmd_watch() {
   WF="$1"
   echo "等待 $WF 终态…"
   while :; do
-    ST=$(ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c \"SELECT status FROM workflow_status WHERE workflow_uuid='$WF'\"" 2>/dev/null)
+    ST=$(api GET "/api/v1/workflows/$WF" | jget "d.get('status','')")
     case "$ST" in
-      SUCCESS) echo "SUCCESS ✓"; fetch_one "$WF"; return ;;
-      ERROR)
-        ERRQ="SELECT LEFT(error,300) FROM operation_outputs WHERE workflow_uuid='$WF' AND error IS NOT NULL"
-        echo "ERROR ✗"
-        ssh ubuntu@pi-server "docker exec dbos-postgres psql -U dbos -d dbos -t -A -c \"$ERRQ\""
-        exit 1 ;;
+      SUCCESS) echo "SUCCESS ✓"; cmd_status "$WF"; return ;;
+      ERROR)   echo "ERROR ✗"; cmd_status "$WF"; exit 1 ;;
     esac
     sleep 5
   done
 }
 
+cmd_search() {
+  curl -sS --max-time 15 -G "$GW/search/api/v1/$1/search" \
+    --data-urlencode "query=$2" \
+    -H "Authorization: Bearer $PX_API_TOKEN" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("hits:", d.get("num_hits"), "err:", d.get("errors"))
+for h in (d.get("hits") or [])[:10]:
+    print(json.dumps(h, ensure_ascii=False)[:200])
+'
+}
+
 case "${1:-}" in
   jobs)   shift; cmd_jobs "$@" ;;
-  fetch)  shift; fetch_one "$1" ;;
-  latest) cmd_latest ;;
+  status) shift; cmd_status "$1" ;;
   submit) shift; cmd_submit "$@" ;;
+  pipe)   shift; cmd_pipe "$@" ;;
+  quake)  shift; cmd_quake "$@" ;;
   watch)  shift; cmd_watch "$1" ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  search) shift; cmd_search "$@" ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
