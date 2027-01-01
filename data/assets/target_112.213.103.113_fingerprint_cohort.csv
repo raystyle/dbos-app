@@ -1,0 +1,22 @@
+ip,port,fingerprint,org,evidence
+192.253.229.29,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.30,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.35,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.38,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.48,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.49,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.5,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.56,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.61,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.83,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.85,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.87,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.9,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.131,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.147,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.148,80,gateway群站(请使用域名访问),CTG Server Limited,实测 200 同款页
+192.253.229.236,443+8787,ARTEX 自主渗透测试控制台(双面),CTG Server Limited,实测 200 ARTEX 中文版
+134.122.197.140,8089,NewAuth-项目列表 管理面,CTG Server Limited,实测 200 同款+8080 kk上号助手
+119.45.15.193,8088,NewAuth-项目列表(腾讯云),Tencent,quake 观测;实测不通
+114.80.34.245,80,NewAuth 运营平台变体,China Telecom,实测 200
+112.213.103.113,32端口,(目标)gateway+ARTEX:8787+NewAuth:8089+宝塔,CTG/BGP Consultancy,基准目标
