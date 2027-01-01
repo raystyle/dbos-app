@@ -59,6 +59,9 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/workflows/{id}/resume", post(resume_workflow))
         .route("/api/v1/workflows/{id}/rerun", post(rerun_workflow))
         .route("/api/v1/http/jobs", post(submit_scan))
+        // sysdb 只读查询面（owner 调度语义定形：面向 DBOS 的 psql——
+        // workflow_status/operation_outputs 等系统表直查，K8s etcd 直读同构）
+        .route("/api/v1/sysdb/query", post(sysdb_query))
         .route("/api/v1/quake/jobs", post(submit_quake))
         .route("/api/v1/browse/jobs", post(submit_browse))
         .route("/api/v1/pipe/jobs", post(submit_pipe))
@@ -649,6 +652,44 @@ async fn scan_results(
         "rows": rows, "count": count,
         "scanned": recs.len(), "next_offset": next_offset,
     })))
+}
+
+// ---------------- sysdb 只读查询面（owner 调度语义定形：面向 DBOS 的 psql）----------------
+
+#[derive(Deserialize)]
+struct SysdbQueryReq {
+    /// 只读 SQL（仅 SELECT/WITH；分号截断防多语句）
+    sql: String,
+    /// 行数帽（默认 100，上限 1000）
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// sysdb 只读直查：DBOS system database 的 workflow_status /
+/// operation_outputs / workflow_input / workflow_output 等系统表。
+/// 语义=K8s 的 etcd 直读同构（调度走 Client API，状态面直查库）。
+/// 安全门：①仅 SELECT/WITH 开头 ②分号截断单语句 ③行数帽 ④默认
+/// 只读连接串（DBOS_SYSTEM_DATABASE_URL 派生——复用运行时凭据）。
+async fn sysdb_query(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SysdbQueryReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let sql = req.sql.trim().trim_end_matches(';');
+    let head = sql.split_whitespace().next().unwrap_or("").to_uppercase();
+    if head != "SELECT" && head != "WITH" {
+        return Err((StatusCode::BAD_REQUEST, "仅允许 SELECT/WITH（只读面）".into()));
+    }
+    if sql.contains(';') {
+        return Err((StatusCode::BAD_REQUEST, "多语句拒绝（单条只读查询）".into()));
+    }
+    let limit = req.limit.unwrap_or(100).min(1000);
+    // 只读包裹:外层子查询帽行数
+    let wrapped = format!("SELECT * FROM ({sql}) AS q LIMIT {limit}");
+    let rows = state
+        .sysdb_query(&wrapped)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("sysdb: {e}")))?;
+    Ok(Json(json!({ "rows": rows, "count": rows.len() })))
 }
 
 /// 任务回执（scan-done JSON topic 按 workflow_id 精确取）

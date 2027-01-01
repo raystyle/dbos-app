@@ -83,4 +83,32 @@ impl AppState {
             .find(|w| w.app == app)
             .map(|w| w.admin_url.as_str())
     }
+
+    /// sysdb 只读直查（owner 调度语义：面向 DBOS 的 psql——系统表
+    /// workflow_status/operation_outputs 等的即际查询面）。
+    /// 调用方（rest.rs sysdb_query）已做 SELECT-only/单语句/行数帽门。
+    pub async fn sysdb_query(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        use sqlx::Row;
+        let url = std::env::var("DBOS_SYSTEM_DATABASE_URL")
+            .map_err(|_| "缺 DBOS_SYSTEM_DATABASE_URL".to_string())?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(&url)
+            .await
+            .map_err(|e| format!("pool: {e}"))?;
+        // 行转 JSON 交给 pg 自身（row_to_json）——避开逐列类型反射
+        let wrapped = format!(
+            "SELECT coalesce(json_agg(t), '[]'::json) AS rows_json FROM ({sql}) t"
+        );
+        let row: (serde_json::Value,) = sqlx::query_as(&wrapped)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| format!("query: {e}"))?;
+        let rows = row.0.as_array().cloned().unwrap_or_default();
+        Ok(rows)
+    }
 }

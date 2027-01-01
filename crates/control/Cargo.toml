@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json"] }
 worker-core = { path = "../worker-core" }
 dbos = "=0.7.0"
 rmcp = { version = "3.17", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
