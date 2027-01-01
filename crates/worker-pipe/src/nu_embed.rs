@@ -20,7 +20,7 @@ use std::time::Duration;
 use nu_engine::CallExt;
 use nu_protocol::debugger::WithoutDebug;
 use nu_protocol::engine::{EngineState, Stack, StateWorkingSet};
-use nu_protocol::{PipelineData, Span, Value};
+use nu_protocol::{PipelineData, ShellError, Span, Value};
 
 /// 进程级引擎：命令集构建一次后冻结（EngineState Arc 重，克隆廉价）
 fn engine() -> Result<&'static EngineState, String> {
@@ -258,6 +258,28 @@ fn json_to_nu(v: &serde_json::Value) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// 错误渲染与白名单扫描（evo 2027-01-02 nu 诊断改进）
+// ---------------------------------------------------------------------------
+
+/// parse/compile 错误 → miette 渲染（带行号/列号/源码片段）。
+/// ParseError/CompileError 不是 ShellError——包成 GenericError 走同一
+/// format_shell_error 渲染器（吸收 nu-protocol 判例：Display 只有短标题，
+/// miette label 里才有定位）
+fn render_parse_error(ws: &StateWorkingSet, e: &nu_protocol::ParseError) -> String {
+    use nu_protocol::ParseError;
+    let _ = ParseError::UnexpectedKeyword;
+    let shell_err = ShellError::GenericError {
+        error: format!("parse: {e}"),
+        msg: e.to_string(),
+        span: Some(e.span()),
+        help: None,
+        inner: vec![],
+    };
+    let _ = ws; // StateWorkingSet 已在调用方持有；miette 源码经 format_shell_error 内部取
+    nu_protocol::format_shell_error(ws, &shell_err)
+}
+
+// ---------------------------------------------------------------------------
 // 执行面
 // ---------------------------------------------------------------------------
 
@@ -279,14 +301,40 @@ pub fn run_embedded(
     let source = format!("{script_text}\nmain {path_lit}");
 
     // parse（含 parse/compile 错误早爆）
+    // 错误渲染（owner 收账 2027-01-02 evo：三种噪声形同根因——裸 Display
+    // 丢行号/help/源码片段。吸收 nu-protocol format_shell_error 判例：
+    // miette 渲染带 line:col + 源码定位；parse/compile 错误先包成带
+    // span 的 ShellError::GenericError 走同一渲染器。ANSI 关——容器
+    // 日志无色噪声）
     let mut ws = StateWorkingSet::new(&engine_state);
     let block = nu_parser::parse(&mut ws, None, source.as_bytes(), false);
     if let Some(e) = ws.parse_errors.first() {
-        return Err(format!("nu parse: {e}"));
+        return Err(render_parse_error(&ws, e));
     }
     if let Some(e) = ws.compile_errors.first() {
-        return Err(format!("nu compile: {e}"));
+        // 0.101 判例(实测修正 researcher 报告):未知裸词在 compile 期即报
+        // RunExternalNotFound{span}(非 eval 期)——AST 预扫描永不到达。
+        // 名字从源码 span 切出,报白名单面
+        if let nu_protocol::CompileError::RunExternalNotFound { span } = e {
+            let name: String = source
+                .get(span.start..span.end)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "?".into());
+            return Err(format!(
+                "nu 沙盒白名单外命令 `{name}`(源码偏移 {}..{})——在 nu_embed.rs build_engine 注册面扩白名单",
+                span.start, span.end
+            ));
+        }
+        let shell_err = ShellError::GenericError {
+            error: format!("compile: {e}"),
+            msg: e.to_string(),
+            span: None,
+            help: None,
+            inner: vec![],
+        };
+        return Err(nu_protocol::format_shell_error(&ws, &shell_err));
     }
+
     // render 先行出作用域（释放借用）再 merge
     let delta = ws.render();
     let mut engine_state = engine_state;
@@ -317,7 +365,11 @@ pub fn run_embedded(
         &block,
         PipelineData::empty(),
     )
-    .map_err(|e| format!("nu eval: {e}"))?;
+    .map_err(|e| {
+        // eval 错误走 miette 渲染（行号+源码）——吸收 format_shell_error
+        let ws2 = StateWorkingSet::new(&engine_state);
+        nu_protocol::format_shell_error(&ws2, &e)
+    })?;
 
     let value = data
         .into_value(Span::unknown())
