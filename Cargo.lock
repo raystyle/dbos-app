@@ -10059,6 +10059,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "worker-pipe"
+version = "0.1.0"
+dependencies = [
+ "dbos",
+ "nu-cmd-lang",
+ "nu-command",
+ "nu-engine",
+ "nu-parser",
+ "nu-protocol",
+ "object_store 0.14.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+ "worker-core",
+]
+
+[[package]]
 name = "worker-port"
 version = "0.1.0"
 dependencies = [
@@ -10097,25 +10116,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "worker-core",
-]
-
-[[package]]
-name = "worker-shell"
-version = "0.1.0"
-dependencies = [
- "dbos",
- "nu-cmd-lang",
- "nu-command",
- "nu-engine",
- "nu-parser",
- "nu-protocol",
- "object_store 0.14.3",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
  "worker-core",
 ]
 
