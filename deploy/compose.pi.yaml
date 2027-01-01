@@ -87,29 +87,6 @@ services:
     # 就绪极快（~340ms），worker 依赖 service_started + 自带重连
     deploy: {resources: {limits: {memory: 2g, cpus: "1.5"}}}
 
-  worker-metrics:
-    image: dbos-app-workers:latest
-    container_name: dbos-worker-metrics
-    restart: unless-stopped
-    entrypoint: ["worker-metrics"]
-    environment:
-      <<: *shared-env
-      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
-      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
-      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
-      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
-      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
-      DBOS__VMID: pi-worker-metrics-1
-      KAFKA_BOOTSTRAP: nisshi:9092
-      KAFKA_BROKER_URL: tcp://nisshi:9092
-      POLARS_MAX_THREADS: "4"
-      WORKER_ADMIN_PORT: "3001"
-    depends_on:
-      postgres: {condition: service_healthy}
-      nisshi: {condition: service_started}
-    deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
-
   worker-downloader:
     image: dbos-app-workers:latest
     container_name: dbos-worker-downloader
@@ -144,9 +121,9 @@ services:
       proxy-pool: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
 
-  # worker-cleaner 已退役（owner 裁定 2027-01-01）：结构化清洗职责由
-  # worker-pipe（nu 脚本白名单 + html-to-text.nu 判例）承担。
-  # 历史服务块见 git log；crates/worker-cleaner 留档不再部署。
+  # worker-cleaner/metrics/indexer 已退役（owner 收网裁定 2027-01-01）：
+  # cleaner→worker-pipe（nu 白名单）；metrics→OTel（OTLP 直推 OO）；
+  # indexer→silver_sync 表同步（quickwit 索引对齐银层）。crate 已删。
 
   # quickwit 就绪探针（docker-compose-modern-practices 裁定②）：
   # 0.9.3 无 /healthz（404）；真端点 /health/readyz（REST 7280，metastore
@@ -164,29 +141,6 @@ services:
       start_period: 30s
       start_interval: 5s
 
-  worker-indexer:
-    image: dbos-app-workers:latest
-    container_name: dbos-worker-indexer
-    restart: unless-stopped
-    entrypoint: ["worker-indexer"]
-    environment:
-      <<: *shared-env
-      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
-      DBOS__VMID: pi-worker-indexer-1
-      KAFKA_BROKER_URL: tcp://nisshi:9092
-      KAFKA_BOOTSTRAP: nisshi:9092
-      WORKER_ADMIN_PORT: "3004"
-      QUICKWIT_URL: http://quickwit:7280
-      QUICKWIT_INDEX: pages
-    depends_on:
-      postgres: {condition: service_healthy}
-      nisshi: {condition: service_started}
-      # 就绪门（裁定②）：等 quickwit readyz 才启，竞态结构性消灭
-      qw-probe: {condition: service_healthy, restart: true}
-    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
-
-  # chrome CDP 目标（owner 裁定 2027-01-01：worker-browser 直接开放 CDP 面）
-  # profile 持久卷（人肉会话面：UI 登陆保持 Chrome 会话状态——重建不丢）
   chrome-cdp:
     image: zenika/alpine-chrome:124
     container_name: dbos-chrome-cdp
@@ -375,8 +329,7 @@ services:
       QUICKWIT_URL: http://quickwit:7280
       # worker 恢复注册表（admin 代理面）——新增 worker 须同步登记
       CONTROL_WORKERS: >-
-        [{"app":"worker-metrics","admin_url":"http://worker-metrics:3001"},
-         {"app":"worker-downloader","admin_url":"http://worker-downloader:3002"},
+        [{"app":"worker-downloader","admin_url":"http://worker-downloader:3002"},
          {"app":"worker-browser","admin_url":"http://worker-browser:3005"},
          {"app":"worker-http","admin_url":"http://worker-http:3006"},
          {"app":"worker-port","admin_url":"http://worker-port:3007"},

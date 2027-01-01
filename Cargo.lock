@@ -10542,22 +10542,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "worker-cleaner"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dbos",
- "object_store 0.14.3",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
- "worker-core",
-]
-
-[[package]]
 name = "worker-core"
 version = "0.1.0"
 dependencies = [
@@ -10618,36 +10602,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
- "worker-core",
-]
-
-[[package]]
-name = "worker-indexer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dbos",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
- "worker-core",
-]
-
-[[package]]
-name = "worker-metrics"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dbos",
- "polars",
- "serde",
- "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
