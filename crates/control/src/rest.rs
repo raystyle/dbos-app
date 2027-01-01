@@ -410,6 +410,33 @@ async fn submit_shell(
     if let Some(t) = req.output.filter(|t| !t.trim().is_empty()) {
         m.insert("output".into(), json!(t));
     }
+    // v2 queue 边（dbos-native-v2 裁决）：QUEUE_EDGE_SUBMIT=1 时跳过 Kafka,
+    // 经 DBOS Client 直 enqueue worker-shell 的 nu 队列——历史幂等挂
+    // workflow_id(确定性,含 SUCCESS/ERROR 终态复用),不挂 deduplication_id
+    // (仅活跃态);分区键=script(同脚本串行,异脚本并发)。
+    if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
+        let wf_id = format!("shell:nu:queue:{}", _now_millis());
+        let mut opts = dbos::EnqueueOptions::new("nu");
+        opts.workflow_id = Some(wf_id.as_str());
+        opts.partition_key = Some(req.script.as_str());
+        opts.app_name = Some("worker-shell");
+        state
+            .client
+            .enqueue_with::<serde_json::Value, serde_json::Value, dbos::sysdb::Error>(
+                dbos::sysdb::types::QualifiedWorkflowName::new("run_shell"),
+                serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
+                opts,
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("enqueue: {e}")))?;
+        return Ok(Json(json!({
+            "submitted": true,
+            "script": req.script,
+            "edge": "queue",
+            "workflow_id": wf_id,
+            "hint": "px jobs 查进度；结果入 output topic（>900KB 走 R2 引用行）"
+        })));
+    }
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(
         &state.kafka_broker,

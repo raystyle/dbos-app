@@ -546,6 +546,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dbos = DBOS::new(config);
     let workflow = dbos.register_workflow("run_shell", run_shell)?;
 
+    // v2 queue 边试点（dbos-native-v2 裁决，2027-01-01）：nu 任务双轨——
+    // QUEUE_EDGE=1 时走 DBOS 原生 queue（无 Kafka 依赖），control 的
+    // /api/v1/shell/jobs 直 enqueue；缺省仍走 topic poller（灰度对账）。
+    // 队列闸：worker_concurrency=2（本进程并发帽；单写者语义由脚本幂等保）。
+    if std::env::var("QUEUE_EDGE").unwrap_or_default() == "1" {
+        dbos.launch().await?;
+        dbos.register_queue(
+            "nu",
+            dbos::QueueOptions {
+                worker_concurrency: Some(2),
+                ..Default::default()
+            },
+            dbos::QueueConflict::UpdateIfLatestVersion,
+        )
+        .await?;
+        tracing::info!(queue = "nu", "queue edge mode（无 Kafka 消费）");
+        return worker_core::app::serve_admin(APP_NAME, 3009, dbos).await;
+    }
+
     run_app(
         APP_NAME,
         std::env::var("WORKER_ADMIN_PORT")

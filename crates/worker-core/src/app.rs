@@ -1,6 +1,7 @@
 //! worker 应用引导：launch → poller 后台 → admin 恢复路由 → 优雅关停。
 //!
-//! 新 worker 的 main 只需：构造 Config → DBOS::new → register_workflow → run_app。
+//! 新 worker 的 main 只需：构造 Config → DBOS::new → register_workflow → run_app
+//! （topic poller 形）或 serve_admin（v2 queue 边形，无 Kafka 依赖）。
 //! admin 路由是 control 恢复协调的入口（recover_workflows 只能点名已停 executor）。
 
 use std::net::SocketAddr;
@@ -85,6 +86,69 @@ where
         .await?;
 
     // 优雅关停：运行中的 workflow 不失败，下次 launch 恢复
+    dbos.shutdown().await;
+    Ok(())
+}
+
+/// admin/health 路由面（queue 边形态 worker 用：无 poller，只留恢复协调
+/// 入口与存活探针）。
+///
+/// **不 launch**——调用方须先 `dbos.launch()`（判例：`register_queue` 是
+/// sysdb 行写，须在 launch 后；QUEUE_EDGE 形 worker 的序 = launch →
+/// register_queue → 本函数）。
+///
+/// 恢复协调：`recover_workflows` 只能点名已停 executor——control 按稳定
+/// executor_id + 本体 worker 映射触发（v2 裁判：死信=终态行，查询面走
+/// control list_workflows(status)）。
+pub async fn serve_admin(
+    app_name: &str,
+    admin_port: u16,
+    dbos: DBOS,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tracing::info!(app = app_name, version = env!("CARGO_PKG_VERSION"), "admin face starting");
+
+    let dbos_api = dbos.clone();
+    let app = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/admin/recover-workflows",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<RecoverRequest>| async move {
+                    let ids: Vec<&str> = req.executor_ids.iter().map(|s| s.as_str()).collect();
+                    match dbos_api.recover_workflows(&ids).await {
+                        Ok(recovered) => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "recovered": recovered })),
+                        ),
+                        Err(e) => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e.to_string() })),
+                        ),
+                    }
+                },
+            ),
+        );
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], admin_port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "admin route listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+            #[cfg(unix)]
+            let term = async {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler")
+                    .recv()
+                    .await;
+            };
+            #[cfg(not(unix))]
+            let term = std::future::pending::<()>();
+            tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+        })
+        .await?;
+
     dbos.shutdown().await;
     Ok(())
 }
