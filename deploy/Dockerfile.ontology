@@ -1,0 +1,13 @@
+# 本体服务（owner 裁定：本体封装 docker，经 MCP/API/CLI 操作）
+# relate v1.7.0 单二进制 + 本体库（ontology.yaml 类型层 + lib/ 实例）卷挂载
+# 用法（compose）：
+#   image: dbos-ontology:latest
+#   volumes: ./etc/ontology/lib:/lib:ro
+#   command: serve --read-only（committed 事实源只读判例）
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY relate /usr/local/bin/relate
+ENV RELATE_HOME=/lib
+EXPOSE 8090 8091
+# HTTP query v2 :8090；MCP streamable HTTP :8091（--read-only：committed 只读）
+ENTRYPOINT ["relate", "serve", "-d", "/ontology-lib", "--snapshot-format", "markdown", "--read-only", "--http", "8090", "--mcp", "8091", "--host", "0.0.0.0"]

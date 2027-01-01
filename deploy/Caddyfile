@@ -1,0 +1,60 @@
+# dbos-app 统一网关（owner 裁定 2027-01-01：所有接口统一 MCP/API/CLI，收口 caddy）
+#
+# 单入口架构：
+#   https://<host>/          → UI 面（worker-browser 观察页示例）
+#   /api/v1/*                → control（DBOS Client API 门面 + sysdb psql 面）
+#   /mcp/control             → control MCP（rmcp streamable HTTP）
+#   /ontology/*              → 本体服务（relate HTTP query v2）
+#   /mcp/ontology            → 本体服务 MCP
+#   /search/*                → Quickwit REST（金银层检索）
+#   /observe/*               → OpenObserve（遥测面板）
+#
+# 内网判例：pi-server LAN 部署，TLS 终结留给前置（域名就绪时开）；
+# auth 单点=各后端自带 token（网关层透传；未来 OAuth 收口层）。
+
+:80 {
+	# control：API 门面（REST + sysdb psql）
+	handle /api/v1/* {
+		reverse_proxy control:8800
+	}
+	# control MCP（streamable HTTP——agent 面）
+	handle /mcp/control/* {
+		reverse_proxy control:8800
+	}
+	handle /mcp/control {
+		reverse_proxy control:8800
+	}
+	# SSE 事件流
+	handle /api/v1/events {
+		reverse_proxy control:8800
+	}
+	# 本体服务（relate HTTP query v2）
+	handle /ontology/* {
+		uri strip_prefix /ontology
+		reverse_proxy ontology:8090
+	}
+	# 本体 MCP
+	handle /mcp/ontology/* {
+		uri strip_prefix /mcp/ontology
+		reverse_proxy ontology:8091
+	}
+	handle /mcp/ontology {
+		rewrite * /mcp
+		reverse_proxy ontology:8091
+	}
+	# Quickwit 检索（金银层）
+	handle /search/* {
+		uri strip_prefix /search
+		reverse_proxy quickwit:7280
+	}
+	# OpenObserve 遥测
+	handle /observe/* {
+		uri strip_prefix /observe
+		reverse_proxy openobserve:5080
+	}
+	# worker UI 面（人看操作）
+	handle /ui/browser/* {
+		uri strip_prefix /ui/browser
+		reverse_proxy worker-browser:3005
+	}
+}

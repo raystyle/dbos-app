@@ -465,6 +465,32 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 2g, cpus: "1.0"}}}
 
+  # ---- 本体服务（owner 裁定：本体封装 docker，经 MCP/API 操作）----
+  # relate serve 只读（committed ontology.yaml 事实源——引擎只读判例）
+  ontology:
+    image: dbos-ontology:latest
+    container_name: dbos-ontology
+    restart: unless-stopped
+    volumes:
+      - ./etc/ontology/lib:/ontology-lib:ro
+    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
+
+  # ---- 统一网关（owner 裁定：所有接口收口 caddy 单入口）----
+  # 路由：/api/v1/*→control；/ontology/*+双 MCP；/search/*→quickwit；
+  # /observe/*→openobserve；/ui/browser/*→worker-browser
+  gateway:
+    image: caddy:2-alpine
+    container_name: dbos-gateway
+    restart: unless-stopped
+    ports:
+      - "8443:80"   # 单入口（TLS 终结留前置，域名就绪时开 https）
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      control: {condition: service_started}
+      ontology: {condition: service_started}
+    deploy: {resources: {limits: {memory: 128m, cpus: "0.2"}}}
+
   # ---- gluetun VPN 出口池（NordVPN 服务凭据）----
   # 无 SERVER_COUNTRIES = 每次连接全球随机；重启容器 = 洗牌出口
   gluetun-1: &gluetun
