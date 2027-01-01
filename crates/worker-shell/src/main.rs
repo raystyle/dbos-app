@@ -47,6 +47,21 @@ pub enum ShellError {
     Io(String),
 }
 
+impl worker_core::retry::TransientError for ShellError {
+    /// 类型层瞬态分类：Shell=脚本执行错（确定性——脚本 bug/数据形错；
+    /// 含 nu 300s 超时：重试同结果，5 次退避占住分区 25min，判永久）
+    /// 委托上游重投语义处理；Upload/Kafka 网络面走共享分类器；
+    /// Io=本地文件错判永久
+    fn is_transient(&self) -> bool {
+        match self {
+            ShellError::Shell(_) | ShellError::Io(_) => false,
+            ShellError::Upload(m) | ShellError::Kafka(m) => {
+                worker_core::retry::is_transient_msg(m)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // envelope
 // ---------------------------------------------------------------------------
@@ -182,7 +197,7 @@ async fn run_shell(input: BatchInput) -> dbos::Result<Vec<ShellReceipt>, ShellEr
             let dur = started.elapsed().as_secs();
             dbos::step_with::<ShellReceipt, ShellError, _, _>(
                 &format!("shell_publish_{ji}"),
-                worker_core::retry::display(),
+                worker_core::retry::typed::<ShellError>(),
                 move || {
                     let (r, bb, ik, sc, sh, ot, wf, jd, d) = (
                         rows.clone(), batch_bytes, ik.clone(), script.clone(), sha.clone(),
@@ -534,6 +549,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn classifies_transient_vs_permanent() {
+        use super::*;
+        use worker_core::retry::TransientError;
+        // 脚本错全永久（含 nu 超时——重试同结果且退避占分区）
+        assert!(!ShellError::Shell("nu 脚本退出码 1: type error".into()).is_transient());
+        assert!(!ShellError::Shell("nu 执行超时 (300s)".into()).is_transient());
+        assert!(!ShellError::Io("read avsc".into()).is_transient());
+        // 网络面瞬态
+        assert!(
+            ShellError::Kafka("broker 拒绝 (topic=nu-done part=0 code=7)".into()).is_transient()
+        );
+        assert!(ShellError::Upload("connection reset".into()).is_transient());
+    }
+
     use super::*;
 
     #[test]

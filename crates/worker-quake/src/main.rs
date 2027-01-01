@@ -52,22 +52,17 @@ pub enum QuakeError {
     Io(String),
 }
 
-impl QuakeError {
-    /// 结构化瞬态分类（Temporal ApplicationFailure.non_retryable 模型，
+impl worker_core::retry::TransientError for QuakeError {
+    /// 类型层瞬态分类（Temporal ApplicationFailure.non_retryable 模型，
     /// evo R1 裁定：类型层判，消息子串仅遗留兜底）。
     /// 瞬态=限流族（q3005/429）与 broker deadline（code=7——写可能
     /// 已完成，at-least-once 重试由读层 doc_id 去重兜）；
-    /// 非瞬态=语法错/凭据缺/topic 缺失/schema 拒——重试同结果
-    pub fn is_transient(&self) -> bool {
+    /// 非瞬态=语法错/凭据缺/topic 缺失/schema 拒——重试同结果。
+    /// 共享族（限流/broker 暂态/网络）统一委托 worker-core 分类器
+    fn is_transient(&self) -> bool {
         match self {
-            // 限流族：quake 消息含 q3005/频繁；kafka 拒绝含 code=7
             QuakeError::Quake(m) | QuakeError::Kafka(m) => {
-                m.contains("q3005")
-                    || m.contains("调用API过于频繁")
-                    || m.contains("code=7")
-                    || m.contains("deadline passed")
-                    || m.contains("网络错误")
-                    || m.contains("timeout")
+                worker_core::retry::is_transient_msg(m)
             }
             QuakeError::Io(_) => false,
         }
@@ -671,12 +666,7 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
             // 节奏，退避管已穿透失败的复活），人肉 rerun 退役
             let stat = dbos::step_with::<PageStat, QuakeError, _, _>(
                 &format!("quake_page_{ji}_{pi}"),
-                worker_core::retry::transient().should_retry(|e: &dbos::Error<QuakeError>| match e {
-                    // 类型层分类（Temporal 模型）——消息子串仅 display()
-                    // 泛型 helper 的过渡面
-                    dbos::Error::Application(app) => app.is_transient(),
-                    _ => false,
-                }),
+                worker_core::retry::typed::<QuakeError>(),
                 move || {
                     let (c, q, j, w, rl) =
                         (client_outer.clone(), q2.clone(), j2.clone(), w2.clone(), rl2.clone());
@@ -910,6 +900,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn classifies_transient_vs_permanent() {
+        use super::*;
+        use worker_core::retry::TransientError;
+        // 瞬态：限流族 + broker code=7 deadline
+        assert!(QuakeError::Quake("code=\"q3005\" message=调用API过于频繁".into()).is_transient());
+        assert!(QuakeError::Kafka(
+            "broker 拒绝 (topic=quake-service part=0 code=7): deadline passed".into()
+        )
+        .is_transient());
+        // 永久：查询语法错（q3015）/ topic 缺（code=3）/ 本地文件错
+        assert!(!QuakeError::Quake("code=\"q3015\" 查询语句解析错误".into()).is_transient());
+        assert!(!QuakeError::Kafka("broker 拒绝 (code=3)".into()).is_transient());
+        assert!(!QuakeError::Io("read avsc".into()).is_transient());
+    }
+
     use super::*;
 
     #[test]

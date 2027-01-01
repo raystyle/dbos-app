@@ -48,6 +48,20 @@ pub enum ScanError {
     Io(String),
 }
 
+impl worker_core::retry::TransientError for ScanError {
+    /// 类型层瞬态分类：扫描域错误天然网络抖动重（代理/远端/超时），
+    /// 全部委托共享分类器（探活失败族已收编 worker-core）；
+    /// Io=本地 schema/文件错，重试同结果判永久
+    fn is_transient(&self) -> bool {
+        match self {
+            ScanError::Scan(m) | ScanError::Upload(m) | ScanError::Kafka(m) => {
+                worker_core::retry::is_transient_msg(m)
+            }
+            ScanError::Io(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScanJob {
     /// 目标 URL 列表（直接内联；超大批次建议先落 R2 再给 key——二期）
@@ -145,7 +159,7 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
             let wf2 = wf_id.clone();
             let stat = dbos::step_with::<parse::ChunkStat, ScanError, _, _>(
                 &format!("scan_chunk_{ji}_{ci}"),
-                worker_core::retry::display(),
+                worker_core::retry::typed::<ScanError>(),
                 move || {
                     let (t, p, f, c) =
                         (part_targets.clone(), proxy2.clone(), follow, content);
@@ -170,7 +184,7 @@ async fn scan_targets(input: BatchInput) -> dbos::Result<Vec<ScanReceipt>, ScanE
             let dur = started.elapsed().as_secs();
             dbos::step_with::<ScanReceipt, ScanError, _, _>(
                 "receipt",
-                worker_core::retry::display(),
+                worker_core::retry::typed::<ScanError>(),
                 move || {
                 let (w, j) = (wf2.clone(), job2.clone());
                 let s = summary.clone();
@@ -430,4 +444,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         parse_batch,
     )
     .await
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use worker_core::retry::TransientError;
+
+    #[test]
+    fn classifies_transient_vs_permanent() {
+        // 瞬态：代理探活族 + 网络族 + broker code=7 deadline
+        assert!(ScanError::Scan("代理 socks5://proxy-pool:1080 探活失败（http_code=502）".into()).is_transient());
+        assert!(ScanError::Scan("网络错误: connection reset".into()).is_transient());
+        assert!(ScanError::Kafka("broker 拒绝 (code=7): deadline passed".into()).is_transient());
+        assert!(ScanError::Upload("connection closed".into()).is_transient());
+        // 永久：schema 拒（code=87）/ 超限（code=10）/ 本地文件错
+        assert!(!ScanError::Kafka("broker 拒绝 (code=87)".into()).is_transient());
+        assert!(!ScanError::Kafka("broker 拒绝 (code=10)".into()).is_transient());
+        assert!(!ScanError::Io("read avsc".into()).is_transient());
+    }
 }

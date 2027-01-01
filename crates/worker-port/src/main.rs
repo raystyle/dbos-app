@@ -44,6 +44,19 @@ pub enum PortError {
     Io(String),
 }
 
+impl worker_core::retry::TransientError for PortError {
+    /// 类型层瞬态分类：Scan=代理探活/探测网络错（代理池抖动经典瞬态，
+    /// 探活失败族已收编 worker-core 分类器）；Io=schema/文件错判永久
+    fn is_transient(&self) -> bool {
+        match self {
+            PortError::Scan(m) | PortError::Kafka(m) => {
+                worker_core::retry::is_transient_msg(m)
+            }
+            PortError::Io(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PortJob {
     /// 目标主机列表（IP 或域名）
@@ -135,7 +148,7 @@ async fn scan_ports(input: BatchInput) -> dbos::Result<Vec<PortReceipt>, PortErr
             let wf2 = wf_id.clone();
             let stat = dbos::step_with::<ChunkStat, PortError, _, _>(
                 &format!("port_chunk_{ji}_{hi}"),
-                worker_core::retry::display(),
+                worker_core::retry::typed::<PortError>(),
                 move || {
                     let (h, ps, p, j, w) =
                         (host2.clone(), ports2.clone(), proxy2.clone(), job2.clone(), wf2.clone());
@@ -307,6 +320,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_transient_vs_permanent() {
+        use worker_core::retry::TransientError;
+        // 瞬态：代理探活族 + broker code=7 deadline
+        assert!(
+            PortError::Scan("代理 socks5://proxy-pool:1080 探活失败: timeout".into())
+                .is_transient()
+        );
+        assert!(PortError::Kafka(
+            "broker 拒绝 (topic=port-results part=0 code=7): deadline passed".into()
+        )
+        .is_transient());
+        // 永久：schema 拒（code=87）/ topic 缺（code=3）/ 本地文件错
+        assert!(!PortError::Kafka("broker 拒绝 (code=87)".into()).is_transient());
+        assert!(!PortError::Kafka("broker 拒绝 (code=3)".into()).is_transient());
+        assert!(!PortError::Io("read avsc".into()).is_transient());
+    }
 
     #[test]
     fn common_ports_contain_artex_and_dbs() {
