@@ -15,8 +15,6 @@ pub struct WorkerEntry {
 pub struct AppState {
     /// nameless Client：读全应用工作流（运营者视图）
     pub client: Client,
-    /// Kafka broker（submit_spider_job 投递用）
-    pub kafka_broker: String,
     /// Bearer 鉴权；None = dev 无鉴权
     pub token: Option<String>,
     /// IP ACL（生产必设：只允许我们的出口）；None = dev 不限
@@ -50,12 +48,8 @@ impl AppState {
             }),
         )?;
 
-        let kafka_broker = std::env::var("KAFKA_BROKER_URL")
-            .unwrap_or_else(|_| "tcp://nisshi:9092".to_owned());
-
         Ok(Self {
             client,
-            kafka_broker,
             token: std::env::var("CONTROL_API_TOKEN").ok().filter(|t| !t.is_empty()),
             allowed_ips: std::env::var("CONTROL_ALLOWED_IPS")
                 .ok()

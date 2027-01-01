@@ -25,14 +25,10 @@ use std::path::PathBuf;
 
 mod nu_embed;
 
-use worker_core::app::run_app;
 use worker_core::config::R2Config;
-use worker_core::poller::{ConsumedRecord, PollerConfig};
-use worker_core::publish::produce_json;
 use worker_core::r2::{build_store, put_bytes, sha256_hex};
 
 const APP_NAME: &str = "worker-pipe";
-const INPUT_TOPIC: &str = "nu";
 const OUTPUT_TOPIC: &str = "nu-done";
 /// workflow id 前缀（KAFKA_GROUP_ID 消费位锚定旧名 worker-shell 不动——
 /// 改前缀=新 id 序列=历史任务对不上；queue 边侧 id 由 control 派生）
@@ -638,7 +634,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker_core::app::serve_admin(APP_NAME, 3009, dbos).await;
     }
 
-    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
+    Ok(()) // queue 边唯一形态（bus-retire 收网）
 }
 
 #[cfg(test)]

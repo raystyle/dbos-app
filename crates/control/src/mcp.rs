@@ -149,7 +149,7 @@ impl ControlTools {
         )
         .await
         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
-        ok_text(json!({ "url": url }).to_string())
+        ok_text(json!({ "url": url.to_string() }).to_string())
     }
 
     #[tool(description = "下达爬取任务（核心操作）：控制爬什么（url/mode/patterns/max_pages）与怎么爬（key_prefix 等）。llms 模式=分析 llms.txt markdown 抽取链接批量采集语料；spider=页面爬取收集匹配文件；direct=直下单文件。任务持久化执行，完成后 list_artifacts/presign_artifact 取产物")]
@@ -175,38 +175,20 @@ impl ControlTools {
         if let Some(v) = req.patterns { m.insert("patterns".into(), serde_json::json!(v)); }
         if let Some(v) = req.key_prefix { m.insert("key_prefix".into(), serde_json::json!(v)); }
         let value = serde_json::Value::Object(m);
-        // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（download_files，queue downloader）
-        if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-            let wf_id = crate::rest::enqueue_queue_pub(
-                &self.state, "downloader", "worker-downloader", "download_files", &req.url,
-                serde_json::json!({"jobs": [value]}),
-            )
-            .await
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
-            return ok_text(
-                serde_json::json!({
-                    "submitted": true, "mode": mode, "edge": "queue", "workflow_id": wf_id,
-                    "hint": "list_workflows 查执行进度（id 前缀 downloader:queue:），完成后 list_artifacts 查产物",
-                })
-                .to_string(),
-            );
-        }
-        worker_core::publish::produce_json(
-            &self.state.kafka_broker,
-            "downloads",
-            0,
-            vec![(Some(job_key), value)],
+        // v2 收网：直 enqueue——queue 边唯一形态
+        let wf_id = crate::rest::enqueue_queue_pub(
+            &self.state, "downloader", "worker-downloader", "download_files", &req.url,
+            serde_json::json!({"jobs": [value]}),
         )
         .await
         .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
-        ok_text(
+        return ok_text(
             serde_json::json!({
-                "submitted": true,
-                "mode": mode,
-                "hint": "已持久化投递到 downloads topic；list_workflows 查执行进度（前缀 download:），完成后 list_artifacts 查产物",
+                "submitted": true, "mode": mode, "edge": "queue", "workflow_id": wf_id,
+                "hint": "list_workflows 查执行进度（id 前缀 downloader:queue:），完成后 list_artifacts 查产物",
             })
             .to_string(),
-        )
+        );
     }
 
     #[tool(description = "下达浏览器抓取任务：chrome-service 真实渲染目标页（重 JS/X 站静态爬不动的补位），抽取表达式可定制（缺省=标题+正文文本）。产物进 pages 流（三温度层：Quickwit 检索/Basin 归档），cleaned/ R2 可直取。任务持久化执行")]
@@ -222,38 +204,20 @@ impl ControlTools {
         if let Some(v) = req.key_prefix { m.insert("key_prefix".into(), serde_json::json!(v)); }
         if let Some(v) = req.instance_id { m.insert("instance_id".into(), serde_json::json!(v)); }
         let value = serde_json::Value::Object(m);
-        // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（browse_site，queue browser）
-        if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-            let wf_id = crate::rest::enqueue_queue_pub(
-                &self.state, "browser", "worker-browser", "browse_site", &req.url,
-                serde_json::json!({"jobs": [value]}),
-            )
-            .await
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
-            return ok_text(
-                serde_json::json!({
-                    "submitted": true, "url": req.url, "edge": "queue", "workflow_id": wf_id,
-                    "hint": "list_workflows 查执行进度（id 前缀 browser:queue:），完成后 pages 流/Quickwit 检索",
-                })
-                .to_string(),
-            );
-        }
-        worker_core::publish::produce_json(
-            &self.state.kafka_broker,
-            "browse",
-            0,
-            vec![(Some(job_key), value)],
+        // v2 收网：直 enqueue——queue 边唯一形态
+        let wf_id = crate::rest::enqueue_queue_pub(
+            &self.state, "browser", "worker-browser", "browse_site", &req.url,
+            serde_json::json!({"jobs": [value]}),
         )
         .await
         .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
-        ok_text(
+        return ok_text(
             serde_json::json!({
-                "submitted": true,
-                "url": req.url,
-                "hint": "已持久化投递到 browse topic；list_workflows 查执行进度（前缀 browse:），完成后 products 在 pages 流/Quickwit 检索",
+                "submitted": true, "url": req.url, "edge": "queue", "workflow_id": wf_id,
+                "hint": "list_workflows 查执行进度（id 前缀 browser:queue:），完成后 pages 流/Quickwit 检索",
             })
             .to_string(),
-        )
+        );
     }
 
     #[tool(description = "遥测数据分析总览：工作流统计（按 app/status）+ 语料索引量（回执/pages）+ CF 计费水位（catalog 操作/compaction 近30天 vs 免费线）。三源合一，子源故障只影响自己字段")]

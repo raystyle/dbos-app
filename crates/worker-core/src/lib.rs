@@ -17,14 +17,10 @@
 //! - tracing 默认写 **stdout**（不是 stderr）
 
 pub mod app;
-pub mod avro;
 pub mod lake;
 pub mod compute;
 pub mod config;
-pub mod consume;
-pub mod poller;
 pub mod probe;
-pub mod publish;
 pub mod retry;
 pub mod telemetry;
 pub mod r2;

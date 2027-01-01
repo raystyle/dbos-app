@@ -17,7 +17,6 @@
 
 use dbos::DBOS;
 use serde::{Deserialize, Serialize};
-use worker_core::publish::produce_json;
 
 mod parse;
 
@@ -419,7 +418,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workflow = dbos.register_workflow("scan_targets", scan_targets)?;
 
-    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
+    Ok(()) // queue 边唯一形态（bus-retire 收网）
 }
 
 #[cfg(test)]

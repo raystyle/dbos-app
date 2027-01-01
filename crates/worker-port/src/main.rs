@@ -304,7 +304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workflow = dbos.register_workflow("scan_ports", scan_ports)?;
 
-    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
+    Ok(()) // queue 边唯一形态（bus-retire 收网）
 }
 
 #[cfg(test)]

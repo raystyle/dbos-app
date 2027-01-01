@@ -23,8 +23,6 @@ use dbos::DBOS;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use worker_core::avro::produce_avro;
-use worker_core::publish::produce_json;
 
 const APP_NAME: &str = "worker-quake";
 const INPUT_TOPIC: &str = "asset";
@@ -847,7 +845,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     }
 
-    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
+    Ok(()) // queue 边唯一形态（bus-retire 收网）
 }
 
 #[cfg(test)]

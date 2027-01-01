@@ -18,7 +18,6 @@ use dbos::DBOS;
 use serde::{Deserialize, Serialize};
 use worker_core::compute::run_blocking;
 use worker_core::config::R2Config;
-use worker_core::publish::produce_json;
 use worker_core::r2::{build_store, presign_get};
 
 mod crawl;
@@ -762,5 +761,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workflow = dbos.register_workflow("download_files", download_files)?;
 
-    unreachable!("queue edge above returns; poller retired (v2-bus-retire)")
+    Ok(()) // queue 边唯一形态（bus-retire 收网）
 }

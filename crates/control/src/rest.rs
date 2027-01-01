@@ -343,39 +343,18 @@ async fn submit_scan(
     if let Some(paths) = req.paths.as_deref().filter(|p| !p.is_empty()) {
         m.insert("paths".into(), json!(paths));
     }
-    // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（scan_targets，queue http）
-    if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-        let wf_id = enqueue_queue(
-            &state, "http", "worker-http", "scan_targets", "http",
-            serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
-        )
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        return Ok(Json(json!({
-            "submitted": true, "targets": req.targets.len(),
-            "edge": "queue", "workflow_id": wf_id,
-            "hint": "GET /api/v1/workflows/{id} 查进度"
-        })));
-    }
-    let key = format!("px-{}", _now_millis());
-    let offset = worker_core::publish::produce_json(
-        &state.kafka_broker,
-        "http",
-        0,
-        vec![(Some(key), serde_json::Value::Object(m))],
+    // v2 收网：直 enqueue（scan_targets，queue http）——queue 边唯一形态
+    let wf_id = enqueue_queue(
+        &state, "http", "worker-http", "scan_targets", "http",
+        serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
     )
     .await
-    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    // poller 单记录批的 workflow_id 可精确预判；并批时为 hint（px jobs 校正）
-    let hint = offset.map(|o| format!("scan:http:0:worker-scan:{o}"));
-    Ok(Json(json!({
-        "submitted": true,
-        "targets": req.targets.len(),
-        "topic": "http",
-        "offset": offset,
-        "workflow_id_hint": hint,
-        "hint": "px jobs 查实际 workflow_id / px watch 等终态"
-    })))
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    return Ok(Json(json!({
+        "submitted": true, "targets": req.targets.len(),
+        "edge": "queue", "workflow_id": wf_id,
+        "hint": "GET /api/v1/workflows/{id} 查进度"
+    })));
 }
 
 /// 投递浏览器任务（browse topic → worker-browser → bcm-fork MCP）
@@ -418,39 +397,19 @@ async fn submit_browse(
     if let Some(s) = req.script.filter(|s| !s.trim().is_empty()) {
         m.insert("script".into(), json!(s));
     }
-    // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（browse_site，queue browser）
-    if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-        let url = m.get("url").and_then(|u| u.as_str()).unwrap_or("browse").to_owned();
-        let wf_id = enqueue_queue(
-            &state, "browser", "worker-browser", "browse_site", &url,
-            serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
-        )
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        return Ok(Json(json!({
-            "submitted": true, "url": req.url,
-            "edge": "queue", "workflow_id": wf_id,
-            "hint": "GET /api/v1/workflows/{id} 查进度"
-        })));
-    }
-    let key = format!("px-{}", _now_millis());
-    let offset = worker_core::publish::produce_json(
-        &state.kafka_broker,
-        "web",
-        0,
-        vec![(Some(key), serde_json::Value::Object(m))],
+    // v2 收网：直 enqueue（browse_site，queue browser）——queue 边唯一形态
+    let url = m.get("url").and_then(|u| u.as_str()).unwrap_or("browse").to_owned();
+    let wf_id = enqueue_queue(
+        &state, "browser", "worker-browser", "browse_site", &url,
+        serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
     )
     .await
-    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("browse:web:0:worker-browser:{o}"));
-    Ok(Json(json!({
-        "submitted": true,
-        "url": req.url,
-        "topic": "web",
-        "offset": offset,
-        "workflow_id_hint": hint,
-        "hint": "px jobs 查进度；产物落 R2 cleaned/ + pages 流"
-    })))
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    return Ok(Json(json!({
+        "submitted": true, "url": req.url,
+        "edge": "queue", "workflow_id": wf_id,
+        "hint": "GET /api/v1/workflows/{id} 查进度"
+    })));
 }
 
 /// 投递管道任务（nu 白名单脚本清洗/聚合；worker-pipe 消费，原 shell/jobs 更名 owner 裁定 2027-01-01）
@@ -513,51 +472,28 @@ async fn submit_pipe(
     if let Some(t) = req.gold_table.filter(|t| !t.trim().is_empty()) {
         m.insert("gold_table".into(), json!(t));
     }
-    // v2 queue 边（dbos-native-v2 裁决）：QUEUE_EDGE_SUBMIT=1 时跳过 Kafka,
-    // 经 DBOS Client 直 enqueue worker-pipe 的 nu 队列——历史幂等挂
-    // workflow_id(确定性,含 SUCCESS/ERROR 终态复用),不挂 deduplication_id
-    // (仅活跃态);分区键=script(同脚本串行,异脚本并发)。
-    if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-        let wf_id = format!("pipe:nu:queue:{}", _now_millis());
-        let mut opts = dbos::EnqueueOptions::new("pipe");
-        opts.workflow_id = Some(wf_id.as_str());
-        opts.partition_key = Some(req.script.as_str());
-        opts.app_name = Some("worker-pipe");
-        state
-            .client
-            .enqueue_with::<serde_json::Value, serde_json::Value, dbos::sysdb::Error>(
-                dbos::sysdb::types::QualifiedWorkflowName::new("run_pipe"),
-                serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
-                opts,
-            )
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("enqueue: {e}")))?;
-        return Ok(Json(json!({
-            "submitted": true,
-            "script": req.script,
-            "edge": "queue",
-            "workflow_id": wf_id,
-            "hint": "px jobs 查进度；结果入 output topic（>900KB 走 R2 引用行）"
-        })));
-    }
-    let key = format!("px-{}", _now_millis());
-    let offset = worker_core::publish::produce_json(
-        &state.kafka_broker,
-        "nu",
-        0,
-        vec![(Some(key), serde_json::Value::Object(m))],
-    )
-    .await
-    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("pipe:nu:0:worker-pipe:{o}"));
-    Ok(Json(json!({
+    // v2 收网：直 enqueue worker-pipe 的 pipe 队列——历史幂等挂 workflow_id
+    let wf_id = format!("pipe:nu:queue:{}", _now_millis());
+    let mut opts = dbos::EnqueueOptions::new("pipe");
+    opts.workflow_id = Some(wf_id.as_str());
+    opts.partition_key = Some(req.script.as_str());
+    opts.app_name = Some("worker-pipe");
+    state
+        .client
+        .enqueue_with::<serde_json::Value, serde_json::Value, dbos::sysdb::Error>(
+            dbos::sysdb::types::QualifiedWorkflowName::new("run_pipe"),
+            serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
+            opts,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("enqueue: {e}")))?;
+    return Ok(Json(json!({
         "submitted": true,
         "script": req.script,
-        "topic": "nu",
-        "offset": offset,
-        "workflow_id_hint": hint,
+        "edge": "queue",
+        "workflow_id": wf_id,
         "hint": "px jobs 查进度；结果入 output topic（>900KB 走 R2 引用行）"
-    })))
+    })));
 }
 
 /// 投递 Quake 资产查询任务（quake topic 经 control produce）
@@ -618,39 +554,19 @@ async fn submit_quake(
     if let Some(ips) = req.ips.as_deref().filter(|i| !i.is_empty()) {
         m.insert("ips".into(), json!(ips));
     }
-    // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（fetch_quake，queue quake）
-    if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
-        let key = m.get("query").and_then(|q| q.as_str()).unwrap_or("quake").to_owned();
-        let wf_id = enqueue_queue(
-            &state, "quake", "worker-quake", "fetch_quake", &key,
-            serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
-        )
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        return Ok(Json(json!({
-            "submitted": true, "query": req.query,
-            "edge": "queue", "workflow_id": wf_id,
-            "hint": "GET /api/v1/workflows/{id} 查进度"
-        })));
-    }
-    let key = format!("px-{}", _now_millis());
-    let offset = worker_core::publish::produce_json(
-        &state.kafka_broker,
-        "asset",
-        0,
-        vec![(Some(key), serde_json::Value::Object(m))],
+    // v2 收网：直 enqueue（fetch_quake，queue quake）——queue 边唯一形态
+    let key = m.get("query").and_then(|q| q.as_str()).unwrap_or("quake").to_owned();
+    let wf_id = enqueue_queue(
+        &state, "quake", "worker-quake", "fetch_quake", &key,
+        serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
     )
     .await
-    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("quake:asset:0:worker-quake:{o}"));
-    Ok(Json(json!({
-        "submitted": true,
-        "query": req.query,
-        "topic": "asset",
-        "offset": offset,
-        "workflow_id_hint": hint,
-        "hint": "px jobs 查实际 workflow_id / 限流由 worker 内 AIMD 自适应"
-    })))
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    return Ok(Json(json!({
+        "submitted": true, "query": req.query,
+        "edge": "queue", "workflow_id": wf_id,
+        "hint": "GET /api/v1/workflows/{id} 查进度"
+    })));
 }
 
 /// 重复任务：fork 全量重放（继承原 inputs 从 step 0 重跑，新 workflow_id）
@@ -787,7 +703,7 @@ async fn presign(
     let url = worker_core::r2::presign_get(&store, &q.key, Duration::from_secs(q.ttl_secs))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({ "url": url, "ttl_secs": q.ttl_secs })))
+    Ok(Json(json!({ "url": url.to_string(), "ttl_secs": q.ttl_secs })))
 }
 
 #[derive(Deserialize)]
