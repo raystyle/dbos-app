@@ -746,7 +746,7 @@ async fn quake_page_step(
             }
             let n = rows.len();
             if !rows.is_empty() {
-                produce_hosts(&rows).await?;
+                produce_hosts(&rows, &job_id).await?;
             }
             n
         }
@@ -760,7 +760,7 @@ async fn quake_page_step(
             }
             let n = rows.len();
             if !rows.is_empty() {
-                produce_services(&rows).await?;
+                produce_services(&rows, &job_id).await?;
             }
             n
         }
@@ -775,7 +775,7 @@ async fn quake_page_step(
 
 /// service 行入 quake-service 流（Avro OCF；Nisshi→Basin 湖写；
 /// 空页不发空批——毒丸判例；字节切块防 1MiB 帽）
-async fn produce_services(rows: &[ServiceRow]) -> Result<(), QuakeError> {
+async fn produce_services(rows: &[ServiceRow], job_id: &str) -> Result<(), QuakeError> {
     // v2 收网：Kafka avro → bronze Delta（quake_service 表；结构化列）
     quake_to_bronze(
         "quake_service",
@@ -790,11 +790,12 @@ async fn produce_services(rows: &[ServiceRow]) -> Result<(), QuakeError> {
                 "_source": "quake",
             })
         }).collect(),
+        &job_id,
     ).await
 }
 
 /// host 行入 quake-host 流
-async fn produce_hosts(rows: &[HostRow]) -> Result<(), QuakeError> {
+async fn produce_hosts(rows: &[HostRow], job_id: &str) -> Result<(), QuakeError> {
     // v2 收网：Kafka avro → bronze Delta（quake_host 表）
     quake_to_bronze(
         "quake_host",
@@ -809,12 +810,22 @@ async fn produce_hosts(rows: &[HostRow]) -> Result<(), QuakeError> {
                 "_source": "quake",
             })
         }).collect(),
+        job_id,
     ).await
 }
 
 /// bronze 直写共用（quake 两 dataset 合流；Delta append 原子+幂等——
 /// 1MiB 帽/字节切块判例随 Kafka 退役，Delta 无批帽约束）
-async fn quake_to_bronze(table: &str, rows: Vec<serde_json::Value>) -> Result<(), QuakeError> {
+/// batch_id 修正（2027-01-02 收账：10000 条查询只入湖 1015 行根因）：
+/// 原用 wf_id 作 batch_id——同 workflow 的 100 页共用同一 staging key
+/// （lake-staging/{table}/{batch_id}.parquet）后页覆盖前页，且 Delta
+/// 幂等预查按 _batch_id 见首 commit 即跳过后续页。修正：含页序
+/// （job_id 粒度——每 job 每 dataset 唯一）。
+async fn quake_to_bronze(
+    table: &str,
+    rows: Vec<serde_json::Value>,
+    batch_id: &str,
+) -> Result<(), QuakeError> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -822,7 +833,7 @@ async fn quake_to_bronze(table: &str, rows: Vec<serde_json::Value>) -> Result<()
         .map_err(|e| QuakeError::Io(e.to_string()))?;
     let wf_id = dbos::workflow_id().unwrap_or_default();
     worker_core::lake::commit_layer(
-        "bronze", &cfg, table, &wf_id, &wf_id, "quake", "fetch_quake", &rows, true,
+        "bronze", &cfg, table, batch_id, &wf_id, "quake", "fetch_quake", &rows, true,
     )
     .await
     .map_err(|e| QuakeError::Io(format!("bronze commit: {e}")))?;
