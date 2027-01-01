@@ -179,10 +179,15 @@ struct HostRow {
 // 形不需要——单进程 tokio Mutex 即互斥；落盘只为跨启动存续
 // ---------------------------------------------------------------------------
 
+// AIMD 参数（owner 收账 2027-01-02「退避不够 都是 api 调用频繁」）：
+// 下限 800ms 是持续 q3005 的根因——免费配额约 1 req/3s，连续成功线性降
+// 200ms/次 几页就触底 800ms 然后撞墙；升得慢（指数但被 OK 清零）降得快，
+// 稳态在限流线上震荡。修正：下限=初始节奏 3s（不再探索更快），步降
+// 500ms（半衰慢），撞墙翻倍节奏保留。
 const RL_INIT_MS: u64 = 3_000;
-const RL_MIN_MS: u64 = 800;
+const RL_MIN_MS: u64 = 3_000;
 const RL_MAX_MS: u64 = 300_000;
-const RL_STEP_DOWN_MS: u64 = 200;
+const RL_STEP_DOWN_MS: u64 = 500;
 const RL_COOLDOWN_MS: u64 = 30_000;
 
 fn rl_clamp(v: u64) -> u64 {
@@ -421,10 +426,17 @@ async fn quake_scroll_page(
             .await
             .map_err(|e| QuakeError::Quake(format!("响应解析失败: {e}")))?;
 
-        // 限流信号（q3005 错误码或 HTTP 429）：喂限流器后重试本页
-        let code = json.get("code").and_then(|c| c.as_i64());
-        let limited = code == Some(3005)
-            || code.map(|c| c.to_string()).as_deref() == Some("q3005")
+        // 限流信号（q3005 错误码或 HTTP 429）：喂限流器后重试本页。
+        // code 三形判例（owner 收账 2027-01-02「退避不够」根因②）：
+        // 实发 code 是字符串 "q3005"（带 JSON 引号）——as_i64()=None 且
+        // Value.to_string() 带引号都不匹配，检测漏导致限流信号从错误信封
+        // 分支外泄为 step 级错误（绕过限流器直接打 DBOS 重试风暴）。
+        // 修正：字符串形剥引号后比较。
+        let code_num = json.get("code").and_then(|c| c.as_i64());
+        let code_str = json.get("code").and_then(|c| c.as_str()).map(|s| s.trim_matches('"'));
+        let limited = code_num == Some(3005)
+            || code_str == Some("q3005")
+            || code_num == Some(429)
             || status.as_u16() == 429;
         if limited {
             rl.report_limited(retry_after).await;
