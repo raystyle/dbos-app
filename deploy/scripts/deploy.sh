@@ -34,7 +34,7 @@ for s in $SERVICES; do
   ssh "$PI" "cd $REMOTE_DIR && ./deploy/up.sh up -d $s --wait 2>&1 | tail -1"
   # 容器内二进制 sha 校验(静默旧层防线——不符即中止)
   CSHA=$(ssh "$PI" "docker exec dbos-\$(echo $s | tr '_' '-') sha256sum /usr/local/bin/$s 2>/dev/null | cut -d' ' -f1" || echo "")
-  LSHA=$(ssh "$PI" "awk -v b=$s '$2 == "bins/"b' $REMOTE_DIR/bins/SHA256SUMS | cut -d' ' -f1" || echo "")
+  LSHA=$(ssh "$PI" "grep '  bins/'$s'\$' $REMOTE_DIR/bins/SHA256SUMS | cut -d' ' -f1" || echo "")
   if [ -n "$CSHA" ] && [ "$CSHA" != "$LSHA" ]; then
     echo "✗ $s 容器二进制与 bins 不符($CSHA vs $LSHA)——静默旧层!中止"
     exit 1
