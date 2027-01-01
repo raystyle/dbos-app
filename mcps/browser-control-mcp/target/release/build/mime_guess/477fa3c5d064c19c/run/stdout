@@ -1,1 +1,0 @@
-cargo:rustc-env=MIME_TYPES_GENERATED_PATH=/Users/ray/repos/dbos-app/mcps/browser-control-mcp/target/release/build/mime_guess/477fa3c5d064c19c/out/mime_types_generated.rs
