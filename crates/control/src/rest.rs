@@ -336,6 +336,9 @@ struct BrowseSubmitReq {
     /// bcm-fork 实例 id（多实例分流）
     #[serde(default)]
     instance_id: Option<String>,
+    /// node 脚本引擎门（学 pipe）：js 脚本操作 CDP（deploy/scripts/js/ 白名单）
+    #[serde(default)]
+    script: Option<String>,
 }
 
 async fn submit_browse(
@@ -355,6 +358,9 @@ async fn submit_browse(
     }
     if let Some(i) = req.instance_id.filter(|i| !i.trim().is_empty()) {
         m.insert("instance_id".into(), json!(i));
+    }
+    if let Some(s) = req.script.filter(|s| !s.trim().is_empty()) {
+        m.insert("script".into(), json!(s));
     }
     let key = format!("px-{}", _now_millis());
     let offset = worker_core::publish::produce_json(

@@ -11,6 +11,8 @@ COPY --from=ghcr.io/astral-sh/uv:python3.12-bookworm /usr/local/bin/uv /usr/loca
 COPY --from=ghcr.io/astral-sh/uv:python3.12-bookworm /usr/local/bin/uvx /usr/local/bin/uvx
 # nushell 清洗引擎（windmill 同款 COPY --from 单二进制）
 COPY --from=ghcr.io/nushell/nushell:0.101.0-bookworm /usr/bin/nu /usr/local/bin/nu
+# node 运行时（worker-browser 的 CDP js 脚本引擎——学 pipe 的 nu 形）
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 # 湖写脚本（Delta 路径表，无目录服务：DELTA_LAKE_SCRIPT 缺省 /scripts/delta_lake.py；
 # bronze_lake.py 旧 Iceberg 链留档退役）
 COPY deploy/scripts/delta_lake.py /scripts/delta_lake.py

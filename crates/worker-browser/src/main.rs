@@ -25,6 +25,8 @@ use worker_core::r2::build_store;
 mod mcp;
 
 const APP_NAME: &str = "worker-browser";
+/// node 脚本超时秒（学 NU_TIMEOUT_SECS 形）
+const NODE_TIMEOUT_SECS: u64 = 300;
 const INPUT_TOPIC: &str = "web";
 const ID_PREFIX: &str = "browse";
 /// R2 清洗产物前缀（与 worker-downloader 的 cleaned/ 同根）
@@ -64,6 +66,12 @@ struct BrowseJob {
     /// bcm-fork 实例 id（多实例分流用）；缺省 default
     #[serde(default)]
     instance_id: Option<String>,
+    /// node 脚本引擎门（owner 裁定 2027-01-01：Chrome 操作学 pipe——
+    /// 挂载 node 的 js 操作 CDP 完成任务）：设此字段时走 node 执行器
+    /// （deploy/scripts/js/ 白名单脚本，同 nu 热挂载模式），忽略
+    /// bcm-fork 路径；params = {url, expression, ...} 透传脚本
+    #[serde(default)]
+    script: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,13 +114,23 @@ async fn browse_site(input: BatchInput) -> dbos::Result<BatchOutput, BrowserErro
     let wf_id = dbos::workflow_id().unwrap_or_default();
 
     // step 1: 逐页浏览抽取（页面级原子——见模块注释幂等判例）
-    let jobs0 = input.jobs.clone();
-    let pages: Vec<PageContent> =
+    // node 引擎门（学 pipe）：job 带 script 字段走 js 脚本操作 CDP
+    let use_node = input.jobs.iter().any(|j| j.script.is_some());
+    let pages: Vec<PageContent> = if use_node {
+        let jobs0 = input.jobs.clone();
+        dbos::step::<Vec<PageContent>, BrowserError, _, _>("node_browse", move || {
+            let jobs = jobs0.clone();
+            async move { node_browse_all(jobs).await.map_err(dbos::Error::Application) }
+        })
+        .await?
+    } else {
+        let jobs0 = input.jobs.clone();
         dbos::step::<Vec<PageContent>, BrowserError, _, _>("browse", move || {
             let jobs = jobs0.clone();
             async move { browse_all(jobs).await.map_err(dbos::Error::Application) }
         })
-        .await?;
+        .await?
+    };
 
     // step 2: 产物落位（R2 cleaned/ + pages Avro 流）
     let pages2 = pages.clone();
@@ -128,6 +146,84 @@ async fn browse_site(input: BatchInput) -> dbos::Result<BatchOutput, BrowserErro
     .await?;
 
     Ok(BatchOutput { receipts })
+}
+
+/// node 引擎执行器（学 pipe 的 run_nu 形）：js 白名单脚本 + CDP。
+/// 脚本签名（与 nu 同构契约）：`node <script.js> <job.json>`，
+/// stdout = JSON {rows: [{url, title, evaluated, ...}]}。
+/// CDP 目标：CDP_HTTP env（缺省 http://127.0.0.1:9222——compose 的
+/// chrome 服务面）。
+async fn node_browse_all(jobs: Vec<BrowseJob>) -> Result<Vec<PageContent>, BrowserError> {
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let script_name = job.script.clone().unwrap_or_default();
+        // 白名单校验（同 pipe：文件名形，拒穿越）
+        if script_name.is_empty()
+            || script_name.contains('/')
+            || script_name.contains('\\')
+            || script_name.contains("..")
+            || !script_name.ends_with(".js")
+        {
+            return Err(BrowserError::Browse(format!(
+                "脚本名 {script_name:?} 不在白名单形（须为 JS_SCRIPT_DIR 下的 .js 文件名）"
+            )));
+        }
+        let dir = std::env::var("JS_SCRIPT_DIR").unwrap_or_else(|_| "/scripts/js".into());
+        let script_path = std::path::PathBuf::from(dir).join(&script_name);
+        let job_id = format!("{}-node", dbos::workflow_id().unwrap_or_default());
+        let tmp = std::env::temp_dir().join(&job_id);
+        tokio::fs::create_dir_all(&tmp)
+            .await
+            .map_err(|e| BrowserError::Io(e.to_string()))?;
+        let job_path = tmp.join("job.json");
+        let job_json = serde_json::json!({
+            "job_id": job_id,
+            "workflow_id": dbos::workflow_id().unwrap_or_default(),
+            "inputs": [],
+            "params": {
+                "url": job.url,
+                "expression": job.js,
+            },
+        });
+        tokio::fs::write(&job_path, serde_json::to_vec(&job_json).unwrap())
+            .await
+            .map_err(|e| BrowserError::Io(e.to_string()))?;
+
+        // node 子进程（kill_on_drop + 时间闸——毒丸可杀，学 nu v1 形）
+        let fut = tokio::process::Command::new("node")
+            .arg(&script_path)
+            .arg(&job_path)
+            .env("CDP_HTTP", std::env::var("CDP_HTTP").unwrap_or_else(|_| "http://127.0.0.1:9222".into()))
+            .kill_on_drop(true)
+            .output();
+        let outp = tokio::time::timeout(
+            std::time::Duration::from_secs(NODE_TIMEOUT_SECS),
+            fut,
+        )
+        .await
+        .map_err(|_| BrowserError::Browse(format!("node 超时 {NODE_TIMEOUT_SECS}s")))?
+        .map_err(|e| BrowserError::Browse(format!("spawn node: {e}")))?;
+        if !outp.status.success() {
+            let stderr = String::from_utf8_lossy(&outp.stderr);
+            return Err(BrowserError::Browse(format!(
+                "node exit {}: {}",
+                outp.status,
+                stderr.chars().take(500).collect::<String>()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&outp.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| BrowserError::Browse(format!("node stdout 非 JSON: {e}")))?;
+        let rows = parsed["rows"].as_array().cloned().unwrap_or_default();
+        for row in rows {
+            out.push(PageContent {
+                final_url: row["url"].as_str().unwrap_or(&job.url).to_owned(),
+                title: row["title"].as_str().unwrap_or_default().to_owned(),
+                text: row["evaluated"]["text"].as_str().unwrap_or_default().to_owned(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// 逐任务：MCP 握手 → navigate → evaluate_js → PageContent。

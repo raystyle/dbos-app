@@ -181,6 +181,22 @@ services:
       qw-probe: {condition: service_healthy, restart: true}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
+  # chrome CDP 目标（owner 裁定 2027-01-01：worker-browser 直接开放 CDP 面）
+  # profile 持久卷（人肉会话面：UI 登陆保持 Chrome 会话状态——重建不丢）
+  chrome-cdp:
+    image: zenika/alpine-chrome:124
+    container_name: dbos-chrome-cdp
+    restart: unless-stopped
+    command:
+      - --remote-debugging-address=0.0.0.0
+      - --remote-debugging-port=9222
+      - --no-sandbox
+      - --user-data-dir=/data/profile
+      - about:blank
+    volumes:
+      - chromeprofile:/data/profile
+    deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
+
   worker-browser:
     image: dbos-app-workers:latest
     container_name: dbos-worker-browser
@@ -200,13 +216,18 @@ services:
       WORKER_ADMIN_PORT: "3005"
       # chrome-service（bcm-fork streamable HTTP MCP 面；tailscale IP 可达）
       BROWSE_MCP_URL: http://100.64.0.10:8080/mcp
+      # node 引擎门（学 pipe）：js 脚本热挂载卷 + CDP 直连 chrome-cdp 容器
+      JS_SCRIPT_DIR: /scripts/js
+      CDP_HTTP: http://chrome-cdp:9222
       PAGES_AVSC: /schema/pages.avsc
       PAGES_TOPIC: pages
     volumes:
       - ./etc/schema:/schema:ro
+      - ./deploy/scripts/js:/scripts/js
     depends_on:
       postgres: {condition: service_healthy}
       nisshi: {condition: service_started}
+      chrome-cdp: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
   worker-http:
@@ -484,6 +505,7 @@ services:
     container_name: dbos-gluetun-3
 
 volumes:
+  chromeprofile:
   pgdata:
   oodata:
   vectordata:
