@@ -102,7 +102,7 @@ pub async fn commit_bronze(
     source: &str,
     source_ref: &str,
     rows: &[serde_json::Value],
-    create_if_missing: bool,
+    create_if_missing: bool, // 留接口兼容：Delta write_delta append 自建表，无需建表门
 ) -> Result<serde_json::Value, String> {
     commit_layer("bronze", cfg, table, batch_id, workflow_id, source, source_ref, rows, create_if_missing).await
 }
@@ -130,21 +130,20 @@ pub async fn commit_layer(
         return Ok(serde_json::json!({"committed": false, "reason": "empty_batch"}));
     };
     // 确定性 staging 键：同批重写同键（崩溃孤儿自愈）
-    let staging_key = format!("{layer}-staging/{table}/{batch_id}.parquet");
+    let staging_key = format!("lake-staging/{layer}/{table}/{batch_id}.parquet");
     put_bytes(cfg, &staging_key, parquet)
         .await
         .map_err(|e| format!("staging upload: {e}"))?;
 
-    // bronze_lake.py 从 R2 拉 staging 文件再 commit（同容器网络直连 R2）
+    // delta_lake.py 从 R2 拉 staging 文件再 commit（Delta 路径表，无目录服务）
     let endpoint = cfg.endpoint();
-    let script = std::env::var("BRONZE_LAKE_SCRIPT")
-        .unwrap_or_else(|_| "/scripts/bronze_lake.py".into());
+    let script = std::env::var("DELTA_LAKE_SCRIPT")
+        .unwrap_or_else(|_| "/scripts/delta_lake.py".into());
     let mut cmd = tokio::process::Command::new("uv");
     cmd.arg("run")
         .arg(script)
         .arg("commit")
-        .arg(table)
-        .arg("--namespace").arg(layer)
+        .arg(format!("{layer}/{table}"))
         .arg(&staging_key)
         .arg("--r2-staging")
         .arg("--batch-id").arg(batch_id)
@@ -155,12 +154,8 @@ pub async fn commit_layer(
         .env("R2_BUCKET", &cfg.bucket)
         .env("R2_ACCESS_KEY_ID", &cfg.access_key_id)
         .env("R2_SECRET_ACCESS_KEY", &cfg.secret_access_key)
-        .env("CF_CATALOG_TOKEN", std::env::var("CF_CATALOG_TOKEN").unwrap_or_default())
         .env("AWS_ENDPOINT", &endpoint)
         .kill_on_drop(true);
-    if create_if_missing {
-        cmd.arg("--create-if-missing");
-    }
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         cmd.output(),
