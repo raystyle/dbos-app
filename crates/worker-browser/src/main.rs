@@ -455,6 +455,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app:
 
     let config = worker_core::app::worker_config(APP_NAME);
     let dbos = DBOS::new(config);
+    let _workflow = dbos.register_workflow("browse_site", browse_site)?;
+
+        // v2 收网（架构 review 切序）：QUEUE_EDGE=1 切 DBOS 原生 queue
+        //（无 Kafka 消费）；缺省走 topic poller（对账期双轨）
+        if std::env::var("QUEUE_EDGE").unwrap_or_default() == "1" {
+            return worker_core::app::run_queue_edge(
+                APP_NAME,
+                std::env::var("WORKER_ADMIN_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(3005),
+                dbos,
+                "browser",
+                2,
+                None,
+            )
+            .await;
+        }
+
     let workflow = dbos.register_workflow("browse_site", browse_site)?;
 
     // 四接口面（owner 定形：MCP=agent / API=DBOS 原生 / CDP=直通 / UI=人看）

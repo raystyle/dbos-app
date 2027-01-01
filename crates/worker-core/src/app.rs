@@ -159,6 +159,35 @@ where
     Ok(())
 }
 
+/// queue 边模式引导（五 worker 收网模板——pipe 判例泛化）：
+/// launch → register_queue → 可选 spawn 附加循环 → serve_admin。
+/// `queue_name` 归本 app 所有（注册即持有）；`extra` 在 launch 后
+/// 运行（如 pipe 的 silver sync 循环）。
+pub async fn run_queue_edge(
+    app_name: &str,
+    admin_port: u16,
+    dbos: DBOS,
+    queue_name: &str,
+    concurrency: usize,
+    extra: Option<tokio::task::JoinHandle<()>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    dbos.launch().await?;
+    dbos.register_queue(
+        queue_name,
+        dbos::QueueOptions {
+            worker_concurrency: Some(concurrency as i32),
+            ..Default::default()
+        },
+        dbos::QueueConflict::UpdateIfLatestVersion,
+    )
+    .await?;
+    tracing::info!(queue = queue_name, "queue edge mode（无 Kafka 消费）");
+    if let Some(task) = extra {
+        let _ = task; // 持有不弃（任务自跑）
+    }
+    serve_admin(app_name, admin_port, dbos).await
+}
+
 /// admin/health 路由面（queue 边形态 worker 用：无 poller，只留恢复协调
 /// 入口与存活探针）。
 ///

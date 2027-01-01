@@ -101,6 +101,8 @@ services:
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       DBOS__VMID: pi-worker-downloader-1
+      # v2 收网（queue 边——无 Kafka 消费）
+      QUEUE_EDGE: "1"
       KAFKA_BOOTSTRAP: nisshi:9092
       KAFKA_BROKER_URL: tcp://nisshi:9092
       WORKER_ADMIN_PORT: "3002"
@@ -169,6 +171,8 @@ services:
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       DBOS__VMID: pi-worker-browser-1
+      # v2 收网（queue 边——无 Kafka 消费）
+      QUEUE_EDGE: "1"
       KAFKA_BROKER_URL: tcp://nisshi:9092
       KAFKA_BOOTSTRAP: nisshi:9092
       WORKER_ADMIN_PORT: "3005"
@@ -198,6 +202,8 @@ services:
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       # VMID 是 DBOS 执行器身份：改名不动（免恢复断层）
       DBOS__VMID: pi-worker-scan-1
+      # v2 收网（queue 边——无 Kafka 消费）
+      QUEUE_EDGE: "1"
       # 消费组锚定旧名（owner 裁定 2027-01-01 更名 worker-scan→worker-http）：
       # 换组 = earliest 重吃 http topic 全量历史 = 全部扫描任务重执行；
       # 组不动则消费位与 per-message workflow id 双连续
@@ -228,6 +234,8 @@ services:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-port-1
+      # v2 收网（queue 边——无 Kafka 消费）
+      QUEUE_EDGE: "1"
       KAFKA_BROKER_URL: tcp://nisshi:9092
       KAFKA_BOOTSTRAP: nisshi:9092
       WORKER_ADMIN_PORT: "3007"
@@ -248,6 +256,8 @@ services:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-quake-1
+      # v2 收网（queue 边——无 Kafka 消费）
+      QUEUE_EDGE: "1"
       KAFKA_BROKER_URL: tcp://nisshi:9092
       KAFKA_BOOTSTRAP: nisshi:9092
       WORKER_ADMIN_PORT: "3008"

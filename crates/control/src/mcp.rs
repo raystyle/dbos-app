@@ -175,6 +175,22 @@ impl ControlTools {
         if let Some(v) = req.patterns { m.insert("patterns".into(), serde_json::json!(v)); }
         if let Some(v) = req.key_prefix { m.insert("key_prefix".into(), serde_json::json!(v)); }
         let value = serde_json::Value::Object(m);
+        // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（download_files，queue downloader）
+        if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
+            let wf_id = crate::rest::enqueue_queue_pub(
+                &self.state, "downloader", "worker-downloader", "download_files", &req.url,
+                serde_json::json!({"jobs": [value]}),
+            )
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
+            return ok_text(
+                serde_json::json!({
+                    "submitted": true, "mode": mode, "edge": "queue", "workflow_id": wf_id,
+                    "hint": "list_workflows 查执行进度（id 前缀 downloader:queue:），完成后 list_artifacts 查产物",
+                })
+                .to_string(),
+            );
+        }
         worker_core::publish::produce_json(
             &self.state.kafka_broker,
             "downloads",
@@ -206,6 +222,22 @@ impl ControlTools {
         if let Some(v) = req.key_prefix { m.insert("key_prefix".into(), serde_json::json!(v)); }
         if let Some(v) = req.instance_id { m.insert("instance_id".into(), serde_json::json!(v)); }
         let value = serde_json::Value::Object(m);
+        // v2 收网：QUEUE_EDGE_SUBMIT=1 直 enqueue（browse_site，queue browser）
+        if std::env::var("QUEUE_EDGE_SUBMIT").unwrap_or_default() == "1" {
+            let wf_id = crate::rest::enqueue_queue_pub(
+                &self.state, "browser", "worker-browser", "browse_site", &req.url,
+                serde_json::json!({"jobs": [value]}),
+            )
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("任务投递失败: {e}"), None))?;
+            return ok_text(
+                serde_json::json!({
+                    "submitted": true, "url": req.url, "edge": "queue", "workflow_id": wf_id,
+                    "hint": "list_workflows 查执行进度（id 前缀 browser:queue:），完成后 pages 流/Quickwit 检索",
+                })
+                .to_string(),
+            );
+        }
         worker_core::publish::produce_json(
             &self.state.kafka_broker,
             "browse",
