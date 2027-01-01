@@ -437,6 +437,21 @@ struct PipeSubmitReq {
     /// bronze 信封 source 列（缺省=脚本名）
     #[serde(default)]
     bronze_source: Option<String>,
+    /// 下游 queue 边（dag-edge-scan-quake 判例）：脚本产出行逐行
+    /// enqueue 到目标 app 的 queue（如 {queue:"quake",
+    /// app:"worker-quake", workflow:"fetch_quake"}）
+    #[serde(default)]
+    enqueue: Option<EnqueueTarget>,
+}
+
+/// 下游 enqueue 目标（跨 app queue 边——worker-pipe EnqueueSpec 同形）
+#[derive(Deserialize)]
+struct EnqueueTarget {
+    queue: String,
+    app: String,
+    workflow: String,
+    #[serde(default)]
+    partition_key: Option<String>,
 }
 
 async fn submit_pipe(
@@ -471,6 +486,18 @@ async fn submit_pipe(
     }
     if let Some(t) = req.gold_table.filter(|t| !t.trim().is_empty()) {
         m.insert("gold_table".into(), json!(t));
+    }
+    // v2 dag-edge（第二边）：脚本产出行 = 下游任务行，逐行 enqueue
+    // 目标 app queue（scan-alive-to-quake 判例）
+    if let Some(e) = req.enqueue {
+        let mut em = serde_json::Map::new();
+        em.insert("queue".into(), json!(e.queue));
+        em.insert("app".into(), json!(e.app));
+        em.insert("workflow".into(), json!(e.workflow));
+        if let Some(k) = e.partition_key.filter(|k| !k.trim().is_empty()) {
+            em.insert("partition_key".into(), json!(k));
+        }
+        m.insert("enqueue".into(), serde_json::Value::Object(em));
     }
     // v2 收网：直 enqueue worker-pipe 的 pipe 队列——历史幂等挂 workflow_id
     let wf_id = format!("pipe:nu:queue:{}", _now_millis());

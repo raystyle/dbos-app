@@ -33,3 +33,4 @@ __pycache__/
 .flow.auth-token
 .relate/
 etc/ontology/lib/.relate*
+etc/ontology/lib/..auth-token
