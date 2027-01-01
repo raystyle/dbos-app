@@ -40,9 +40,9 @@ def _search(sql: str, mins: int, stream: str, stype: str) -> dict:
     url = f"{BASE}/api/{ORG}/_search?type={stype}"
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     import base64
-    cred = base64.b64encode(
-        f"{os.environ.get('OPENOBSERVE_USER', '')}:{os.environ.get('OPENOBSERVE_PASS', '')}".encode()
-    ).decode()
+    user = os.environ.get("OPENOBSERVE_USER") or os.environ.get("OPENOBSERVE_ROOT_USER_EMAIL", "")
+    pwd = os.environ.get("OPENOBSERVE_PASS") or os.environ.get("OPENOBSERVE_ROOT_USER_PASSWORD", "")
+    cred = base64.b64encode(f"{user}:{pwd}".encode()).decode()
     req.add_header("Authorization", f"Basic {cred}")
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read())
@@ -55,15 +55,16 @@ def _hits(d: dict) -> list:
 def cmd_health(mins: int):
     print(f"== worker 遥测健康（org={ORG} 近 {mins}min）==")
     # OpenObserve 1.3 判例：logs stream 名 "logs"，traces stream 名 "default"
-    for stype, sqlstream in (("logs", "logs"), ("traces", "default")):
-        col = "service_name" if stype == "traces" else "service"
+    # OpenObserve 判例：OTLP 落 stream 名 "default"（logs 与 traces 同名不同型）
+    for stype, sqlstream in (("logs", "default"), ("traces", "default")):
+        col = "service_name"  # OpenObserve 判例：OTLP logs 与 traces 的服务列同为 service_name
         try:
             d = _search(f'SELECT {col}, count(*) AS n FROM "{sqlstream}" GROUP BY {col}', mins, sqlstream, stype)
             rows = _hits(d)
             if not rows:
                 print(f"[{stype}] 无数据")
             for r in rows:
-                print(f"[{stype}] {(r.get('service') or r.get('service_name') or '?'):24s} {r.get('n', 0)}")
+                print(f"[{stype}] {(r.get('service_name') or '?'):24s} {r.get('n', 0)}")
         except urllib.error.HTTPError as e:
             print(f"[{stype}] HTTP {e.code}: {e.read().decode()[:200]}")
         except Exception as e:
@@ -80,7 +81,7 @@ def cmd_errors(mins: int):
     if not rows:
         print("(无 ERROR——或 logs 面未覆盖)")
     for r in rows:
-        print(f"  {r.get('service', '?'):24s} {r.get('n', 0)}")
+        print(f"  {r.get('service_name', '?'):24s} {r.get('n', 0)}")
     # top 错误消息
     d2 = _search(
         "SELECT body, count(*) AS n FROM \"default\" WHERE severity_text = 'ERROR' GROUP BY body ORDER BY n DESC",
@@ -111,7 +112,7 @@ def cmd_q3005(mins: int):
     if not rows:
         print("(无 q3005 记录)")
     for r in rows:
-        print(f"  {r.get('service', '?'):24s} {r.get('n', 0)}")
+        print(f"  {r.get('service_name', '?'):24s} {r.get('n', 0)}")
 
 
 def cmd_slow(mins: int):
