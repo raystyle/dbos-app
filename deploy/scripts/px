@@ -52,7 +52,13 @@ api() {  # api METHOD PATH [JSON_BODY]
   fi
 }
 
-jget() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
+# jget EXPR：stdin JSON → 求值 EXPR（d 为解析对象。单引号 python 体——
+# 判例：双引号体嵌套内层引号会截断表达式）
+jget() { python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(eval(sys.argv[1]))
+' "$1" 2>/dev/null; }
 
 cmd_jobs() {
   api GET "/api/v1/workflows?limit=${1:-10}" | python3 -c "
@@ -105,7 +111,8 @@ cmd_pipe() {
 }
 
 cmd_quake() {
-  BODY="{\"query\": \"$1\"}"
+  # BODY 经 python json 转义（判例：query 内嵌引号——sh 手工 \" 转义是地雷）
+  BODY=$(python3 -c 'import json,sys; print(json.dumps({"query": sys.argv[1]}))' "$1")
   api POST /api/v1/quake/jobs "$BODY" | jget "d.get('workflow_id','投递失败')"
 }
 
