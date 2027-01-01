@@ -680,7 +680,7 @@ async fn fetch_quake(input: BatchInput) -> dbos::Result<Vec<QuakeReceipt>, Quake
                         (client_outer.clone(), q2.clone(), j2.clone(), w2.clone(), rl2.clone());
                     let b = page_body.clone();
                     async move {
-                        quake_page_step(&c, &b, dataset, &q, &j, &w, &rl)
+                        quake_page_step(&c, &b, dataset, &q, &j, pi as usize, &w, &rl)
                             .await
                             .map_err(dbos::Error::Application)
                     }
@@ -725,6 +725,7 @@ async fn quake_page_step(
     dataset: &str,
     query: &str,
     job_id: &str,
+    page: usize,
     wf_id: &str,
     rl: &RateLimiter,
 ) -> Result<PageStat, QuakeError> {
@@ -746,7 +747,7 @@ async fn quake_page_step(
             }
             let n = rows.len();
             if !rows.is_empty() {
-                produce_hosts(&rows, &job_id).await?;
+                produce_hosts(&rows, &format!("{job_id}-p{page}")).await?;
             }
             n
         }
@@ -760,7 +761,7 @@ async fn quake_page_step(
             }
             let n = rows.len();
             if !rows.is_empty() {
-                produce_services(&rows, &job_id).await?;
+                produce_services(&rows, &format!("{job_id}-p{page}")).await?;
             }
             n
         }
