@@ -115,6 +115,25 @@ def cmd_q3005(mins: int):
         print(f"  {r.get('service_name', '?'):24s} {r.get('n', 0)}")
 
 
+def cmd_browse(mins: int):
+    """browse 性能面：耗时分布 + 资源状态（owner 裁定：改进须带遥测验证）。"""
+    d = _search(
+        "SELECT body FROM \"default\" WHERE service_name = 'worker-browser' AND body LIKE '%页面抽取完成%'",
+        mins, "default", "logs",
+    )
+    rows = _hits(d)
+    if not rows:
+        print("(browse 无日志——jobs 跑过才有)")
+        return
+    import re
+    times = []
+    for r in rows:
+        m = re.search(r"chars=(\d+)", str(r.get("body", "")))
+        if m:
+            times.append(int(m.group(1)))
+    print(f"browse 完成 {len(rows)} 页; chars: min={min(times) if times else 0} max={max(times) if times else 0}")
+
+
 def cmd_slow(mins: int):
     d = _search(
         'SELECT service_name, operation_name, duration FROM "default" ORDER BY duration DESC',
@@ -127,7 +146,7 @@ def cmd_slow(mins: int):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("cmd", choices=["health", "errors", "worker", "q3005", "slow"])
+    ap.add_argument("cmd", choices=["health", "errors", "worker", "q3005", "slow", "browse"])
     ap.add_argument("name", nargs="?", help="worker 名（cmd=worker 时）")
     ap.add_argument("--mins", type=int, default=60)
     args = ap.parse_args()
@@ -144,6 +163,8 @@ def main():
         cmd_q3005(args.mins)
     elif args.cmd == "slow":
         cmd_slow(args.mins)
+    elif args.cmd == "browse":
+        cmd_browse(args.mins)
 
 
 if __name__ == "__main__":

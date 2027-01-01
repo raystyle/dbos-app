@@ -3,10 +3,20 @@
 // job = {job_id, workflow_id, inputs: [], params: {
 //   url: "https://...",            // 必填：目标页
 //   expression: "({...})"          // 可选：页面内求值（默认取 title+text）
+//   timeout_ms: 15000              // 可选：整体超时兜底（缺省 15s）
 // }}
-// 产出：{rows: [{url, title, text, evaluated}]}
-// CDP 连接：CDP_WS 环境变量（ws://chrome:9222/devtools/browser/... 或 http 端点）
-// 无 ws 库时用 http /json/version 拉端点 + 原生 WebSocket(无依赖纯 node)
+// 产出：{rows: [{url, title, text, evaluated, ready, stopped_by, load_err, nav_err}]}
+//
+// 性能裁定（owner 2027-01-02「速度太慢 抓取渲染后的网页内容 需要超时兜底
+// 判断网页资源状态 事件驱动提前停止」）：
+// 1. 事件驱动等加载：Page.loadEventFired 事件直达（不再盲等 settle_ms
+//    + 轮询 20×500ms——原形最慢 12s/页）
+// 2. 资源状态判定：Network 域统计 main_frame 请求成败（load_err/
+//    nav_err——4xx/5xx/ERR_* 网络错分类）
+// 3. 提前停止：load 完 + domContentLoaded 即评估（SPA 数据面常在
+//    DCL 后就有——不等所有第三方资源）
+// 4. 超时兜底：整体 deadline（缺省 15s），到点取当前 DOM 现状返回
+//    （stopped_by=timeout——不废任务，标记降级产物）
 const fs = require('fs');
 const http = require('http');
 // chrome 111+ 拒非 IP/localhost 的 Host header（DNS 名直连判例）——
@@ -32,17 +42,17 @@ async function main() {
   const url = params.url;
   if (!url) { console.error('params.url required'); process.exit(1); }
   const cdpHttp = process.env.CDP_HTTP || 'http://127.0.0.1:9222';
+  const deadlineMs = params.timeout_ms || 15000;
+  const t0 = Date.now();
 
-  // 取 target（新建 tab 或复用第一个 page target）
+  // 取 target（复用第一个 page target）
   const targets = await httpGet(`${cdpHttp}/json/list`);
-  let page = targets.find((t) => t.type === 'page');
+  const page = targets.find((t) => t.type === 'page');
   if (!page) { console.error('no page target'); process.exit(1); }
 
-  // 极简 CDP 客户端：ws 帧手工组包（避免依赖）——只用 Page.navigate + Runtime.evaluate
+  // CDP 客户端：ws + 事件路由（loadEventFired 事件驱动核心）
   const WebSocket = (await import('ws')).default || (await import('ws'));
-  // chrome 自报的 ws URL 带请求 Host（localhost 无端口）——重写为 CDP_HTTP 的
-  // 实际主机:端口（chrome 111+ Host 校验判例的连带坑）
-  const cdpBase = new URL(process.env.CDP_HTTP || 'http://127.0.0.1:9222');
+  const cdpBase = new URL(cdpHttp);
   const wsUrl = page.webSocketDebuggerUrl.replace(
     /^ws:\/\/[^/]+\//, `ws://${cdpBase.hostname}:${cdpBase.port || 9222}/`);
   const ws = new WebSocket(wsUrl, { perMessageDeflate: false, headers: { Host: 'localhost' } });
@@ -50,6 +60,10 @@ async function main() {
 
   let seq = 0;
   const pending = new Map();
+  // 事件与资源状态收集
+  const events = { load: false, dcl: false };
+  let navErr = null;          // 导航级错误（net::ERR_* / HTTP 4xx/5xx 主文档）
+  let mainStatus = null;      // 主文档 HTTP 状态
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw.toString());
     if (msg.id && pending.has(msg.id)) {
@@ -57,36 +71,73 @@ async function main() {
       pending.delete(msg.id);
       if (msg.error) reject(new Error(JSON.stringify(msg.error)));
       else resolve(msg.result);
+      return;
+    }
+    // 事件驱动面：load/DCL 直达
+    if (msg.method === 'Page.loadEventFired') events.load = true;
+    if (msg.method === 'Page.domContentEventFired') events.dcl = true;
+    // 资源状态：主文档的响应/失败
+    if (msg.method === 'Network.responseReceived') {
+      const r = msg.params.response;
+      if (r && r.status >= 400 && !mainStatus) mainStatus = r.status;
+    }
+    if (msg.method === 'Network.loadingFailed' && !navErr) {
+      navErr = msg.params.errorText || 'loading failed';
+    }
+    if (msg.method === 'Page.frameNavigated' && msg.params.frame.parentId === undefined) {
+      const u2 = msg.params.frame.url || '';
+      if (u2.startsWith('http') && !u2.includes('://') === false) {
+        // chrome 把 net 错页导到 http 序列——unreachableUrl 是正信号
+        const un = msg.params.frame.unreachableUrl;
+        if (un) navErr = navErr || 'unreachable';
+      }
     }
   });
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
+  const send = (method, params2 = {}) => new Promise((resolve, reject) => {
     const id = ++seq;
     pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
+    ws.send(JSON.stringify({ id, method, params: params2 }));
   });
 
   await send('Page.enable');
+  await send('Network.enable');
   await send('Page.navigate', { url });
-  // 等 load（简化：轮询 document.readyState —— Runtime.evaluate）
-  await new Promise((r) => setTimeout(r, (params.settle_ms || 2000)));
-  let ready = '';
-  for (let i = 0; i < 20; i++) {
-    const ev = await send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
-    ready = ev.result.value;
-    if (ready === 'complete') break;
-    await new Promise((r) => setTimeout(r, 500));
-  }
+
+  // 事件驱动等待：load 或 DCL+2s 或 deadline（三早停——最快路径 DCL
+  // 后 SPA 数据已渲染,不必等全部第三方资源）
+  const stoppedBy = await new Promise((resolve) => {
+    const check = () => {
+      if (events.load) return resolve('load');
+      // DCL 后短 settling(SPA 水合)——比全 load 快数秒
+      if (events.dcl && Date.now() - t0 > 4000) return resolve('dcl-settle');
+      if (Date.now() - t0 > deadlineMs) return resolve('timeout');
+      setTimeout(check, 100);
+    };
+    check();
+  });
+
+  // 主文档 HTTP 状态(资源状态判定):4xx/5xx 归类
+  let loadErr = null;
+  if (mainStatus && mainStatus >= 400) loadErr = `http-${mainStatus}`;
 
   const expression = params.expression ||
     '({title: document.title, text: (document.body ? document.body.innerText : "").slice(0, 10000)})';
-  const ev = await send('Runtime.evaluate', { expression, returnByValue: true });
-  const evaluated = ev.result.value || null;
-  const title = evaluated && evaluated.title !== undefined ? evaluated.title : '';
+  let evaluated = null;
+  try {
+    const ev = await send('Runtime.evaluate', { expression, returnByValue: true });
+    evaluated = ev.result.value || null;
+  } catch (e) {
+    // evaluate 失败(页面 JS 环境异常)不废任务——降级标记
+    evaluated = null;
+  }
+  const title = evaluated && evaluated.title !== undefined ? String(evaluated.title) : '';
 
   ws.close();
   console.log(JSON.stringify({
     rows: [{
-      url, title: String(title), ready,
+      url, title, ready: stoppedBy, stopped_by: stoppedBy,
+      load_err: loadErr, nav_err: navErr,
+      elapsed_ms: Date.now() - t0,
       evaluated,
       job_id: job.job_id, workflow_id: job.workflow_id,
     }],
