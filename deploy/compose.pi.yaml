@@ -140,33 +140,9 @@ services:
       proxy-pool: {condition: service_started}
     deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
 
-  worker-cleaner:
-    image: dbos-app-workers:latest
-    container_name: dbos-worker-cleaner
-    restart: unless-stopped
-    entrypoint: ["worker-cleaner"]
-    environment:
-      <<: *shared-env
-      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
-      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
-      AWS_ENDPOINT: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
-      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
-      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
-      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
-      DBOS__VMID: pi-worker-cleaner-1
-      KAFKA_BROKER: tcp://nisshi:9092
-      KAFKA_BROKER_URL: tcp://nisshi:9092
-      WORKER_ADMIN_PORT: "3003"
-      WORKER_TMP_DIR: /tmp/clean
-      # 清洗脚本：git 权威源 deploy/scripts/clean/ → 卷挂载 → 每次执行现读（改脚本下个任务即生效）
-      CLEAN_SCRIPT: /scripts/html-to-text.nu
-    volumes:
-      - ./deploy/scripts/clean:/scripts:ro
-      - cleantmp:/tmp/clean
-    depends_on:
-      postgres: {condition: service_healthy}
-      nisshi: {condition: service_started}
-    deploy: {resources: {limits: {memory: 1g, cpus: "0.5"}}}
+  # worker-cleaner 已退役（owner 裁定 2027-01-01）：结构化清洗职责由
+  # worker-shell（nu 脚本白名单 + html-to-text.nu 判例）承担。
+  # 历史服务块见 git log；crates/worker-cleaner 留档不再部署。
 
   # quickwit 就绪探针（docker-compose-modern-practices 裁定②）：
   # 0.9.3 无 /healthz（404）；真端点 /health/readyz（REST 7280，metastore
@@ -233,15 +209,20 @@ services:
       nisshi: {condition: service_started}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
-  worker-scan:
+  worker-http:
     image: dbos-app-workers:latest
-    container_name: dbos-worker-scan
+    container_name: dbos-worker-http
     restart: unless-stopped
-    entrypoint: ["worker-scan"]
+    entrypoint: ["worker-http"]
     environment:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      # VMID 是 DBOS 执行器身份：改名不动（免恢复断层）
       DBOS__VMID: pi-worker-scan-1
+      # 消费组锚定旧名（owner 裁定 2027-01-01 更名 worker-scan→worker-http）：
+      # 换组 = earliest 重吃 http topic 全量历史 = 全部扫描任务重执行；
+      # 组不动则消费位与 per-message workflow id 双连续
+      KAFKA_GROUP_ID: worker-scan
       KAFKA_BROKER_URL: tcp://nisshi:9092
       KAFKA_BOOTSTRAP: nisshi:9092
       WORKER_ADMIN_PORT: "3006"
@@ -355,7 +336,7 @@ services:
         [{"app":"worker-metrics","admin_url":"http://worker-metrics:3001"},
          {"app":"worker-downloader","admin_url":"http://worker-downloader:3002"},
          {"app":"worker-browser","admin_url":"http://worker-browser:3005"},
-         {"app":"worker-scan","admin_url":"http://worker-scan:3006"},
+         {"app":"worker-http","admin_url":"http://worker-http:3006"},
          {"app":"worker-port","admin_url":"http://worker-port:3007"},
          {"app":"worker-quake","admin_url":"http://worker-quake:3008"},
          {"app":"worker-shell","admin_url":"http://worker-shell:3009"}]
@@ -494,5 +475,4 @@ volumes:
   oodata:
   vectordata:
   dltmp:
-  cleantmp:
   qwdata:

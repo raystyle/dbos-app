@@ -3,11 +3,11 @@
 //! 链路：topic `portscan`（任务）→ 分块 step（每块一组 (host,port) 的
 //! SOCKS5 代理 TCP 探测 + banner 嗅探，**逐块入流**）→ 回执 `port-done`。
 //!
-//! 设计判例（与 worker-scan 同源）：
+//! 设计判例（与 worker-http 同源）：
 //! - **自定义常见服务端口集**（owner 裁定 2026-12-31：不扫 65K）——
 //!   缺省 COMMON_PORTS（含资产盘实测的 8787 ARTEX 族），job 可给任意子集
 //! - **SOCKS5 代理强制**：gost 池 socks5://host:1080（HTTP CONNECT 只通
-//!   443 类，任意端口必须 SOCKS5）；三重强制同 worker-scan
+//!   443 类，任意端口必须 SOCKS5）；三重强制同 worker-http
 //! - **礼貌限速**：per-host 串行（同一主机的端口顺序探），跨主机并发
 //! - 逐块入流：step 内立即 produce_avro → port-results（热+冷双增量）
 
@@ -283,15 +283,11 @@ async fn produce_rows(rows: &[PortRow]) -> Result<(), PortError> {
         .map_err(|e| PortError::Kafka(e.to_string()))
 }
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut jobs = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        let j: PortJob =
-            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        jobs.push(j);
-    }
-    Ok(BatchInput { jobs })
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    let j: PortJob =
+        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+    Ok(BatchInput { jobs: vec![j] })
 }
 
 #[tokio::main]
@@ -312,7 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }

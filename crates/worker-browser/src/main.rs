@@ -346,15 +346,11 @@ fn hex(bytes: &[u8]) -> String {
 // parse + main
 // ---------------------------------------------------------------------------
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut jobs = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        let j: BrowseJob =
-            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        jobs.push(j);
-    }
-    Ok(BatchInput { jobs })
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    let j: BrowseJob =
+        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+    Ok(BatchInput { jobs: vec![j] })
 }
 
 #[tokio::main]
@@ -374,7 +370,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {    worker_core::app:
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }

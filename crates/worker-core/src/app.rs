@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::poller::{self, PollerConfig, ParseBatch};
+use crate::poller::{self, PollerConfig, ParseRecord};
 
 #[derive(Deserialize)]
 struct RecoverRequest {
@@ -30,7 +30,7 @@ pub async fn run_app<P, R, E>(
     workflow: WorkflowRef<P, R, E>,
     poller_cfg: PollerConfig,
     id_prefix: String,
-    parse: ParseBatch<P>,
+    parse: ParseRecord<P>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     P: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,

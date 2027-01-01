@@ -1,4 +1,5 @@
-//! worker-scan：httpx 批量探测的 DBOS 持久任务。
+//! worker-http：httpx 批量探测的 DBOS 持久任务（scan:http 族；旧名 worker-scan，
+//! owner 裁定 2027-01-01 更名对齐族命名——scan:port/scan:http）。
 //!
 //! 链路：topic `scan`（任务）→ 分块 step（每块一次 httpx 子进程，代理 +
 //! 限速，**step 即检查点**——长任务跨重启续扫）→ 结果逐行入 `scan-results`
@@ -24,7 +25,7 @@ mod parse;
 
 use parse::{ScanRow, ScanSummary};
 
-const APP_NAME: &str = "worker-scan";
+const APP_NAME: &str = "worker-http";
 const INPUT_TOPIC: &str = "http";
 const OUTPUT_TOPIC: &str = "http-done";
 /// 数据流 topic（Avro；Nisshi 校验 → Basin Iceberg 冷层）
@@ -412,15 +413,11 @@ async fn publish_receipt(
     Ok(receipt)
 }
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut jobs = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        let j: ScanJob =
-            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        jobs.push(j);
-    }
-    Ok(BatchInput { jobs })
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    let j: ScanJob =
+        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+    Ok(BatchInput { jobs: vec![j] })
 }
 
 #[tokio::main]
@@ -441,7 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }

@@ -238,7 +238,7 @@ fn _now_millis() -> String {
         .unwrap_or_else(|_| "0".to_owned())
 }
 
-/// 投递扫描任务（scan topic；worker-scan 持久执行）
+/// 投递扫描任务（http topic；worker-http 持久执行）
 #[derive(Deserialize)]
 struct ScanSubmitReq {
     targets: Vec<String>,
@@ -311,7 +311,7 @@ async fn submit_scan(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     // poller 单记录批的 workflow_id 可精确预判；并批时为 hint（px jobs 校正）
-    let hint = offset.map(|o| format!("scan:http:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("scan:http:0:worker-scan:{o}"));
     Ok(Json(json!({
         "submitted": true,
         "targets": req.targets.len(),
@@ -365,7 +365,7 @@ async fn submit_browse(
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("browse:web:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("browse:web:0:worker-browser:{o}"));
     Ok(Json(json!({
         "submitted": true,
         "url": req.url,
@@ -419,7 +419,7 @@ async fn submit_shell(
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("shell:nu:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("shell:nu:0:worker-shell:{o}"));
     Ok(Json(json!({
         "submitted": true,
         "script": req.script,
@@ -497,7 +497,7 @@ async fn submit_quake(
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let hint = offset.map(|o| format!("quake:asset:0:{o}-{o}"));
+    let hint = offset.map(|o| format!("quake:asset:0:worker-quake:{o}"));
     Ok(Json(json!({
         "submitted": true,
         "query": req.query,

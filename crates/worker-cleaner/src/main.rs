@@ -168,6 +168,7 @@ async fn clean_batch(input: BatchInput) -> dbos::Result<BatchOutput, CleanerErro
         async move {
             produce_json(&b, OUTPUT_TOPIC, 0, p)
                 .await
+                .map(|_| ())
                 .map_err(|e| dbos::Error::Application(CleanerError::Kafka(e.to_string())))
         }
     })
@@ -319,15 +320,11 @@ fn hex(b: &[u8]) -> String {
 // parse + main
 // ---------------------------------------------------------------------------
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut receipts = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        let rec: RawReceipt =
-            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        receipts.push(rec);
-    }
-    Ok(BatchInput { receipts })
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    let rec: RawReceipt =
+        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+    Ok(BatchInput { receipts: vec![rec] })
 }
 
 #[tokio::main]
@@ -348,7 +345,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }

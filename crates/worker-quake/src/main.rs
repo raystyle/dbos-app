@@ -3,7 +3,7 @@
 //! 链路：topic `quake`（任务）→ 逐页 step（scroll 游标翻页，AIMD 自适应
 //! 限流，**逐页入流**）→ 回执 `quake-done`。
 //!
-//! 设计判例（与 worker-scan/worker-port 同源）：
+//! 设计判例（与 worker-http/worker-port 同源）：
 //! - **API 契约源**：raystyle/quake-mcp（TS）实证——`X-QuakeToken` 头鉴权、
 //!   `POST /api/v3/scroll/quake_service|quake_host`、body {query, size,
 //!   latest, pagination_id}、响应 meta.total.value + meta.pagination_id、
@@ -864,15 +864,11 @@ async fn produce_byte_bounded(
     Ok(())
 }
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut jobs = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        let j: QuakeJob =
-            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        jobs.push(j);
-    }
-    Ok(BatchInput { jobs })
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    let j: QuakeJob =
+        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+    Ok(BatchInput { jobs: vec![j] })
 }
 
 #[tokio::main]
@@ -893,7 +889,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }

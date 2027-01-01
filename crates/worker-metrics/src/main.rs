@@ -105,6 +105,7 @@ async fn summarize_metrics(input: BatchInput) -> dbos::Result<BatchOutput, Worke
                 .collect();
             produce_json(&broker, OUTPUT_TOPIC, 0, records)
                 .await
+                .map(|_| ())
                 .map_err(|e| dbos::Error::Application(WorkerError::Kafka(e.to_string())))
         }
     })
@@ -151,15 +152,11 @@ fn compute_groups(records: Vec<MetricRecord>) -> anyhow::Result<Vec<GroupSummary
 
 // ③ parse 回调 + main 装配 -------------------------------------------------
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut records = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        let m: MetricRecord =
-            serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        records.push(m);
-    }
-    Ok(BatchInput { records })
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    let m: MetricRecord =
+        serde_json::from_slice(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
+    Ok(BatchInput { records: vec![m] })
 }
 
 #[tokio::main]
@@ -180,7 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }

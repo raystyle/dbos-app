@@ -37,15 +37,11 @@ struct BatchOutput {
     indexed: usize,
 }
 
-fn parse_batch(batch: Vec<ConsumedRecord>) -> Result<BatchInput, String> {
-    let mut docs = Vec::with_capacity(batch.len());
-    for r in &batch {
-        let v = r.value.as_deref().ok_or("record without value")?;
-        // OCF → [{key, value}]，取 value 记录
-        let decoded = ocf_decode(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
-        // nisshi Avro 契约：value OCF 内就是记录本体（as_kafka_record 判例）
-        docs.extend(decoded);
-    }
+fn parse_record(r: &ConsumedRecord) -> Result<BatchInput, String> {
+    let v = r.value.as_deref().ok_or("record without value")?;
+    // OCF → [{key, value}]，取 value 记录；单 record 的 docs 是一个原子组
+    // （nisshi Avro 契约：value OCF 内就是记录本体，as_kafka_record 判例）
+    let docs = ocf_decode(v).map_err(|e| format!("offset {}: {e}", r.offset))?;
     Ok(BatchInput { docs })
 }
 
@@ -107,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workflow,
         PollerConfig::from_env(APP_NAME, &[INPUT_TOPIC]),
         ID_PREFIX.to_owned(),
-        parse_batch,
+        parse_record,
     )
     .await
 }
