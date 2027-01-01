@@ -116,6 +116,9 @@ services:
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
       R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
       DBOS__VMID: pi-worker-browser-1
+      # gost 代理池（三 gluetun VPN 出口连接级轮换——owner 裁定：全 worker
+      # 出口统一走池，不直连）
+      CRAWL_PROXIES: http://proxy-pool:8888
       # v2 收网（queue 边——无 Kafka 消费）
       QUEUE_EDGE: "1"
       WORKER_ADMIN_PORT: "3005"
@@ -144,6 +147,9 @@ services:
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       # VMID 是 DBOS 执行器身份：改名不动（免恢复断层）
       DBOS__VMID: pi-worker-scan-1
+      # gost 代理池（三 gluetun VPN 出口连接级轮换——owner 裁定：全 worker
+      # 出口统一走池，不直连）
+      CRAWL_PROXIES: http://proxy-pool:8888
       # v2 收网（queue 边——无 Kafka 消费）
       QUEUE_EDGE: "1"
       # 消费组锚定旧名（owner 裁定 2027-01-01 更名 worker-scan→worker-http）：
@@ -173,6 +179,9 @@ services:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-port-1
+      # gost 代理池（三 gluetun VPN 出口连接级轮换——owner 裁定：全 worker
+      # 出口统一走池，不直连）
+      CRAWL_PROXIES: http://proxy-pool:8888
       # bronze Delta 直写凭据（v2 收网：数据流湖链）
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
@@ -197,6 +206,9 @@ services:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-quake-1
+      # gost 代理池（三 gluetun VPN 出口连接级轮换——owner 裁定：全 worker
+      # 出口统一走池，不直连）
+      CRAWL_PROXIES: http://proxy-pool:8888
       # bronze Delta 直写凭据（v2 收网：数据流湖链）
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
       R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
@@ -224,6 +236,9 @@ services:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-pipe-1
+      # gost 代理池（三 gluetun VPN 出口连接级轮换——owner 裁定：全 worker
+      # 出口统一走池，不直连）
+      CRAWL_PROXIES: http://proxy-pool:8888
       # 消费组锚定旧名（owner 裁定 2027-01-01 更名 worker-shell→worker-pipe）：
       # 换组 = earliest 重吃 nu topic 全量历史 = 全部管道任务重执行；
       # 组不动则消费位与 per-message workflow id 双连续
