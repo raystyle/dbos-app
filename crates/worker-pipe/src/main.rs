@@ -501,7 +501,7 @@ async fn publish_results(
     if let Some(table) = &bronze_table {
         if !rows.is_empty() {
             let cfg = R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
-            let receipt = worker_core::bronze::commit_bronze(
+            let receipt = worker_core::lake::commit_bronze(
                 &cfg,
                 table,
                 &job_id,
@@ -528,7 +528,7 @@ async fn publish_results(
         if !good.is_empty() {
             let cfg = R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
             let good_owned: Vec<serde_json::Value> = good.into_iter().cloned().collect();
-            let receipt = worker_core::bronze::commit_layer(
+            let receipt = worker_core::lake::commit_layer(
                 "silver",
                 &cfg,
                 table,
@@ -551,7 +551,7 @@ async fn publish_results(
     if let Some(table) = &gold_table {
         if !rows.is_empty() {
             let cfg = R2Config::from_env().map_err(|e| PipeError::Io(e.to_string()))?;
-            let receipt = worker_core::bronze::commit_layer(
+            let receipt = worker_core::lake::commit_layer(
                 "gold",
                 &cfg,
                 table,

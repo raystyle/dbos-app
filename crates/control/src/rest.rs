@@ -58,12 +58,12 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         .route("/api/v1/workflows/{id}/cancel", post(cancel_workflow))
         .route("/api/v1/workflows/{id}/resume", post(resume_workflow))
         .route("/api/v1/workflows/{id}/rerun", post(rerun_workflow))
-        .route("/api/v1/scan/jobs", post(submit_scan))
+        .route("/api/v1/http/jobs", post(submit_scan))
         .route("/api/v1/quake/jobs", post(submit_quake))
         .route("/api/v1/browse/jobs", post(submit_browse))
         .route("/api/v1/pipe/jobs", post(submit_pipe))
-        .route("/api/v1/scan/results", get(scan_results))
-        .route("/api/v1/scan/receipts", get(scan_receipt))
+        .route("/api/v1/http/results", get(scan_results))
+        .route("/api/v1/http/receipts", get(scan_receipt))
         .route("/api/v1/artifacts/presign", get(presign))
         // 大件产物直传（宽表 CSV 可数十 MB）——share 单独提 body 帽
         .route(
@@ -238,7 +238,7 @@ fn _now_millis() -> String {
         .unwrap_or_else(|_| "0".to_owned())
 }
 
-/// 投递扫描任务（http topic；worker-http 持久执行）
+/// 投递 http 探测任务（路由对齐本体 worker-http；topic http 双轨期）
 #[derive(Deserialize)]
 struct ScanSubmitReq {
     targets: Vec<String>,

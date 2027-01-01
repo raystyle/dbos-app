@@ -7,4 +7,4 @@ vmid: pi-worker-scan-1
 capabilities: [probe-http, content-archive]
 PRODUCES: ["[[Dataset/bronze]]"]
 ---
-原 worker-scan 更名;KAFKA_GROUP_ID=worker-scan 锚消费位(v2 双轨期)。
+原 worker-scan 更名;KAFKA_GROUP_ID=worker-scan 锚消费位(v2 双轨期)。api 前缀 /api/v1/http/*(命名对齐裁定:路由前缀=worker 本体名)。

@@ -11,5 +11,5 @@ READS: ["[[Dataset/bronze]]", "[[Dataset/silver]]", "[[Dataset/gold]]"]
 CONTROLS: ["[[Worker/worker-pipe]]"]
 USES: ["[[DbosPrimitive/dbos-queue]]", "[[DbosPrimitive/dbos-workflow]]", "[[DbosPrimitive/dbos-step]]"]
 ---
-编排边:DBOS queue "pipe"(worker_concurrency=2,partition_key=script);
+编排边:DBOS queue "pipe"(worker_concurrency=2,partition_key=script);api 前缀 /api/v1/pipe/*;
 workflow run_pipe 三段 step(fetch→exec nu→publish:bronze 湖链/流/R2)。

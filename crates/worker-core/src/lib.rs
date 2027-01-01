@@ -18,7 +18,7 @@
 
 pub mod app;
 pub mod avro;
-pub mod bronze;
+pub mod lake;
 pub mod compute;
 pub mod config;
 pub mod consume;
