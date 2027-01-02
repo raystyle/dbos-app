@@ -171,7 +171,12 @@ async fn connect_via_proxy(
             .read_exact(&mut tail)
             .await
             .map_err(|e| format!("SOCKS5 尾读失败: {e}"))?;
-        stream.into_std().map_err(|e| format!("into_std: {e}"))
+        let s = stream.into_std().map_err(|e| format!("into_std: {e}"))?;
+        // 判例:tokio into_std 保留 nonblocking=true——std read 会 EAGAIN
+        // (os error 11)。探针 sync IO 须阻塞形。
+        s.set_nonblocking(false)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+        Ok(s)
     } else {
         // ── HTTP CONNECT（gost 8888——TLS 透传但端口面受限）──
         let proxy_addr = proxy_url
@@ -213,7 +218,10 @@ async fn connect_via_proxy(
         if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
             return Err(format!("CONNECT 拒绝: {}", head.lines().next().unwrap_or("")));
         }
-        stream.into_std().map_err(|e| format!("into_std: {e}"))
+        let s = stream.into_std().map_err(|e| format!("into_std: {e}"))?;
+        s.set_nonblocking(false)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+        Ok(s)
     }
 }
 
@@ -541,9 +549,16 @@ async fn probe_tls(input: BatchInput) -> dbos::Result<Vec<ProbeStat>, TlsProbeEr
                 let row = res;
                 if row.error.is_empty() {
                     probed += 1;
+                    // 标准观测面(成功留痕——service_name=worker-tls 进
+                    // OpenObserve workers org,ja4/耗时可查)
+                    tracing::info!(
+                        host = %host, port, ja4 = %row.ja4, ja4s = %row.ja4s,
+                        alpn = %row.alpn, cert_cn = %row.cert_subject,
+                        "tls 探针完成"
+                    );
                 } else {
                     failed += 1;
-                    tracing::warn!(host = %host, error = %row.error, "tls probe 失败");
+                    tracing::warn!(host = %host, error = %row.error, "探针失败");
                 }
                 rows.push(serde_json::json!({
                     "host": row.host, "port": row.port, "sni": row.sni,
@@ -585,6 +600,7 @@ async fn probe_tls(input: BatchInput) -> dbos::Result<Vec<ProbeStat>, TlsProbeEr
             )
             .await?;
         }
+        tracing::info!(job = ji, probed, failed, "tls/ssh 批完成");
         all.push(ProbeStat { probed, failed });
     }
     Ok(all)

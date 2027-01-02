@@ -63,6 +63,7 @@ pub async fn serve(app: std::sync::Arc<AppState>) -> anyhow::Result<()> {
         // workflow_status/operation_outputs 等系统表直查，K8s etcd 直读同构）
         .route("/api/v1/sysdb/query", post(sysdb_query))
         .route("/api/v1/quake/jobs", post(submit_quake))
+        .route("/api/v1/tls/jobs", post(submit_tls))
         .route("/api/v1/browse/jobs", post(submit_browse))
         .route("/api/v1/pipe/jobs", post(submit_pipe))
         .route("/api/v1/http/results", get(scan_results))
@@ -559,6 +560,54 @@ struct QuakeSubmitReq {
     /// IP 圈定列表（body ip_list；宽表 IP 集拉取用）
     #[serde(default)]
     ips: Option<Vec<String>>,
+}
+
+/// 投递 TLS/SSH 指纹探针任务（worker-tls 消费；proto: tls|ssh）
+#[derive(Deserialize)]
+struct TlsSubmitReq {
+    targets: Vec<String>,
+    #[serde(default)]
+    proto: Option<String>,
+    #[serde(default)]
+    sni: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+async fn submit_tls(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TlsSubmitReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.targets.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "targets 空".into()));
+    }
+    let proto = req.proto.as_deref().unwrap_or("tls");
+    if !matches!(proto, "tls" | "ssh") {
+        return Err((StatusCode::BAD_REQUEST, format!("未知 proto: {proto}")));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("targets".into(), json!(req.targets));
+    if let Some(s) = req.sni.filter(|s| !s.trim().is_empty()) {
+        m.insert("sni".into(), json!(s));
+    }
+    if let Some(t) = req.timeout_secs {
+        m.insert("timeout_secs".into(), json!(t));
+    }
+    if proto == "ssh" {
+        m.insert("proto".into(), json!("ssh"));
+    }
+    let key = format!("{proto}:{}", req.targets.len());
+    let wf_id = enqueue_queue(
+        &state, "tls", "worker-tls", "probe_tls", &key,
+        serde_json::json!({"jobs": [serde_json::Value::Object(m)]}),
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({
+        "submitted": true, "proto": proto, "targets": req.targets.len(),
+        "edge": "queue", "workflow_id": wf_id,
+        "hint": "GET /api/v1/workflows/{id} 查进度;结果 bronze/tls_probes 或 ssh_probes"
+    })))
 }
 
 async fn submit_quake(
