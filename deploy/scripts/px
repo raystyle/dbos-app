@@ -72,7 +72,23 @@ for r in rows:
 }
 
 cmd_status() {
-  api GET "/api/v1/workflows/$1" | python3 -c "
+  # 信封形(px pydantic 与 control ReceiptEnvelope 同形——?envelope=true)
+  case " $* " in
+    *"--envelope "*)
+      api GET "/api/v1/workflows/$1?envelope=true" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+print('id:', d.get('id'))
+print('type:', d.get('type'), '| source:', d.get('source'), '| spec:', d.get('specversion'))
+print('status:', d.get('status'))
+p = d.get('payload')
+if p: print('payload:', (p if isinstance(p, str) else json.dumps(p, ensure_ascii=False))[:500])
+e = d.get('error')
+if e: print('error:', json.dumps(e, ensure_ascii=False)[:400])
+"
+      ;;
+    *)
+      api GET "/api/v1/workflows/$1" | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
 print('status:', d.get('status'))
@@ -81,6 +97,8 @@ if o: print('output:', (o if isinstance(o, str) else json.dumps(o, ensure_ascii=
 e = d.get('error')
 if e: print('error:', json.dumps(e, ensure_ascii=False)[:400])
 "
+      ;;
+  esac
 }
 
 cmd_submit() {
@@ -143,7 +161,7 @@ for h in (d.get("hits") or [])[:10]:
 
 case "${1:-}" in
   jobs)   shift; cmd_jobs "$@" ;;
-  status) shift; cmd_status "$1" ;;
+  status) shift; cmd_status "$@" ;;
   submit) shift; cmd_submit "$@" ;;
   pipe)   shift; cmd_pipe "$@" ;;
   quake)  shift; cmd_quake "$@" ;;
