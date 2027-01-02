@@ -9437,6 +9437,8 @@ version = "0.1.0"
 dependencies = [
  "dbos",
  "grip",
+ "hex",
+ "md-5 0.10.6",
  "serde",
  "serde_json",
  "thiserror 2.0.27",

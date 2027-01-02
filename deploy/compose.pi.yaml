@@ -326,7 +326,8 @@ services:
          {"app":"worker-http","admin_url":"http://worker-http:3006"},
          {"app":"worker-port","admin_url":"http://worker-port:3007"},
          {"app":"worker-quake","admin_url":"http://worker-quake:3008"},
-         {"app":"worker-pipe","admin_url":"http://worker-pipe:3009"},\n         {"app":"worker-tls","admin_url":"http://worker-tls:3010"}]
+         {"app":"worker-pipe","admin_url":"http://worker-pipe:3009"},
+         {"app":"worker-tls","admin_url":"http://worker-tls:3010"}]
     depends_on:
       postgres: {condition: service_healthy}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
