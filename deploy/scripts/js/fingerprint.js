@@ -143,10 +143,12 @@ async function main() {
   console.log(JSON.stringify({
     rows: [{
       url,
-      title: evaluated ? '' : '',
-      // text 键 = 指纹 JSON(worker-browser publish 面 evaluated.text
-      // 契约——指纹经 R2 cleaned/ 落盘全量保留)
-      text: JSON.stringify({ fp: evaluated, fp_hash: text_hash, xhr: xhrUrls.slice(0, 20), stopped_by: stoppedBy }),
+      title: '',
+      // worker-browser publish 契约:rows[].evaluated.text → 产物
+      evaluated: {
+        title: '',
+        text: JSON.stringify({ fp: evaluated, fp_hash: text_hash, xhr: xhrUrls.slice(0, 20), stopped_by: stoppedBy }),
+      },
       ready: stoppedBy,
       elapsed_ms: Date.now() - t0,
       fp_hash: text_hash,
