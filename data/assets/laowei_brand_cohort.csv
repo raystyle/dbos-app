@@ -1,0 +1,10 @@
+ip,port,variant,country,org,server,title,techs,live_check,source
+144.225.109.32,8787,英文版,美国,,,ARTEX — Autonomous Penetration Testing Console,"Next.js,React",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.12,8787,中文版,美国,,,ARTEX — 自主渗透测试控制台,"Next.js,React",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.17,80,中文版,美国,,,ARTEX — 自主渗透测试控制台,"Next.js,React",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.17,8787,中文版,美国,,,ARTEX — 自主渗透测试控制台,"Next.js,React",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.23,80,老魏牌,美国,,,老魏牌ARTEX — 自主渗透测试控制台,"Nginx:1.18.0:Ubuntu,Next.js,Re",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.26,80,老魏牌,美国,,,老魏牌ARTEX — 自主渗透测试控制台,"Nginx:1.18.0:Ubuntu,Next.js,Re",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.42,8787,中文版,美国,,,ARTEX — 自主渗透测试控制台,,实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.44,8787,中文版,美国,,,ARTEX — 自主渗透测试控制台,"Next.js,React",实测活(200),owner-lead(cancankb.cc)+段扫描
+144.225.33.168,443,老魏牌域,美国,,Nginx 1.18.0,"ARTEX — 自主渗透测试控制台(cancanshentouniubi.cancankb.cc,TG@alaowei)","Next.js,React","实测活(200,Chrome 渲染域访问)",owner-lead 直击
