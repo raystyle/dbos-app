@@ -71,6 +71,9 @@ struct BrowseJob {
     /// bcm-fork 路径；params = {url, expression, ...} 透传脚本
     #[serde(default)]
     script: Option<String>,
+    /// 脚本 params 透传（timeout_ms 等——脚本自由面）
+    #[serde(default)]
+    params: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,14 +178,20 @@ async fn node_browse_all(jobs: Vec<BrowseJob>) -> Result<Vec<PageContent>, Brows
             .await
             .map_err(|e| BrowserError::Io(e.to_string()))?;
         let job_path = tmp.join("job.json");
+        // params 构建(宏不支持 spread——Map 合并形)
+        let mut params_map = serde_json::Map::new();
+        params_map.insert("url".into(), serde_json::json!(job.url));
+        params_map.insert("expression".into(), serde_json::json!(job.js));
+        if let Some(extra) = job.params.as_ref().and_then(|v| v.as_object()) {
+            for (k, v) in extra {
+                params_map.insert(k.clone(), v.clone());
+            }
+        }
         let job_json = serde_json::json!({
             "job_id": job_id,
             "workflow_id": dbos::workflow_id().unwrap_or_default(),
             "inputs": [],
-            "params": {
-                "url": job.url,
-                "expression": job.js,
-            },
+            "params": params_map,
         });
         tokio::fs::write(&job_path, serde_json::to_vec(&job_json).unwrap())
             .await

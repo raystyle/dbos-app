@@ -101,15 +101,29 @@ async function main() {
 
   await send('Page.enable');
   await send('Network.enable');
+  // 同 URL no-op 判例(2027-01-02 渲染指纹):tab 已在该页时
+  // Page.navigate 直接返回不触发导航——先清到 about:blank 再导
+  if (page.url && page.url !== 'about:blank') {
+    await send('Page.navigate', { url: 'about:blank' });
+    await new Promise((r) => setTimeout(r, 300));
+  }
   await send('Page.navigate', { url });
 
-  // 事件驱动等待：load 或 DCL+2s 或 deadline（三早停——最快路径 DCL
-  // 后 SPA 数据已渲染,不必等全部第三方资源）
+  // 事件驱动等待(owner 裁定 2027-01-02 渲染指纹研究:SPA 路由页
+  // load 时 DOM 空壳——network idle 才是渲染完成信号):
+  // 主判据 = network idle(500ms 无 inflight 请求);load 事件只是
+  // 硬性下限(无网络活动时立即完成);deadline 兜底。
+  let inflight = 0;
+  let lastActivity = Date.now();
+  ws.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.method === 'Network.requestWillBeSent') { inflight++; lastActivity = Date.now(); }
+    if (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') { inflight--; lastActivity = Date.now(); }
+  });
   const stoppedBy = await new Promise((resolve) => {
     const check = () => {
-      if (events.load) return resolve('load');
-      // DCL 后短 settling(SPA 水合)——比全 load 快数秒
-      if (events.dcl && Date.now() - t0 > 4000) return resolve('dcl-settle');
+      const idle = inflight <= 0 && Date.now() - lastActivity > 500;
+      if (idle && (events.load || events.dcl)) return resolve('network-idle');
       if (Date.now() - t0 > deadlineMs) return resolve('timeout');
       setTimeout(check, 100);
     };

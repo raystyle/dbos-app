@@ -391,6 +391,9 @@ struct BrowseSubmitReq {
     /// node 脚本引擎门（学 pipe）：js 脚本操作 CDP（deploy/scripts/js/ 白名单）
     #[serde(default)]
     script: Option<String>,
+    /// 脚本 params 透传（timeout_ms 等脚本自由面）
+    #[serde(default)]
+    params: Option<serde_json::Value>,
 }
 
 async fn submit_browse(
@@ -413,6 +416,9 @@ async fn submit_browse(
     }
     if let Some(s) = req.script.filter(|s| !s.trim().is_empty()) {
         m.insert("script".into(), json!(s));
+    }
+    if let Some(pp) = req.params.filter(|pp| pp.is_object()) {
+        m.insert("params".into(), pp);
     }
     // v2 收网：直 enqueue（browse_site，queue browser）——queue 边唯一形态
     let url = m.get("url").and_then(|u| u.as_str()).unwrap_or("browse").to_owned();
