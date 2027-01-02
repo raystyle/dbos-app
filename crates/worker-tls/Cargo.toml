@@ -1,0 +1,22 @@
+[package]
+name = "worker-tls"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+worker-core = { path = "../worker-core" }
+dbos = "=0.7.0"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# grip 核心(tls/fp 纯函数核——MIT,吸收判例 github.com/yourpwnguy/grip)
+# 吸收判例：vendor 本地（MIT，github.com/yourpwnguy/grip @ 0.1.2）
+# 原因：git 依赖网络面拉取失败；vendor 后随仓演进可打补丁
+grip = { path = "../../third_party/grip" }
+
+[[bin]]
+name = "worker-tls"
+path = "src/main.rs"

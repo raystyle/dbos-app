@@ -203,6 +203,27 @@ services:
       postgres: {condition: service_healthy}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
 
+  worker-tls:
+    image: dbos-app-workers:latest
+    container_name: dbos-worker-tls
+    restart: unless-stopped
+    entrypoint: ["worker-tls"]
+    environment:
+      <<: *shared-env
+      DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
+      DBOS__VMID: pi-worker-tls-1
+      CRAWL_PROXIES: http://proxy-pool:8888
+      WORKER_ADMIN_PORT: "3010"
+      QUEUE_EDGE: "1"
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      R2_BUCKET: ${R2_BUCKET:-dbos-app-data}
+    depends_on:
+      postgres: {condition: service_healthy}
+      proxy-pool: {condition: service_started}
+    deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
+
   worker-quake:
     image: dbos-app-workers:latest
     container_name: dbos-worker-quake
@@ -305,7 +326,7 @@ services:
          {"app":"worker-http","admin_url":"http://worker-http:3006"},
          {"app":"worker-port","admin_url":"http://worker-port:3007"},
          {"app":"worker-quake","admin_url":"http://worker-quake:3008"},
-         {"app":"worker-pipe","admin_url":"http://worker-pipe:3009"}]
+         {"app":"worker-pipe","admin_url":"http://worker-pipe:3009"},\n         {"app":"worker-tls","admin_url":"http://worker-tls:3010"}]
     depends_on:
       postgres: {condition: service_healthy}
     deploy: {resources: {limits: {memory: 512m, cpus: "0.3"}}}
