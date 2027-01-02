@@ -212,7 +212,7 @@ services:
       <<: *shared-env
       DBOS_SYSTEM_DATABASE_URL: postgresql://dbos:${POSTGRES_PASSWORD:-dbos}@postgres:5432/dbos
       DBOS__VMID: pi-worker-tls-1
-      CRAWL_PROXIES: http://proxy-pool:8888
+      CRAWL_PROXIES: socks5://proxy-pool:1080
       WORKER_ADMIN_PORT: "3010"
       QUEUE_EDGE: "1"
       R2_ACCOUNT_ID: ${R2_ACCOUNT_ID}

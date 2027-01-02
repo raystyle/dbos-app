@@ -16,6 +16,8 @@ tracing = { workspace = true }
 # 吸收判例：vendor 本地（MIT，github.com/yourpwnguy/grip @ 0.1.2）
 # 原因：git 依赖网络面拉取失败；vendor 后随仓演进可打补丁
 grip = { path = "../../third_party/grip" }
+md-5 = "0.10"
+hex = "0.4"
 
 [[bin]]
 name = "worker-tls"

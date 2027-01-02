@@ -16,12 +16,15 @@ REMOTE_DIR=/home/ubuntu/dbos-app
 SERVICES="${*:-worker-pipe worker-quake worker-http worker-port worker-browser worker-downloader control}"
 
 echo "==> 1/5 rsync 全量同步(crates + deploy + etc,--checksum)"
+rsync -az --checksum Cargo.toml Cargo.lock "$PI:$REMOTE_DIR/" 2>/dev/null || true
 rsync -az --checksum --exclude target --exclude .git crates/ "$PI:$REMOTE_DIR/crates/"
+rsync -az --checksum third_party/ "$PI:$REMOTE_DIR/third_party/" 2>/dev/null || true
 rsync -az --checksum --exclude secrets.enc.env deploy/ "$PI:$REMOTE_DIR/deploy/"
 rsync -az --checksum --exclude lib etc/ "$PI:$REMOTE_DIR/etc/" || true
 
 echo "==> 2/5 远端构建(release)"
-ssh "$PI" "cd $REMOTE_DIR && ~/.cargo/bin/cargo build --release $(for s in $SERVICES; do echo -n \"-p $s \"; done)2>&1 | tail -1"
+PKGS=$(for s in $SERVICES; do printf -- "-p %s " "$s"; done)
+ssh "$PI" "cd $REMOTE_DIR && ~/.cargo/bin/cargo build --release $PKGS 2>&1 | tail -1"
 
 echo "==> 3/5 bins 更新 + sha256 清单"
 ssh "$PI" "cd $REMOTE_DIR && mkdir -p bins && for s in $SERVICES; do cp target/release/\$s bins/; done && sha256sum bins/* > bins/SHA256SUMS && cat bins/SHA256SUMS | head -3"
