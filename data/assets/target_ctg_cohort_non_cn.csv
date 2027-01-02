@@ -1,0 +1,30 @@
+ip,port,variant,brand,country,org,server,title,last_seen,same_org_as_target,live_check
+118.107.10.130,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测异常(503)
+118.107.10.134,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测异常(503)
+134.122.137.220,80,英文版,ARTEX,日本,CTG Server Limited,nginx/1.18.0 (Ubuntu),ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(重定向301)
+134.122.137.222,80,英文版,ARTEX,日本,CTG Server Limited,nginx/1.18.0 (Ubuntu),ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(重定向301)
+134.122.137.222,80,英文版,ARTEX,日本,CTG Server Limited,nginx/1.18.0 (Ubuntu),ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(重定向301)
+134.122.139.115,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(200):ARTEX — 自主渗透测试控制台
+134.122.139.81,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(200):ARTEX — 自主渗透测试控制台
+134.122.139.86,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(200):ARTEX — 自主渗透测试控制台
+134.122.140.132,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测死(无响应)
+134.122.193.111,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(200):ARTEX — 自主渗透测试控制台
+137.220.145.10,8787,中文版,ARTEX,日本,CTG Server Limited,nginx,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(重定向302)
+137.220.145.105,80,英文版,ARTEX,日本,CTG Server Limited,nginx/1.24.0 (Ubuntu),ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(200):ARTEX — Autonomous Penetr
+137.220.145.138,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(重定向302)
+137.220.145.143,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(重定向302)
+137.220.145.19,8787,中文版,ARTEX,日本,CTG Server Limited,nginx,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(重定向302)
+137.220.145.28,8787,中文版,ARTEX,日本,CTG Server Limited,nginx,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(重定向302)
+137.220.145.6,80,英文版,ARTEX,日本,CTG Server Limited,nginx/1.24.0 (Ubuntu),ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(200):ARTEX — Autonomous Penetr
+137.220.145.8,80,英文版,ARTEX,日本,CTG Server Limited,nginx/1.24.0 (Ubuntu),ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(200):ARTEX — Autonomous Penetr
+137.220.181.102,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(200):ARTEX — 自主渗透测试控制台
+137.220.185.215,8787,英文版,ARTEX,日本,CTG Server Limited,,ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(200):ARTEX — Autonomous Penetr
+137.220.185.218,8787,英文版,ARTEX,日本,CTG Server Limited,,ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(200):ARTEX — Autonomous Penetr
+137.220.185.223,8787,英文版,ARTEX,日本,CTG Server Limited,,ARTEX — Autonomous Penetration Testing Console,2026-12-30,Y,实测活(200):ARTEX — Autonomous Penetr
+137.220.219.144,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(200):ARTEX — 自主渗透测试控制台
+137.220.221.190,80,中文版,ARTEX,日本,CTG Server Limited,nginx,ARTEX — 自主渗透测试控制台,2026-12-24,Y,实测活(重定向308)
+137.220.252.169,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-28,Y,实测活(200):ARTEX — 自主渗透测试控制台
+202.61.130.176,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(200):ARTEX — 自主渗透测试控制台
+202.61.130.72,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-30,Y,实测活(200):ARTEX — 自主渗透测试控制台
+202.79.166.98,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-21,Y,实测异常(503)
+202.79.166.99,8787,中文版,ARTEX,日本,CTG Server Limited,,ARTEX — 自主渗透测试控制台,2026-12-21,Y,实测异常(503)
